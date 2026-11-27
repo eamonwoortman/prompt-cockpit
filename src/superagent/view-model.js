@@ -53,6 +53,7 @@ function phaseChips(job) {
   });
 }
 
+// A checkpoint round's phase-level keys carry c<n> after the phase.
 function plainAttemptKey(a) {
   const { phase, task, round, purpose } = a;
   const suffix = Number.isInteger(round) ? `:${round}` : '';
@@ -62,9 +63,10 @@ function plainAttemptKey(a) {
     if (purpose === 'verify') return `taskVerify:${task}${suffix}`;
     return null;
   }
-  if (purpose === 'review' && suffix) return `review:${phase}${suffix}`;
-  if (purpose === 'fix' && suffix) return `response:${phase}${suffix}`;
-  if (purpose === 'verify') return `verify:${phase}${suffix}`;
+  const scope = (a.checkpointRound ?? 0) > 0 ? `${phase}:c${a.checkpointRound}` : phase;
+  if (purpose === 'review' && suffix) return `review:${scope}${suffix}`;
+  if (purpose === 'fix' && suffix) return `response:${scope}${suffix}`;
+  if (purpose === 'verify') return `verify:${scope}${suffix}`;
   return null;
 }
 
@@ -174,6 +176,7 @@ export function artifactWriterEnded(job, key) {
 }
 
 const ROUND = /^[1-9]\d{0,5}$/;
+const CHECKPOINT = /^c([1-9]\d{0,5})$/;
 
 export function artifactPath(job, key) {
   if (isCorrupt(job) || typeof key !== 'string') return null;
@@ -209,7 +212,10 @@ function roundTestPath(job, shape, round, [id, ordinal, ...more]) {
 }
 
 function reviewKeyPath(job, key, feedbackRound) {
-  const [kind, id, round, ...rest] = key.split(':');
+  const parts = key.split(':');
+  const checkpoint = CHECKPOINT.exec(parts[2] ?? '');
+  if (checkpoint) parts.splice(2, 1);
+  const [kind, id, round, ...rest] = parts;
   if (rest.length || !id) return null;
   if (round !== undefined && !ROUND.test(round)) return null;
   const n = round === undefined ? null : Number(round);
@@ -219,9 +225,9 @@ function reviewKeyPath(job, key, feedbackRound) {
   if (['review', 'response', 'taskReview'].includes(kind) && n === null) return null;
   if (['report'].includes(kind) && n !== null) return null;
   if (phaseKind && !(job.pipeline ?? []).some((p) => p.phase === id)) return null;
-  if (feedbackRound > 0 && !phaseKind) return null;
+  if ((feedbackRound > 0 || checkpoint) && !phaseKind) return null;
   try {
-    const paths = reviewPaths(job, phaseKind ? { phase: id, round: n, feedbackRound } : { taskId: id, round: n });
+    const paths = reviewPaths(job, phaseKind ? { phase: id, round: n, feedbackRound, checkpointRound: checkpoint ? Number(checkpoint[1]) : 0 } : { taskId: id, round: n });
     return paths[kind] ?? null;
   } catch {
     return null;

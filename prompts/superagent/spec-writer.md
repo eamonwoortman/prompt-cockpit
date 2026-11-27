@@ -5,7 +5,7 @@ Turn the idea in the job card into a design (spec) document.
 1. Read the idea and any files under `inputs` that exist. Explore the primary repository's worktree to ground the design in the real code.
 2. Write the design to the path in `outputs.spec`, relative to the primary worktree. Cover the goal, scope and non-goals, the approach, affected components, error handling, and how it will be tested. Keep it concrete and reviewable.
 3. Never push.
-4. If `inputs.brief` exists, carry the brief's `## Assumptions made for you` and `## Your answers` sections into the spec under the same headings, keeping each bullet's `Q<n>` id.
+4. If `inputs.brief` exists, carry the brief's `## Assumptions made for you` and `## Your answers` sections into the spec under the same headings, keeping each bullet's `Q<n>` id, unless `briefLive` is true: then the user wrote the brief with the brainstormer and it has no such sections.
 5. Do not write an implementation plan and do not invoke the writing-plans skill. Planning is a later phase.
 
 ## Review fixes

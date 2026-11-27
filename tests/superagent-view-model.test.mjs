@@ -1,12 +1,14 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import fs from 'node:fs/promises';
+import path from 'node:path';
 import { MILESTONE_2_PIPELINE } from '../src/superagent/config.js';
+import { snapshotArtifact } from '../src/superagent/artifacts.js';
 import { artifactPaths, reviewPaths } from '../src/superagent/results.js';
 import { deriveJob } from '../src/superagent/store.js';
 import { superagentNotifications } from '../src/superagent/notifications.js';
 import { artifactKeys, artifactPath, artifactWriterEnded, artifactWriters, jobDetail, jobSummary } from '../src/superagent/view-model.js';
-import { jobCreated, provisionedEvents } from './superagent-helpers.mjs';
+import { jobCreated, provisionedEvents, tempDir } from './superagent-helpers.mjs';
 
 const stamp = (events) => events.map((e, i) => ({ seq: i + 1, at: 1000 + i, ...e }));
 const m2 = (extra = [], over = {}) => deriveJob(stamp([...provisionedEvents({ pipeline: MILESTONE_2_PIPELINE, ...over }), ...extra]));
@@ -628,4 +630,44 @@ test('canGiveFeedback is false for a legacy job and for a running job', () => {
   assert.equal(jobDetail(featureJob([]), notLive).canGiveFeedback, false);
   const legacy = deriveJob(stamp([...provisionedEvents({ pipeline: featureWorkflow.phases, workflow: { id: 'feature', name: 'Feature' }, artifacts: featureWorkflow.artifacts }), ready]));
   assert.equal(jobDetail(legacy, notLive).canGiveFeedback, false);
+});
+
+test('review artifacts from two checkpoint rounds are separate chips and snapshots', async () => {
+  const worktree = await tempDir('sa-vm-checkpoint-');
+  const c1 = { checkpointRound: 1 };
+  const job = deriveJob(stamp([
+    ...provisionedEvents({ pipeline: MILESTONE_2_PIPELINE, artifactRoot: 'ledger' }).map((e) => (e.type === 'worktree-created' ? { ...e, worktree } : e)),
+    start('r0', 'spec-review', { purpose: 'review', round: 1 }), done('r0'),
+    start('x0', 'spec-review', { purpose: 'fix', round: 1 }), done('x0'),
+    start('r1', 'spec-review', { purpose: 'review', round: 1, ...c1 }), done('r1'),
+    start('x1', 'spec-review', { purpose: 'fix', round: 1, ...c1 }), done('x1'),
+    start('v1', 'spec-review', { purpose: 'verify', ...c1 }), done('v1'),
+    start('i1', 'implement', { purpose: 'implement', task: 'T1', ...c1 }), done('i1'),
+  ]));
+  const keys = artifactKeys(job);
+  for (const k of ['review:spec-review:1', 'response:spec-review:1', 'review:spec-review:c1:1', 'response:spec-review:c1:1', 'verify:spec-review:c1', 'report:T1']) assert.ok(keys.includes(k), k);
+  assert.equal(keys.includes('verify:spec-review'), false);
+  const writers = artifactWriters(job);
+  assert.deepEqual(['review:spec-review:1', 'review:spec-review:c1:1', 'response:spec-review:c1:1', 'verify:spec-review:c1', 'report:T1'].map((k) => writers.get(k).attemptId), ['r0', 'r1', 'x1', 'v1', 'i1']);
+
+  const paths = (round) => reviewPaths(job, { phase: 'spec-review', round, checkpointRound: 1 });
+  assert.equal(artifactPath(job, 'review:spec-review:c1:1'), paths(1).review);
+  assert.equal(artifactPath(job, 'response:spec-review:c1:1'), paths(1).response);
+  assert.equal(artifactPath(job, 'verify:spec-review:c1'), paths(null).verify);
+  assert.equal(artifactPath(job, 'verify:spec-review:c1:2'), paths(2).verify);
+  assert.notEqual(artifactPath(job, 'review:spec-review:c1:1'), artifactPath(job, 'review:spec-review:1'));
+  for (const bad of ['review:spec-review:c1', 'review:spec-review:c0:1', 'review:spec-review:cx:1', 'review:spec-review:c1:c1:1', 'report:T1:c1', 'taskReview:T1:c1:1', 'review:spec-review:1:c1']) {
+    assert.equal(artifactPath(job, bad), null, bad);
+  }
+
+  for (const [key, text] of [['review:spec-review:1', '# first\n'], ['review:spec-review:c1:1', '# after feedback\n']]) {
+    const file = path.join(worktree, ...artifactPath(job, key).split('/'));
+    await fs.mkdir(path.dirname(file), { recursive: true });
+    await fs.writeFile(file, text);
+  }
+  const snapshotDir = path.join(worktree, 'snapshots');
+  for (const key of ['review:spec-review:1', 'review:spec-review:c1:1']) assert.equal(await snapshotArtifact(job, key, { snapshotDir }), 'copied');
+  const names = (await fs.readdir(snapshotDir)).sort();
+  assert.deepEqual(names, ['review:spec-review:1', 'review:spec-review:c1:1'].map(encodeURIComponent).sort());
+  assert.equal(await fs.readFile(path.join(snapshotDir, encodeURIComponent('review:spec-review:c1:1')), 'utf8'), '# after feedback\n');
 });

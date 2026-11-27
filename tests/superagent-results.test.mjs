@@ -817,8 +817,8 @@ test('blocked: review, task-review, fix and verify workers can ask a question; w
   }
 });
 
-async function brainstormFixture(pipeline = defaultConfig().pipeline) {
-  const f = await fixture({ commitSpec: false, pipeline });
+async function brainstormFixture(pipeline = defaultConfig().pipeline, created = {}) {
+  const f = await fixture({ commitSpec: false, pipeline, created });
   const brief = artifactPaths(f.job).brief;
   const result = (over = {}) => f.goodResult({ phaseId: 'brainstorm', artifacts: [], evidence: { commits: [] }, ...over });
   const as = (attempt) => ({ phase: f.job.pipeline.find((p) => p.phase === 'brainstorm'), expect: { phaseId: 'brainstorm' }, attempt });
@@ -1446,4 +1446,115 @@ test('parseTasks reserves checkpoint task ids', () => {
     assert.match(parsed.errors.join('\n'), /tasks\[0\]\.id: .*reserved for checkpoint feedback tasks \(C-<n>\)/, id);
   }
   for (const id of ['C-', 'C-x', 'C1', 'C-1-', 'CC-1']) assert.equal(parseTasks(JSON.stringify([task(id)]), libJob()).ok, true, id);
+});
+
+const LIVE_PIPELINE = defaultConfig().pipeline.map((p) => (p.kind === 'brainstorm' ? { ...p, live: 'creative' } : p));
+const SEMI = { mode: 'semi-automatic' };
+
+test('a live attempt may not publish a question', async () => {
+  const f = await fixture();
+  const blocked = (question) => f.goodResult({ status: 'blocked', question, artifacts: [], evidence: {} });
+  const asked = await f.check(blocked('Which database?'), { attempt: { purpose: 'author', liveChat: true } });
+  assert.equal(asked.ok, false);
+  assert.deepEqual(asked.errors, ['ask the user in the chat instead of publishing a question']);
+  const gaveUp = await f.check(blocked(null), { attempt: { purpose: 'author', liveChat: true } });
+  assert.equal(gaveUp.ok, true, JSON.stringify(gaveUp.errors));
+  assert.deepEqual([outcomeForResult(gaveUp.result).outcome, outcomeForResult(gaveUp.result).reason], ['failed', 'blocked']);
+  const unattended = await f.check(blocked('Which database?'), { attempt: { purpose: 'author', liveChat: false } });
+  assert.equal(unattended.ok, true, JSON.stringify(unattended.errors));
+  assert.equal(outcomeForResult(unattended.result).outcome, 'question');
+});
+
+test('a live brainstorm may block without a question but not ask questions', async () => {
+  const f = await brainstormFixture(LIVE_PIPELINE, SEMI);
+  const live = { purpose: 'ask', final: true, askedIds: [], liveChat: true };
+  const gaveUp = await f.check(f.result({ status: 'blocked' }), f.as(live));
+  assert.equal(gaveUp.ok, true, JSON.stringify(gaveUp.errors));
+  assert.equal(outcomeForResult(gaveUp.result).reason, 'blocked');
+  const asked = await f.check(f.result({ status: 'blocked', question: 'Which database?' }), f.as(live));
+  assert.deepEqual(asked.errors, ['ask the user in the chat instead of publishing a question']);
+  const batch = await f.check(f.result({ questions: [{ id: 'Q1', text: 'Who uses it?' }] }), f.as(live));
+  assert.equal(batch.ok, false);
+  assert.deepEqual(batch.errors, ['a live brainstorm writes the brief with the user, not questions']);
+  const unattended = await f.check(f.result({ status: 'blocked' }), f.as({ ...live, liveChat: false }));
+  assert.deepEqual(unattended.errors, ['the brainstormer asks through questions, not a blocked result']);
+});
+
+test('a live brief needs no headings, nor the spec after a live brainstorm', async () => {
+  const f = await brainstormFixture(LIVE_PIPELINE, SEMI);
+  const sha = await f.commit(f.brief, '# Brief\n\nBuild hello, as agreed with the user.\n', 'brief');
+  const brief = f.result({ questions: [], artifacts: [f.brief], evidence: { commits: [sha] } });
+  const live = await f.check(brief, f.as({ purpose: 'ask', final: true, askedIds: [], liveChat: true }));
+  assert.equal(live.ok, true, JSON.stringify(live.errors));
+  const unattended = await f.check(brief, f.as({ purpose: 'ask', final: true, askedIds: [] }));
+  assert.deepEqual(unattended.errors, ['brief is missing the heading "## Assumptions made for you"', 'brief is missing the heading "## Your answers"']);
+
+  const specContent = '# Design\n';
+  const afterLive = await fixture({ specContent, pipeline: LIVE_PIPELINE, created: SEMI });
+  const spec = await afterLive.check(afterLive.goodResult(), { attempt: { purpose: 'author' } });
+  assert.equal(spec.ok, true, JSON.stringify(spec.errors));
+  const automatic = await fixture({ specContent, pipeline: LIVE_PIPELINE });
+  const headed = await automatic.check(automatic.goodResult(), { attempt: { purpose: 'author' } });
+  assert.equal(headed.ok, false);
+  assert.deepEqual(headed.errors, ['spec is missing the heading "## Assumptions made for you"', 'spec is missing the heading "## Your answers"']);
+});
+
+test('an unchanged checkpoint revise needs unchanged', async () => {
+  const specContent = '# Hello design\n';
+  const f = await fixture({ specContent });
+  const revise = (spec = sha256(specContent)) => ({ attempt: { purpose: 'author', checkpointRound: 1, checkpointBaseline: { spec } } });
+  const same = await f.check(f.goodResult(), revise());
+  assert.equal(same.ok, false);
+  assert.deepEqual(same.errors, ['you were given checkpoint feedback but no output changed: change it, or set unchanged to say why not']);
+
+  const reason = 'Section 2 already covers the feedback.';
+  const kept = await f.check(f.goodResult({ unchanged: reason }), revise());
+  assert.equal(kept.ok, true, JSON.stringify(kept.errors));
+  assert.deepEqual(outcomeForResult(kept.result), { outcome: 'done', unchanged: reason });
+
+  const changed = await f.check(f.goodResult(), revise(sha256('# Older design\n')));
+  assert.equal(changed.ok, true, JSON.stringify(changed.errors));
+  assert.equal('unchanged' in outcomeForResult(changed.result), false);
+  const noBaseline = await f.check(f.goodResult(), { attempt: { purpose: 'author', checkpointRound: 1, checkpointBaseline: null } });
+  assert.equal(noBaseline.ok, true, JSON.stringify(noBaseline.errors));
+
+  for (const bad of ['', '   ', 'x'.repeat(1001), 7]) {
+    const v = await f.check(f.goodResult({ unchanged: bad }), { attempt: { purpose: 'author' } });
+    assert.equal(v.ok, false, JSON.stringify(bad));
+    assert.deepEqual(v.errors, ['unchanged must be 1-1000 characters'], JSON.stringify(bad));
+  }
+  assert.equal((await f.check(f.goodResult({ unchanged: 'x'.repeat(1000) }), revise())).ok, true);
+});
+
+test('reviewPaths adds the checkpoint round', () => {
+  const job = m2Job();
+  const c1 = reviewPaths(job, { phase: 'spec-review', round: 1, taskId: 'T1', checkpointRound: 1 });
+  const c0 = reviewPaths(job, { phase: 'spec-review', round: 1, taskId: 'T1' });
+  assert.equal(c1.review, `${JOBS}/reviews/spec-review-c1-r1.md`);
+  assert.equal(c1.response, `${JOBS}/reviews/spec-review-c1-r1-response.md`);
+  assert.equal(c1.verify, `${JOBS}/reviews/spec-review-c1-verify-r1.md`);
+  assert.equal(reviewPaths(job, { phase: 'spec-review', checkpointRound: 1 }).verify, `${JOBS}/reviews/spec-review-c1-verify.md`);
+  assert.equal(reviewPaths(job, { phase: 'spec-review', round: 2, checkpointRound: 3 }).review, `${JOBS}/reviews/spec-review-c3-r2.md`);
+  for (const key of ['report', 'taskReview', 'taskVerify']) assert.equal(c1[key], c0[key], key);
+  assert.deepEqual(reviewPaths(job, { phase: 'spec-review', round: 1, taskId: 'T1', checkpointRound: 0 }), c0);
+});
+
+test('required outputs of a checkpoint-round review name that round\'s file', async () => {
+  const job = m2Job();
+  const review = phaseOf(job, 'spec-review');
+  assert.deepEqual(requiredOutputs(job, { phase: review, purpose: 'review', round: 1, checkpointRound: 1 }), [`${JOBS}/reviews/spec-review-c1-r1.md`]);
+  assert.deepEqual(requiredOutputs(job, { phase: review, purpose: 'fix', round: 1, checkpointRound: 1 }), [`${JOBS}/reviews/spec-review-c1-r1-response.md`]);
+  assert.deepEqual(requiredOutputs(job, { phase: review, purpose: 'verify', checkpointRound: 1 }), [`${JOBS}/reviews/spec-review-c1-verify.md`]);
+  assert.deepEqual(requiredOutputs(job, { phase: phaseOf(job, 'implement'), purpose: 'task-review', round: 1, task: 'T1', checkpointRound: 1 }), [`${JOBS}/tasks/T1-review-r1.md`]);
+
+  const f = await reviewFixture();
+  const c1 = reviewPaths(f.job, { phase: 'spec-review', round: 1, checkpointRound: 1 }).review;
+  const old = await f.commit(f.paths.review);
+  const attempt = f.as({ purpose: 'review', checkpointRound: 1 });
+  const stale = await f.check(f.result(f.paths.review, old, { verdict: 'approve', findings: [] }), attempt);
+  assert.equal(stale.ok, false);
+  assert.ok(stale.errors.includes(`missing output: ${c1}`), JSON.stringify(stale.errors));
+  const sha = await f.commit(c1);
+  const fresh = await f.check(f.result(c1, sha, { verdict: 'approve', findings: [] }), attempt);
+  assert.equal(fresh.ok, true, JSON.stringify(fresh.errors));
 });

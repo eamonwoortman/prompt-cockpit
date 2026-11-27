@@ -24,6 +24,7 @@ import { isSafeSessionId } from '../safe-id.js';
 import { failureSignature } from './sequencer.js';
 import { defaultGit } from './worktree.js';
 import { isTestPath } from './test-paths.js';
+import { liveKind } from './modes.js';
 import { roundDir, roundOutputPaths, roundTestReportPaths, roundTriagePath } from './feedback.js';
 
 export const RESULT_FILE = 'result.json';
@@ -36,6 +37,7 @@ const STATUSES = ['done', 'blocked', 'failed'];
 const VERDICTS = ['approve', 'changes'];
 const SEVERITIES = ['blocker', 'major', 'minor'];
 const SUMMARY_WORDS = 60;
+const UNCHANGED_MAX_CHARS = 1000;
 const SHA_RE = /^[0-9a-f]{4,64}$/i;
 const QUESTION_ID_RE = /^Q[1-9][0-9]*$/;
 
@@ -72,11 +74,13 @@ export const TASK_ATTEMPT_KINDS = Object.freeze(['report', 'taskReview', 'taskVe
 export const RESERVED_ARTIFACT_KEYS = Object.freeze([...PHASE_ATTEMPT_KINDS, ...TASK_ATTEMPT_KINDS, 'idea']);
 
 // Decision 15. A key whose inputs were not given (no round, no taskId) is null.
-// A feedback round keeps its phase review, response and verify files under its own folder.
-export function reviewPaths(job, { phase = null, round = null, taskId = null, feedbackRound = 0 }) {
+// A feedback round keeps its phase review, response and verify files under its own folder;
+// a checkpoint round names them -c<n>.
+export function reviewPaths(job, { phase = null, round = null, taskId = null, feedbackRound = 0, checkpointRound = 0 }) {
   const jobs = job.artifactRoot === 'ledger' ? ledgerArtifactRoot(job.jobId) : `docs/superpowers/jobs/${job.slug}`;
   const phaseBase = feedbackRound > 0 ? roundDir(job, feedbackRound) : jobs;
-  const p = phase == null ? null : segment('phase', phase);
+  const c = Number.isInteger(checkpointRound) && checkpointRound > 0 ? `-c${checkpointRound}` : '';
+  const p = phase == null ? null : `${segment('phase', phase)}${c}`;
   const t = taskId == null ? null : segment('taskId', taskId);
   const r = Number.isInteger(round);
   // Plan 5 Decision 10: an extra-round verifier carries its round; the base one (round null) does not.
@@ -107,7 +111,7 @@ const PURPOSE_OUTPUT = {
   'task-review': () => 'taskReview',
 };
 
-export function requiredOutputs(job, { phase, purpose, round = null, task = null, feedbackRound = 0, reportOrdinal = null }) {
+export function requiredOutputs(job, { phase, purpose, round = null, task = null, feedbackRound = 0, reportOrdinal = null, checkpointRound = 0 }) {
   if (purpose === 'triage') return [roundTriagePath(job, feedbackRound)];
   if (purpose === 'feedback-plan') return Object.values(roundOutputPaths(job, feedbackRound, phase?.outputs ?? []));
   if (purpose === 'test' && feedbackRound > 0) {
@@ -118,7 +122,7 @@ export function requiredOutputs(job, { phase, purpose, round = null, task = null
   if (purpose === 'answer') return [];
   if (!PURPOSE_OUTPUT[purpose]) throw new Error(`superagent: unknown attempt purpose ${JSON.stringify(purpose)}`);
   const key = PURPOSE_OUTPUT[purpose](task != null);
-  const rel = reviewPaths(job, { phase: phase?.phase ?? null, round, taskId: task, feedbackRound })[key];
+  const rel = reviewPaths(job, { phase: phase?.phase ?? null, round, taskId: task, feedbackRound, checkpointRound })[key];
   if (!rel) throw new Error(`superagent: ${purpose} outputs need the phase, task and round they belong to (got round ${JSON.stringify(round)})`);
   return [rel];
 }
@@ -387,11 +391,12 @@ function testErrors(value, job) {
 }
 
 // A done ask either asks a batch of new questions or, with `questions: []`,
-// publishes the brief.
+// publishes the brief. A live ask writes the brief with the user, and may give up.
 function askErrors(value, attempt) {
-  if (value.status === 'blocked') return ['the brainstormer asks through questions, not a blocked result'];
+  if (value.status === 'blocked') return attempt.liveChat ? [] : ['the brainstormer asks through questions, not a blocked result'];
   if (value.status !== 'done') return [];
   if (!Array.isArray(value.questions)) return ['questions must be an array'];
+  if (attempt.liveChat) return value.questions.length > 0 ? ['a live brainstorm writes the brief with the user, not questions'] : [];
   const errors = [];
   if (attempt.final && value.questions.length > 0) errors.push('a final brainstorm turn must write the brief, not ask questions');
   if (value.questions.length > BRAINSTORM_BATCH) errors.push(`questions may list at most ${BRAINSTORM_BATCH} per turn`);
@@ -537,6 +542,11 @@ function schemaErrors(value, { phase, job, attempt }) {
   const question = value.question ?? null;
   if (question !== null && !isNonEmptyString(question)) errors.push('question must be null or a non-empty string');
   else if (question !== null && value.status !== 'blocked') errors.push('question is only allowed with status blocked');
+  else if (question !== null && attempt?.liveChat) errors.push('ask the user in the chat instead of publishing a question');
+  const unchanged = value.unchanged ?? null;
+  if (unchanged !== null && !(typeof unchanged === 'string' && unchanged.trim().length >= 1 && unchanged.trim().length <= UNCHANGED_MAX_CHARS)) {
+    errors.push(`unchanged must be 1-${UNCHANGED_MAX_CHARS} characters`);
+  }
   const evidence = evidenceErrors(value.evidence, job);
   errors.push(...evidence.errors);
   if (attempt) errors.push(...purposeErrors(value, { attempt, job }));
@@ -680,7 +690,7 @@ async function outputErrors({ phase, job, commits, git, attempt }) {
   const feedbackRound = attempt?.feedbackRound ?? 0;
   const required = attempt
     ? requiredOutputs(job, {
-      phase, purpose: attempt.purpose, round: attempt.round ?? null, task: attempt.task ?? null, feedbackRound, reportOrdinal: attempt.reportOrdinal ?? null,
+      phase, purpose: attempt.purpose, round: attempt.round ?? null, task: attempt.task ?? null, feedbackRound, reportOrdinal: attempt.reportOrdinal ?? null, checkpointRound: attempt.checkpointRound ?? 0,
     }).map((rel) => ({ rel }))
     : (phase?.outputs ?? []).map((key) => ({ key, rel: paths[key] }));
   const changed = new Map();
@@ -774,14 +784,32 @@ export function headingErrors(text, label) {
 
 const asksQuestions = (value, attempt) => attempt?.purpose === 'ask' && Array.isArray(value.questions) && value.questions.length > 0;
 
-// Decision 11. The brief, and in a job that brainstorms the first output of
-// the first author phase that takes the brief, must carry both brief
-// headings. Fix rounds aren't checked.
+// In a job that brainstorms, the first author phase that takes the brief.
+export function briefReader(job) {
+  if (!job.pipeline.some((p) => p.kind === 'brainstorm')) return null;
+  return job.pipeline.find((p) => p.kind === 'author' && (p.inputs ?? []).includes('brief')) ?? null;
+}
+
+export const briefLive = (job) => liveKind(job, job.pipeline.find((p) => p.kind === 'brainstorm')) === 'creative';
+
+// Decision 11. The brief, and the first output of the brief reader, must carry
+// both brief headings, unless the brainstorm ran live. Fix rounds aren't checked.
 function headingsTarget(job, phase, attempt) {
-  if (attempt?.purpose === 'ask') return 'brief';
-  if (attempt?.purpose !== 'author' || !job.pipeline.some((p) => p.kind === 'brainstorm')) return null;
-  const briefReader = job.pipeline.find((p) => p.kind === 'author' && (p.inputs ?? []).includes('brief'));
-  return briefReader && briefReader.phase === phase?.phase ? (briefReader.outputs?.[0] ?? null) : null;
+  if (attempt?.purpose === 'ask') return attempt.liveChat ? null : 'brief';
+  if (attempt?.purpose !== 'author') return null;
+  const reader = briefReader(job);
+  return reader && reader.phase === phase?.phase && !briefLive(job) ? (reader.outputs?.[0] ?? null) : null;
+}
+
+const NO_CHANGE_ERROR = 'you were given checkpoint feedback but no output changed: change it, or set unchanged to say why not';
+
+// A checkpoint revise whose outputs all hash as they did when the feedback was given.
+function sameAsBaseline(job, phase, attempt, outputs) {
+  const baseline = attempt?.checkpointBaseline;
+  const keys = phase?.outputs ?? [];
+  if (!['author', 'ask'].includes(attempt?.purpose) || !isPlainObject(baseline) || Object.keys(baseline).length === 0 || keys.length === 0) return false;
+  const paths = artifactPaths(job);
+  return keys.every((key) => baseline[key] !== undefined && outputs[paths[key]] === baseline[key]);
 }
 
 async function artifactHeadingErrors(job, key) {
@@ -802,8 +830,9 @@ function truncateSummary(summary) {
 }
 
 // `attempt` ({ purpose, round, final, task, taskDef?, contested?,
-// reviewFindings?, askedIds?, openQuestions? }) selects the per-purpose schema
-// and the required outputs; without it the Plan 2 rules apply unchanged.
+// reviewFindings?, askedIds?, openQuestions?, liveChat?, checkpointRound?,
+// checkpointBaseline? }) selects the per-purpose schema and the required
+// outputs; without it the Plan 2 rules apply unchanged.
 export async function validateResult(value, { expected, phase, job, git = defaultGit, attempt = null }) {
   if (!isPlainObject(value)) return { ok: false, errors: ['result is not a JSON object'] };
   const errors = identityErrors(value, expected);
@@ -825,6 +854,7 @@ export async function validateResult(value, { expected, phase, job, git = defaul
     const key = headingsTarget(job, phase, attempt);
     const headings = key ? await artifactHeadingErrors(job, key) : [];
     if (headings.length) return { ok: false, errors: headings };
+    if (value.unchanged == null && sameAsBaseline(job, phase, attempt, outputs)) return { ok: false, errors: [NO_CHANGE_ERROR] };
   }
 
   return {
@@ -837,7 +867,7 @@ export async function validateResult(value, { expected, phase, job, git = defaul
 // summary's first line, so repeated-error can trip on it.
 export function outcomeForResult(result) {
   const extra = {};
-  for (const key of ['verdict', 'findings', 'verified', 'questions', 'answers', 'escalated', 'triage']) if (result[key] !== undefined) extra[key] = result[key];
+  for (const key of ['verdict', 'findings', 'verified', 'questions', 'answers', 'escalated', 'triage', 'unchanged']) if (result[key] !== undefined) extra[key] = result[key];
   if (result.status === 'done') return { outcome: 'done', ...extra };
   if (result.status === 'blocked' && result.question) return { outcome: 'question', question: result.question, ...extra };
   const reason = result.status === 'blocked' ? 'blocked' : 'failed';
