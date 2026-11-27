@@ -234,6 +234,8 @@ export function createSuperagentHost({
     admit,
     read,
     ownsSession: (id) => (supervisor && !disposed ? supervisor.ownsSession(id) : false),
+    // A live chat's input capability, unlike ownership, ends as soon as the supervisor stops being ready.
+    isLiveChat: (id) => (supervisor && !disposed && state === 'ready' ? supervisor.isLiveChat(id) : false),
     notifications: () => (supervisor && state !== 'error' ? superagentNotifications(supervisor.listJobs()) : []),
     // True only once start() has loaded every job, so a client may treat a key
     // missing from notifications() as gone rather than not loaded yet.

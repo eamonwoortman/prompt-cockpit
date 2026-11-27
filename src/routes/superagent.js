@@ -309,12 +309,14 @@ export function registerSuperagentRoutes(router, { host, registry, readArtifactI
   // detail's needsYou.seq), so text a stale view wrote for one question can
   // never reach the next one: the supervisor refuses a mismatch with 409
   // ERR_INVALID_STATE before appending anything. Accept checks it when given;
-  // retry requires it too. Accept's optional `branch` is the final branch name.
+  // retry, feedback and checkpoint require it too. Accept's optional `branch`
+  // is the final branch name.
   const actions = {
     answer: (supervisor, id, body) => supervisor.answerQuestion(id, body.text, { needsYouSeq: body.needsYouSeq }),
     accept: (supervisor, id, body) => supervisor.accept(id, { needsYouSeq: body.needsYouSeq, branch: body.branch }),
     retry: (supervisor, id, body) => supervisor.retryJob(id, { needsYouSeq: body.needsYouSeq, note: body.note }),
     feedback: (supervisor, id, body) => supervisor.giveFeedback(id, { needsYouSeq: body.needsYouSeq, text: body.text }),
+    checkpoint: (supervisor, id, body) => supervisor.answerCheckpoint(id, { needsYouSeq: body.needsYouSeq, action: body.action, text: body.text }),
     stop: (supervisor, id) => supervisor.stopJob(id),
     rename: (supervisor, id, body) => supervisor.renameJob(id, body.title),
   };
@@ -341,6 +343,14 @@ export function registerSuperagentRoutes(router, { host, registry, readArtifactI
           return respondJson(res, 400, { error: 'text must be text', code: 'ERR_INVALID_REQUEST' });
         }
       }
+      if (name === 'checkpoint') {
+        if (!Number.isInteger(body.needsYouSeq)) {
+          return respondJson(res, 400, { error: 'needsYouSeq is required: the checkpoint this answer was written for', code: 'ERR_INVALID_REQUEST' });
+        }
+        if (body.action === 'feedback' && typeof body.text !== 'string') {
+          return respondJson(res, 400, { error: 'text must be text', code: 'ERR_INVALID_REQUEST' });
+        }
+      }
       try {
         return respondJson(res, 200, jobSummary(await host.admit((supervisor) => act(supervisor, id, body))));
       } catch (err) {
@@ -348,6 +358,16 @@ export function registerSuperagentRoutes(router, { host, registry, readArtifactI
       }
     });
   }
+
+  // No body: the worker is sent a fixed message. A repeat sends nothing.
+  router.post('/api/superagent/jobs/:id/attempts/:attemptId/hand-over', async (req, res, url, { id, attemptId }) => {
+    try {
+      const { alreadyRequested } = await host.admit((supervisor) => supervisor.handOver(id, attemptId));
+      return respondJson(res, 200, { alreadyRequested });
+    } catch (err) {
+      return respondError(res, err);
+    }
+  });
 
   router.get('/api/superagent/jobs/:id/artifacts/:key', async (req, res, url, { id, key }) => {
     try {

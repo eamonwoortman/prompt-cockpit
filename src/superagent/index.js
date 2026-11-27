@@ -1,6 +1,6 @@
 // Superagent supervisor: createSuperagent owns one heartbeat that reviews and
 // advances every running job, plus job creation, accept, giveFeedback,
-// answerQuestion, retryJob, renameJob and stop.
+// answerQuestion, answerCheckpoint, handOver, retryJob, renameJob and stop.
 //
 // Modelled on createAutopilot (src/autopilot.js): everything injected, one
 // timer, a tick that never overlaps itself, an idempotent start/stop and a
@@ -9,7 +9,7 @@
 // src/server.js.
 //
 // Per-job serialisation: tick's job step, createJob's provisioning, stopJob,
-// accept, giveFeedback, answerQuestion, retryJob and renameJob all run on one promise chain per job (withJob),
+// accept, giveFeedback, answerQuestion, answerCheckpoint, handOver, retryJob and renameJob all run on one promise chain per job (withJob),
 // so a stop can never interleave with a launch. stopJob marks the job in
 // stopRequested synchronously, before it queues, so a tick step already
 // waiting on a budget check sees the stop on its recheck and launches nothing.
@@ -51,7 +51,7 @@ import { artifactStates as readArtifactStates, snapshotDirFor } from './artifact
 import { isValidBranchName } from './branch-name.js';
 import { FIXTURES, STAND_IN_ROLE, defaultSuperagentRoot, resolveEngineModel, templateFor, validateMilestoneFixture } from './config.js';
 import { currentRound, feedbackEligibility, feedbackShape, roundOf, roundOutputPaths } from './feedback.js';
-import { MODES, workflowModes } from './modes.js';
+import { MODES, stageAt, workflowModes } from './modes.js';
 import { checkGate, checkInPlace, folderChangedEvent, normaliseTop, provisionInPlace, readPendingChanges, refuseJobBranch } from './inplace.js';
 import { hasTemplate } from './prompts.js';
 import { RESULT_FILE, artifactPaths, attemptDir, ledgerArtifactRoot, parseTasks, primaryRepo } from './results.js';
@@ -369,7 +369,20 @@ export function createSuperagent({
     return false;
   }
 
+  // A live recovery's card names the previous attempt's transcript when the
+  // index finds exactly one; a lookup that fails names none.
+  async function previousTranscript(jobId, attemptId) {
+    try {
+      const found = await transcriptFor(jobId, attemptId);
+      return found?.status === 'found' ? found.file : null;
+    } catch (err) {
+      log(`could not look up the transcript of attempt ${attemptId} of job ${jobId}`, err);
+      return null;
+    }
+  }
+
   async function launchStep(jobId, job, action) {
+    if (action.liveChat && action.recovery && action.previousAttemptId) action.previousTranscript = await previousTranscript(jobId, action.previousAttemptId);
     if (hasInPlace(job) && !(await passGate(jobId, job))) return;
     let verdict;
     try {
@@ -1297,6 +1310,62 @@ export function createSuperagent({
     });
   }
 
+  // The stage author's outputs as they stand when Send feedback is accepted,
+  // keyed by output: what a revise that changed nothing is compared with. An
+  // unreadable file is left out.
+  async function checkpointBaseline(job) {
+    const at = job.pipeline.findIndex((p) => p.phase === job.checkpoint.phase);
+    const author = job.pipeline[stageAt(job.pipeline, at).phases[0]];
+    const paths = artifactPaths(job);
+    const baseline = {};
+    for (const key of author.outputs ?? []) {
+      const data = await readFile(path.join(primaryRepo(job).worktree, ...paths[key].split('/'))).catch(() => null);
+      if (data !== null) baseline[key] = sha256(data);
+    }
+    return baseline;
+  }
+
+  // Continue or Send feedback on a Guided checkpoint. deriveJob applies a
+  // response only to the checkpoint and needs-you it names, so a replay after
+  // a rejected append that landed changes nothing.
+  function answerCheckpoint(jobId, { needsYouSeq, action, text } = {}) {
+    return withJob(jobId, async () => {
+      const job = await requireJob(jobId);
+      requireSeen(job, needsYouSeq, { required: true });
+      if (job.state !== 'needs-you' || job.reason !== 'checkpoint' || !job.checkpoint) {
+        throw fail('ERR_INVALID_STATE', `superagent: job ${jobId} is ${job.state}${job.reason ? ` (${job.reason})` : ''}, not at a checkpoint`);
+      }
+      if (action !== 'continue' && action !== 'feedback') throw fail('ERR_INVALID_REQUEST', 'superagent: action must be continue or feedback');
+      const { phase, visit } = job.checkpoint;
+      const seq = job.needsYouSeq;
+      let event = { type: 'checkpoint-continued', phase, visit, forNeedsYouSeq: seq };
+      if (action === 'feedback') {
+        if (!job.checkpoint.feedback) throw fail('ERR_INVALID_REQUEST', 'superagent: this checkpoint takes no feedback');
+        const body = typeof text === 'string' ? text.trim() : '';
+        if (body.length < 1 || body.length > ANSWER_MAX_CHARS) {
+          throw fail('ERR_INVALID_REQUEST', `superagent: feedback must be 1-${ANSWER_MAX_CHARS} characters`);
+        }
+        event = { type: 'checkpoint-feedback', phase, visit, forNeedsYouSeq: seq, text: body, baseline: await checkpointBaseline(job) };
+      }
+      return appendConfirmed(jobId, event, (j) => j.checkpointResponses.some((r) => r.forNeedsYouSeq === seq));
+    });
+  }
+
+  // Sends first, then records: a failed send records nothing and may be
+  // pressed again. One per attempt.
+  function handOver(jobId, attemptId) {
+    return withJob(jobId, async () => {
+      const job = await requireJob(jobId);
+      const attempt = job.attempts.find((a) => a.attemptId === attemptId);
+      const refused = () => fail('ERR_INVALID_STATE', `superagent: attempt ${attemptId} of job ${jobId} is not a live chat in flight`);
+      if (!attempt || attempt.outcome || !attempt.liveChat) throw refused();
+      if (attempt.handedOver) return { alreadyRequested: true };
+      if (!(await runner.handOver(jobId, attemptId))) throw refused();
+      await appendConfirmed(jobId, { type: 'attempt-handover', attemptId }, (j) => j.attempts.find((a) => a.attemptId === attemptId)?.handedOver);
+      return { alreadyRequested: false };
+    });
+  }
+
   // Retry on a stuck job: the stuck scope's failed attempts stop counting and
   // the next attempt resumes from its last one, with that attempt's
   // handoff.md when it wrote one and the user's optional note. Only the
@@ -1422,5 +1491,5 @@ export function createSuperagent({
     return listOrphanWorktrees({ git, repos, knownBranches });
   }
 
-  return { start, stop, dispose, ownsSession: runner.ownsSession, tick, drain, createJob, listWorkflows, settings, setUserFolders, accept, giveFeedback, answerQuestion, retryJob, renameJob, stopJob, listJobs, getJob, orphanWorktrees, usageForJob, transcriptFor, artifactStates, jobDir: store.jobDir };
+  return { start, stop, dispose, ownsSession: runner.ownsSession, isLiveChat: runner.isLiveChat, tick, drain, createJob, listWorkflows, settings, setUserFolders, accept, giveFeedback, answerQuestion, answerCheckpoint, handOver, retryJob, renameJob, stopJob, listJobs, getJob, orphanWorktrees, usageForJob, transcriptFor, artifactStates, jobDir: store.jobDir };
 }
