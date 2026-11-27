@@ -4,16 +4,16 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import * as registry from '../src/session-registry.js';
-import { fakeStartSession } from './test-helpers.mjs';
+import { fakeStartSession, fakeWs } from './test-helpers.mjs';
 import { execFileSync } from 'node:child_process';
-import { tempDir, initRepo, jobCreated, sessionFactory, scriptedWorker, liveJob, launchAction, ids, deferred, taskCreated, T0, MIN } from './superagent-helpers.mjs';
+import { tempDir, initRepo, jobCreated, sessionFactory, scriptedWorker, liveJob, launchAction, ids, deferred, taskCreated, HOLD, IDLE, T0, MIN } from './superagent-helpers.mjs';
 import { createSuperagentStore } from '../src/superagent/store.js';
 import { MILESTONE_2_PIPELINE, defaultConfig } from '../src/superagent/config.js';
 import { createWorktree } from '../src/superagent/worktree.js';
 import { RESULT_FILE, artifactPaths, attemptDir, ledgerArtifactRoot, readResult, reviewPaths } from '../src/superagent/results.js';
 import { roundTestReportPaths, roundTriagePath } from '../src/superagent/feedback.js';
-import { UNATTENDED_DENY_MESSAGE, denyMessageFor, nudgeText } from '../src/superagent/prompts.js';
-import { createRunner, extractResultJson, PROGRESS_TYPES } from '../src/superagent/runner.js';
+import { HAND_OVER_TEXT, LIVE_START_TEXT, UNATTENDED_DENY_MESSAGE, denyMessageFor, liveInvalidText, nudgeText } from '../src/superagent/prompts.js';
+import { LIVE_REQUEST_FILE, createRunner, extractResultJson, PROGRESS_TYPES } from '../src/superagent/runner.js';
 import { writeJsonAtomic } from '../src/json-store.js';
 
 const quiet = () => {};
@@ -1707,5 +1707,379 @@ test('a launch action\'s live and checkpoint fields reach attempt-started, the c
     assert.deepEqual([same.outcome, same.reason, same.detail], ['failed', 'invalid-result', 'you were given checkpoint feedback but no output changed: change it, or set unchanged to say why not']);
     const kept = await runLive(g, launchAction({ checkpointRound: 1, checkpointBaseline: baseline }), (a) => g.result(a, { artifacts: [spec], unchanged: 'Already short.' }));
     assert.deepEqual([kept.outcome, kept.unchanged], ['done', 'Already short.']);
+  } finally { registry._reset(); }
+});
+
+// Job modes: live chats and live-on-request attempts.
+const liveAction = (over = {}) => launchAction({ liveChat: true, liveOnRequest: false, maxTurns: null, ...over });
+const onRequestAction = (over = {}) => launchAction({ liveChat: false, liveOnRequest: true, maxTurns: null, ...over });
+const doneBody = (over = {}) => ({ status: 'done', artifacts: [], summary: 'Done together.', question: null, ...over });
+const ofType = async (events, type, jobId) => (await events(jobId)).filter((e) => e.type === type);
+
+async function writeLiveRequest(dir, value) {
+  await fs.mkdir(dir, { recursive: true });
+  await fs.writeFile(path.join(dir, LIVE_REQUEST_FILE), typeof value === 'string' ? value : JSON.stringify(value));
+}
+
+async function liveSetup({ store: wrapStore = (s) => s, registry: wrapRegistry = (r) => r, ...over } = {}) {
+  const s = await setup();
+  const factory = sessionFactory(registry);
+  const logs = [];
+  const runner = createRunner({ registry: wrapRegistry(factory.registry), store: wrapStore(s.store), results, now: () => T0, idImpl: ids(), logImpl: (m) => logs.push(m), ...over });
+  registry.addSessionRemovedListener(runner.onSessionRemoved);
+  return { ...s, factory, runner, logs };
+}
+
+test('a live attempt survives idle turns with no result', async () => {
+  registry._reset();
+  try {
+    const { store, job, events, ended, factory, runner } = await liveSetup();
+    let turns = 0;
+    scriptedWorker({ factory, handlers: { 'spec:author': () => IDLE }, onMessage: () => (++turns < 2 ? IDLE : doneBody()) });
+    await runner.launch(job, liveAction());
+    assert.equal(factory.calls[0].sdkOptions.maxTurns, undefined);
+    const attempt = lastAttempt(store, job.jobId);
+    const impl = factory.impls.get(attempt.sessionId);
+    await runner.review(job);
+    await factory.registry.sendInput(attempt.sessionId, 'What about colours?');
+    await runner.review(job);
+    await runner.drain();
+    assert.deepEqual(await ended(), [], 'two idle turns end nothing');
+    await factory.registry.sendInput(attempt.sessionId, 'Looks good, publish it.');
+    await runner.review(job);
+    await runner.drain();
+    assert.deepEqual((await ended()).map((e) => e.outcome), ['done']);
+    assert.deepEqual(await ofType(events, 'attempt-nudged'), []);
+    assert.deepEqual(impl.allInputs.slice(1), ['What about colours?', 'Looks good, publish it.'], 'the runner sent nothing');
+  } finally { registry._reset(); }
+});
+
+test('a live attempt is never stalled', async () => {
+  registry._reset();
+  try {
+    let t = T0;
+    const { job, ended, runner } = await liveSetup({ now: () => t });
+    await runner.launch(job, liveAction());
+    t = T0 + 24 * 60 * MIN;
+    await runner.review(job);
+    await runner.drain();
+    assert.deepEqual(await ended(), []);
+    assert.equal(runner.isLive(job.jobId), true);
+  } finally { registry._reset(); }
+});
+
+test('an invalid live result is sent back into the chat', async () => {
+  registry._reset();
+  try {
+    const { store, job, newJob, events, ended, factory, runner } = await liveSetup();
+    const first = (card) => card.jobId === job.jobId;
+    scriptedWorker({
+      factory,
+      handlers: { 'spec:author': ({ card }) => (first(card) ? doneBody({ status: 'finished' }) : HOLD) },
+      onMessage: (text, { card }) => (first(card) ? doneBody() : HOLD),
+    });
+    await runner.launch(job, liveAction());
+    const attempt = lastAttempt(store, job.jobId);
+    const impl = factory.impls.get(attempt.sessionId);
+    await runner.review(job);
+    await runner.drain();
+    assert.equal(impl.allInputs[1], liveInvalidText('status must be one of done|blocked|failed', attempt.dir));
+    assert.deepEqual(await ended(), [], 'not a failure');
+    assert.deepEqual(await ofType(events, 'attempt-nudged'), []);
+    await runner.review(job);
+    await runner.drain();
+    assert.deepEqual((await ended()).map((e) => e.outcome), ['done']);
+
+    const job2 = await newJob('j2');
+    await runner.launch(job2, liveAction());
+    const attempt2 = lastAttempt(store, 'j2');
+    await fs.writeFile(path.join(attempt2.dir, RESULT_FILE), '{ not json');
+    const impl2 = factory.impls.get(attempt2.sessionId);
+    endTurn(impl2);
+    await runner.review(job2);
+    await runner.drain();
+    assert.equal(impl2.lastInput, liveInvalidText((await readResult(attempt2.dir)).error, attempt2.dir));
+    assert.deepEqual(await ended('j2'), []);
+    assert.deepEqual(await ofType(events, 'attempt-nudged', 'j2'), []);
+  } finally { registry._reset(); }
+});
+
+test('a removed live attempt with an invalid result is interrupted, not failed', async () => {
+  registry._reset();
+  try {
+    const { store, job, newJob, ended, runner } = await liveSetup();
+    await runner.launch(job, liveAction());
+    const attempt = lastAttempt(store, job.jobId);
+    await writeValidResult(job, attempt, { status: 'finished' });
+    registry.closeSession(attempt.sessionId);
+    await runner.drain();
+    const [end] = await ended();
+    assert.deepEqual([end.outcome, end.detail, 'reason' in end], ['interrupted', 'status must be one of done|blocked|failed', false]);
+
+    const invalid = await newJob('j2');
+    const missing = await newJob('j3');
+    const valid = await newJob('j4');
+    const plain = await newJob('j5');
+    for (const j of [invalid, missing, valid]) await runner.launch(j, liveAction());
+    await runner.launch(plain, launchAction());
+    await writeValidResult(invalid, lastAttempt(store, 'j2'), { status: 'finished' });
+    await writeValidResult(valid, lastAttempt(store, 'j4'));
+    await writeValidResult(plain, lastAttempt(store, 'j5'), { status: 'finished' });
+    const restarted = createRunner({ registry: sessionFactory(registry).registry, store, results, now: () => T0, idImpl: ids('b'), logImpl: quiet });
+    for (const jobId of ['j2', 'j3', 'j4', 'j5']) await restarted.reconcile(store.get(jobId));
+    const one = async (jobId) => (await ended(jobId)).map((e) => [e.outcome, e.reason ?? null, e.detail ?? null]);
+    assert.deepEqual(await one('j2'), [['interrupted', null, 'status must be one of done|blocked|failed']]);
+    assert.deepEqual(await one('j3'), [['interrupted', null, `no ${RESULT_FILE}`]]);
+    assert.equal((await one('j4'))[0][0], 'done');
+    assert.deepEqual(await one('j5'), [['failed', 'invalid-result', 'status must be one of done|blocked|failed']], 'an unattended attempt is judged as before');
+  } finally { registry._reset(); }
+});
+
+test('live-request.json promotes the attempt and tells the worker', async () => {
+  registry._reset();
+  try {
+    const g = await gitSetup({ artifactRoot: 'ledger' });
+    const factory = sessionFactory(registry);
+    const runner = createRunner({ registry: factory.registry, store: g.store, now: () => T0, idImpl: ids(), logImpl: quiet });
+    const replies = [
+      () => doneBody({ status: 'blocked', summary: 'Need a style.', question: 'Pixel or vector?' }),
+      (publish) => publish(),
+    ];
+    scriptedWorker({
+      factory,
+      handlers: { 'spec:author': async ({ card }) => { await writeLiveRequest(card.attemptDir, { reason: 'Which art style?' }); return IDLE; } },
+      onMessage: (text, { publish }) => replies.shift()(publish),
+    });
+    await runner.launch(g.job, onRequestAction());
+    assert.equal(factory.calls[0].sdkOptions.maxTurns, undefined);
+    const attempt = lastAttempt(g.store, g.jobId);
+    const impl = factory.impls.get(attempt.sessionId);
+    assert.equal(runner.liveCount(), 1, 'counted until it goes live');
+    await runner.review(g.store.get(g.jobId));
+    await runner.drain();
+    const live = (await g.events()).filter((e) => e.type === 'attempt-live');
+    assert.deepEqual(live.map(({ attemptId, reason }) => ({ attemptId, reason })), [{ attemptId: attempt.attemptId, reason: 'Which art style?' }]);
+    assert.equal(impl.allInputs[1], LIVE_START_TEXT('Which art style?'));
+    assert.deepEqual([lastAttempt(g.store, g.jobId).liveChat, lastAttempt(g.store, g.jobId).liveRequest], [true, 'Which art style?']);
+    assert.equal(await exists(path.join(attempt.dir, LIVE_REQUEST_FILE)), true, 'the request is kept');
+    assert.equal(runner.liveCount(), 0);
+    assert.equal(runner.isLiveChat(attempt.sessionId), true);
+
+    await runner.review(g.store.get(g.jobId));
+    await runner.drain();
+    assert.match(impl.allInputs[2], /was rejected: ask the user in the chat instead of publishing a question/);
+    assert.ok(impl.allInputs[2].endsWith('Tell the user what you are fixing.'), 'sent back as the live text');
+    assert.equal((await g.events()).some((e) => e.type === 'attempt-ended' || e.type === 'attempt-nudged'), false);
+
+    await runner.review(g.store.get(g.jobId));
+    await runner.drain();
+    assert.equal(lastAttempt(g.store, g.jobId).outcome, 'done');
+  } finally { registry._reset(); }
+});
+
+test('a rejected attempt-live append is confirmed when it landed and retried when it did not', async () => {
+  registry._reset();
+  try {
+    let inject = null;
+    const flaky = (store) => ({
+      ...store,
+      async append(jobId, event) {
+        if (event.type === 'attempt-live' && inject) {
+          const landed = inject === 'land';
+          inject = null;
+          if (landed) await store.append(jobId, event);
+          throw new Error('injected attempt-live failure');
+        }
+        return store.append(jobId, event);
+      },
+    });
+    const { store, job, newJob, events, factory, runner, logs } = await liveSetup({ store: flaky });
+    for (const [j, mode] of [[job, 'fail'], [await newJob('j2'), 'land']]) {
+      await runner.launch(j, onRequestAction());
+      const attempt = lastAttempt(store, j.jobId);
+      const impl = factory.impls.get(attempt.sessionId);
+      await writeLiveRequest(attempt.dir, { reason: 'Need a playtest.' });
+      endTurn(impl);
+      inject = mode;
+      await runner.review(j);
+      await runner.drain();
+      if (mode === 'fail') {
+        assert.deepEqual(await ofType(events, 'attempt-live', j.jobId), []);
+        assert.equal(impl.allInputs.length, 1, 'nothing sent before the event lands');
+        assert.ok(logs.some((m) => m.includes('injected attempt-live failure')));
+        await runner.review(j);
+        await runner.drain();
+      }
+      assert.equal((await ofType(events, 'attempt-live', j.jobId)).length, 1, mode);
+      assert.equal(impl.lastInput, LIVE_START_TEXT('Need a playtest.'), mode);
+      assert.equal(runner.isLiveChat(attempt.sessionId), true, mode);
+    }
+  } finally { registry._reset(); }
+});
+
+test('result.json beats live-request.json', async () => {
+  registry._reset();
+  try {
+    const { store, job, newJob, events, ended, factory, runner, logs } = await liveSetup();
+    await runner.launch(job, onRequestAction());
+    const attempt = lastAttempt(store, job.jobId);
+    await writeValidResult(job, attempt);
+    await writeLiveRequest(attempt.dir, { reason: 'Need a playtest.' });
+    endTurn(factory.impls.get(attempt.sessionId));
+    await runner.review(job);
+    await runner.drain();
+    assert.deepEqual((await ended()).map((e) => e.outcome), ['done']);
+    assert.deepEqual(await ofType(events, 'attempt-live'), []);
+    assert.ok(logs.some((m) => m.includes(LIVE_REQUEST_FILE)), 'both files present is logged');
+
+    const job2 = await newJob('j2');
+    await runner.launch(job2, onRequestAction());
+    const attempt2 = lastAttempt(store, 'j2');
+    await fs.writeFile(path.join(attempt2.dir, RESULT_FILE), '{ not json');
+    await writeLiveRequest(attempt2.dir, { reason: 'Need a playtest.' });
+    endTurn(factory.impls.get(attempt2.sessionId));
+    await runner.review(job2);
+    await runner.drain();
+    assert.deepEqual(await ofType(events, 'attempt-live', 'j2'), [], 'an unparseable result is still a result');
+    assert.deepEqual((await ofType(events, 'attempt-nudged', 'j2')).map((e) => e.kind), ['result']);
+    assert.equal(runner.isLiveChat(attempt2.sessionId), false);
+  } finally { registry._reset(); }
+});
+
+test('live-request.json is ignored for a phase that is not on-request', async () => {
+  registry._reset();
+  try {
+    const { store, newJob, events, factory, runner } = await liveSetup();
+    const cases = [
+      ['j1', launchAction(), { reason: 'Need a playtest.' }],
+      ['j2', onRequestAction(), { reason: '   ' }],
+      ['j3', onRequestAction(), { reason: 'x'.repeat(1001) }],
+      ['j4', onRequestAction(), 'not json'],
+    ];
+    for (const [jobId, action, request] of cases) {
+      const j = jobId === 'j1' ? store.get('j1') : await newJob(jobId);
+      await runner.launch(j, action);
+      const attempt = lastAttempt(store, jobId);
+      await writeLiveRequest(attempt.dir, request);
+      endTurn(factory.impls.get(attempt.sessionId));
+      await runner.review(j);
+      await runner.drain();
+      assert.deepEqual(await ofType(events, 'attempt-live', jobId), [], jobId);
+      assert.deepEqual((await ofType(events, 'attempt-nudged', jobId)).map((e) => e.kind), ['result'], `${jobId}: the normal nudge`);
+    }
+  } finally { registry._reset(); }
+});
+
+test('going live and ending notify the session\'s clients', async () => {
+  registry._reset();
+  try {
+    const order = [];
+    let runnerRef;
+    const recording = (reg) => ({
+      ...reg,
+      notifyClients(id, frame) {
+        order.push(`notify:${frame.live}`);
+        return reg.notifyClients(id, frame);
+      },
+      closeSession(id) {
+        order.push(`close:${runnerRef.isLiveChat(id)}`);
+        return reg.closeSession(id);
+      },
+    });
+    const { store, job, newJob, factory, runner } = await liveSetup({ registry: recording });
+    runnerRef = runner;
+    const capabilities = (ws) => ws.sent.filter((m) => m.type === 'cockpit:capabilities');
+
+    await runner.launch(job, liveAction());
+    const attempt = lastAttempt(store, job.jobId);
+    assert.deepEqual(order, ['notify:true']);
+    assert.equal(runner.isLiveChat(attempt.sessionId), true);
+    const ws = fakeWs();
+    registry.attachClient(attempt.sessionId, ws);
+    await writeValidResult(job, attempt);
+    endTurn(factory.impls.get(attempt.sessionId));
+    await runner.review(job);
+    await runner.drain();
+    assert.deepEqual(order, ['notify:true', 'notify:false', 'close:false'], 'live: false arrives before the row closes');
+    assert.deepEqual(capabilities(ws), [{ type: 'cockpit:capabilities', live: false }]);
+
+    order.length = 0;
+    const job2 = await newJob('j2');
+    await runner.launch(job2, onRequestAction());
+    const attempt2 = lastAttempt(store, 'j2');
+    assert.deepEqual(order, [], 'an on-request launch is not live yet');
+    const ws2 = fakeWs();
+    registry.attachClient(attempt2.sessionId, ws2);
+    await writeLiveRequest(attempt2.dir, { reason: 'Need a playtest.' });
+    endTurn(factory.impls.get(attempt2.sessionId));
+    await runner.review(job2);
+    await runner.drain();
+    assert.deepEqual(capabilities(ws2), [{ type: 'cockpit:capabilities', live: true }]);
+    await runner.stopAttempt('j2');
+    await runner.drain();
+    assert.deepEqual(order, ['notify:true', 'notify:false', 'close:false']);
+    assert.deepEqual(capabilities(ws2).at(-1), { type: 'cockpit:capabilities', live: false });
+  } finally { registry._reset(); }
+});
+
+test('a live session\'s asks reach the user', async () => {
+  registry._reset();
+  try {
+    const { store, job, newJob, factory, runner } = await liveSetup();
+    registry.addApprovalInterceptor(runner.onApprovalRequest);
+    await runner.launch(job, liveAction());
+    const sessionId = lastAttempt(store, job.jobId).sessionId;
+    const worker = factory.impls.get(sessionId);
+    worker.emitApprovalRequest({ questions: [{ question: 'Pixel or vector?' }] }, 'AskUserQuestion');
+    assert.deepEqual(registry.get(sessionId).pendingApprovals.map((r) => r.toolName), ['AskUserQuestion'], 'not decided: it reaches the user');
+    assert.deepEqual(await worker.emitApprovalRequest({ file_path: 'a.md' }, 'Edit'), { behavior: 'allow', updatedInput: { file_path: 'a.md' } });
+
+    const job2 = await newJob('j2');
+    await runner.launch(job2, launchAction());
+    const unattended = factory.impls.get(lastAttempt(store, 'j2').sessionId);
+    assert.deepEqual(await unattended.emitApprovalRequest({ file_path: 'a.md' }, 'Edit'), { behavior: 'deny', message: UNATTENDED_DENY_MESSAGE });
+
+    const job3 = await liveJob(store, { jobId: 'j3', workerPermissionMode: 'default' });
+    await runner.launch(job3, liveAction());
+    const askingId = lastAttempt(store, 'j3').sessionId;
+    factory.impls.get(askingId).emitApprovalRequest({ file_path: 'a.md' }, 'Edit');
+    assert.deepEqual(registry.get(askingId).pendingApprovals.map((r) => r.toolName), ['Edit'], 'outside an auto-allow mode the user decides');
+  } finally { registry._reset(); }
+});
+
+test('liveCount excludes live chats', async () => {
+  registry._reset();
+  try {
+    const { job, newJob, runner } = await liveSetup();
+    await runner.launch(job, liveAction());
+    assert.equal(runner.liveCount(), 0);
+    await runner.launch(await newJob('j2'), launchAction());
+    assert.equal(runner.liveCount(), 1);
+    assert.deepEqual([runner.isLive('j1'), runner.isLive('j2')], [true, true]);
+  } finally { registry._reset(); }
+});
+
+test('handOver sends once asked and reports a missing chat', async () => {
+  registry._reset();
+  try {
+    let refuse = false;
+    const refusing = (reg) => ({ ...reg, sendInput: (id, text) => (refuse && text === HAND_OVER_TEXT ? Promise.reject(new Error('queue closed')) : reg.sendInput(id, text)) });
+    const { store, job, newJob, factory, runner } = await liveSetup({ registry: refusing });
+    const job2 = await newJob('j2');
+    await runner.launch(job2, launchAction());
+    assert.equal(await runner.handOver('j2', lastAttempt(store, 'j2').attemptId), false, 'not a live chat');
+    await runner.launch(job, liveAction());
+    const attempt = lastAttempt(store, job.jobId);
+    const impl = factory.impls.get(attempt.sessionId);
+    assert.equal(await runner.handOver(job.jobId, 'other'), false, 'another attempt');
+    assert.equal(await runner.handOver('nope', attempt.attemptId), false, 'no such job');
+    assert.equal(await runner.handOver(job.jobId, attempt.attemptId), true);
+    assert.equal(impl.lastInput, HAND_OVER_TEXT);
+    refuse = true;
+    await assert.rejects(runner.handOver(job.jobId, attempt.attemptId), /queue closed/);
+    await runner.stopAttempt(job.jobId);
+    await runner.drain();
+    assert.equal(await runner.handOver(job.jobId, attempt.attemptId), false, 'ended');
+    assert.equal(runner.isLiveChat(attempt.sessionId), false);
   } finally { registry._reset(); }
 });
