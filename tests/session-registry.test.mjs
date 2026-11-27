@@ -31,6 +31,26 @@ test('attachClient sends hello then replays buffered messages', () => {
   assert.equal(ws.sent[1].message.subtype, 'init');
 });
 
+test('notifyClients sends to attached clients and refuses non-cockpit frames', () => {
+  registry._reset();
+  const row = registry.createSession({ cwd: '/tmp', startSessionImpl: fakeStartSession() });
+  const ws = fakeWs();
+  const detached = fakeWs();
+  registry.attachClient(row.id, ws);
+  registry.attachClient(row.id, detached);
+  registry.detachClient(row.id, detached);
+  ws.sent.length = 0;
+  detached.sent.length = 0;
+  registry.notifyClients(row.id, { type: 'cockpit:capabilities', live: true });
+  assert.deepEqual(ws.sent, [{ type: 'cockpit:capabilities', live: true }]);
+  assert.deepEqual(detached.sent, []);
+  registry.notifyClients('unknown-id', { type: 'cockpit:capabilities', live: true });
+  assert.throws(() => registry.notifyClients(row.id, { type: 'sdk:message', message: {} }), /cockpit:/);
+  assert.throws(() => registry.notifyClients(row.id, {}), /cockpit:/);
+  assert.throws(() => registry.notifyClients('unknown-id', { type: 'state' }), /cockpit:/);
+  assert.equal(ws.sent.length, 1);
+});
+
 test('providerSessionId tracks message.session_id and preserves the legacy alias', () => {
   registry._reset();
   const startSessionImpl = fakeStartSession();

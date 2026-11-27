@@ -168,8 +168,10 @@ export const ev = {
 };
 
 const CARD_HEADING = '# Superagent job card';
-// A handler returning HOLD leaves the turn running with no result.json.
+// A handler returning HOLD leaves the turn running with no result.json; one
+// returning IDLE ends the turn (a `result` message) without publishing one.
 export const HOLD = Symbol('hold');
+export const IDLE = Symbol('idle');
 
 export function parseCard(text) {
   const match = /```json\n([\s\S]*?)\n```/.exec(text);
@@ -191,10 +193,13 @@ export function parseCard(text) {
 //   whose evidence lists that commit, if any (and the task's verify command
 //   as a passing check). `commitOutputs` plays a worker of a legacy job (no
 //   `artifactRoot`), which commits its outputs together with `files`.
-// Nudges (any later sendInput) are left unanswered.
-export function scriptedWorker({ factory, handlers, commitOutputs = false }) {
+// Without onMessage, later user turns (any later sendInput) are left
+// unanswered, except that a rejection nudge ends its turn unchanged. With
+// onMessage(text, ctx) they are answered like a card, by a body, IDLE or HOLD.
+export function scriptedWorker({ factory, handlers, onMessage = null, commitOutputs = false }) {
   const log = [];
   const errors = [];
+  const cardsBySession = new Map();
   const original = factory.registry.sendInput;
 
   function commit(card, files, message, repoId = 'primary') {
@@ -242,10 +247,37 @@ export function scriptedWorker({ factory, handlers, commitOutputs = false }) {
     await fs.rename(tmp, path.join(card.attemptDir, 'result.json'));
   }
 
+  const contextFor = (card) => ({
+    card,
+    commit: (files, message, repoId) => commit(card, files, message, repoId),
+    publish: (fields, opts) => publish(card, fields, opts),
+  });
+
+  async function answer(id, card, respond) {
+    let body;
+    try {
+      body = await respond();
+      if (body === HOLD) return null;
+      if (body !== IDLE && card.resultVia !== 'final-message') await writeResult(card, body);
+    } catch (err) {
+      errors.push(err);
+      throw err;
+    }
+    const published = body !== IDLE && card.resultVia === 'final-message';
+    const impl = factory.impls.get(id);
+    impl.emitMessage({ type: 'result', subtype: 'success', ...(published ? { result: JSON.stringify(body) } : {}) });
+    impl.emitState('idle');
+    return body === IDLE ? null : body;
+  }
+
   factory.registry.sendInput = async (id, text) => {
     await original(id, text);
     if (!String(text).startsWith(CARD_HEADING)) {
-      // A rejection nudge: this worker ignores it and ends its turn unchanged.
+      const card = cardsBySession.get(id);
+      if (onMessage && card) {
+        await answer(id, card, () => onMessage(String(text), contextFor(card)));
+        return;
+      }
       if (/^Your (`result\.json`|result) .*was rejected: /.test(String(text))) {
         const impl = factory.impls.get(id);
         impl.emitMessage({ type: 'result', subtype: 'success' });
@@ -254,26 +286,14 @@ export function scriptedWorker({ factory, handlers, commitOutputs = false }) {
       return;
     }
     const card = parseCard(text);
+    cardsBySession.set(id, card);
     const entry = { card, body: null };
     log.push(entry);
-    try {
-      const handler = handlers[`${card.phaseId}:${card.purpose}`] ?? handlers[card.purpose];
+    const handler = handlers[`${card.phaseId}:${card.purpose}`] ?? handlers[card.purpose];
+    entry.body = await answer(id, card, () => {
       if (!handler) throw new Error(`scriptedWorker: no handler for ${card.phaseId}:${card.purpose}`);
-      const body = await handler({
-        card,
-        commit: (files, message, repoId) => commit(card, files, message, repoId),
-        publish: (fields, opts) => publish(card, fields, opts),
-      });
-      if (body === HOLD) return;
-      entry.body = body;
-      if (card.resultVia !== 'final-message') await writeResult(card, body);
-    } catch (err) {
-      errors.push(err);
-      throw err;
-    }
-    const impl = factory.impls.get(id);
-    impl.emitMessage({ type: 'result', subtype: 'success', ...(card.resultVia === 'final-message' ? { result: JSON.stringify(entry.body) } : {}) });
-    impl.emitState('idle');
+      return handler(contextFor(card));
+    });
   };
 
   return { log, errors, cards: () => log.map((e) => e.card) };

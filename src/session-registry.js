@@ -1604,6 +1604,13 @@ function broadcastSummary(id) {
   broadcast(id, { type: 'cockpit:state', session: toSummary(row) });
 }
 
+// For a supervisor telling a row's tabs about state the registry does not own
+// (superagent's live capability); only cockpit frames, never an SDK message.
+export function notifyClients(id, frame) {
+  if (typeof frame?.type !== 'string' || !frame.type.startsWith('cockpit:')) throw new Error('notifyClients only sends cockpit: frames');
+  broadcast(id, frame);
+}
+
 function broadcast(id, payload) {
   const row = sessions.get(id);
   if (!row) return;

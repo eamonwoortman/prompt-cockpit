@@ -27,13 +27,20 @@
 //   (reconcile).
 // - Context drift (spike S2): PreCompact is an observation point only. The hook
 //   logs a `precompact` event and lets compaction continue.
+// - Live chats (docs/superpowers/specs/2026-11-27-superagent-job-modes-design.md,
+//   "Live attempts"): launched live (liveChat) or promoted by live-request.json
+//   on a liveOnRequest phase. No nudge, no stall, and an invalid result goes
+//   back into the chat; once the chat is gone only a valid result finishes it,
+//   anything else is interrupted. Its asks are not denied, and the session's
+//   clients get a cockpit:capabilities frame when it goes live and ends.
 //
 // One finish per attempt: every path that may end an attempt (turn end,
 // stall, removal, stopAttempt, launch failure) calls claim() before its first
 // await. claim() is synchronous and refuses if live.finishing is already set,
 // so two paths racing on one attempt can never both append attempt-ended. The
-// nudge is the only non-terminal claimer: it releases the claim and replays a
-// removal recorded meanwhile.
+// nudge, a live turn end without a valid result and a promotion are the
+// non-terminal claimers: they release the claim and replay a removal recorded
+// meanwhile.
 //
 // In-place safety gate (Plan 7): beforeSession(job) is the last await before
 // createSession for a job with an in-place repo, since the budget check,
@@ -47,17 +54,20 @@
 // attempt up by session id and either can fire during that await (same reason
 // as src/autopilot.js:517).
 import { randomUUID } from 'node:crypto';
-import { mkdir, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { writeJsonAtomic } from '../json-store.js';
+import { AUTO_ALLOW_MODES } from '../permissions.js';
 import { RESULT_FILE, attemptDir, outcomeForResult, primaryRepo, readResult, validateResult } from './results.js';
-import { READ_ONLY_ROLES, READ_ONLY_TOOLS, buildWorkerPrompt, denyMessageFor, nudgeText } from './prompts.js';
+import { HAND_OVER_TEXT, LIVE_START_TEXT, READ_ONLY_ROLES, READ_ONLY_TOOLS, buildWorkerPrompt, denyMessageFor, liveInvalidText, nudgeText } from './prompts.js';
 import { folderChangedEvent } from './inplace.js';
 import { roundTriagePath } from './feedback.js';
 import { attemptContext, failureSignature } from './sequencer.js';
 import { defaultGit } from './worktree.js';
 
 export const PROGRESS_TYPES = new Set(['assistant', 'user', 'result']);
+export const LIVE_REQUEST_FILE = 'live-request.json';
+const LIVE_REASON_MAX_CHARS = 1000;
 
 export const FAILURE_DETAIL_CHARS = 500;
 // The signature is normalised for repeated-error matching; `detail` keeps the
@@ -86,6 +96,24 @@ export function extractResultJson(text) {
   const parsed = fenced ? parse(fenced[1]) : (parse(text) ?? parse(text.slice(text.indexOf('{'), text.lastIndexOf('}') + 1)));
   const value = parsed?.value;
   return value !== null && typeof value === 'object' && !Array.isArray(value) ? value : null;
+}
+
+// { state: 'missing' }, { state: 'invalid' } or { state: 'valid', reason }.
+async function readLiveRequest(dir) {
+  let text;
+  try {
+    text = await readFile(path.join(dir, LIVE_REQUEST_FILE), 'utf8');
+  } catch (err) {
+    return { state: err.code === 'ENOENT' ? 'missing' : 'invalid' };
+  }
+  let value;
+  try {
+    value = JSON.parse(text.charCodeAt(0) === 0xfeff ? text.slice(1) : text);
+  } catch {
+    return { state: 'invalid' };
+  }
+  const reason = typeof value?.reason === 'string' ? value.reason.trim() : '';
+  return reason.length >= 1 && reason.length <= LIVE_REASON_MAX_CHARS ? { state: 'valid', reason } : { state: 'invalid' };
 }
 
 export function createRunner({
@@ -149,8 +177,17 @@ export function createRunner({
     return row ? sumTokens(row.usageAcc?.totals) : live.tokens;
   }
 
+  function notify(live, flag) {
+    try {
+      registry.notifyClients(live.sessionId, { type: 'cockpit:capabilities', live: flag });
+    } catch (err) {
+      log(`could not tell the clients of session ${live.sessionId} about attempt ${live.attemptId}`, err);
+    }
+  }
+
   async function finish(live, outcome) {
     live.intended = true;
+    if (live.liveChat) notify(live, false);
     const payload = { ...outcome, tokens: tokensOf(live) };
     try {
       await store.append(live.jobId, endedEvent(live, payload));
@@ -275,6 +312,21 @@ export function createRunner({
     };
   }
 
+  // A live attempt's one classification: { payload } finishes it, { error } is
+  // a result the worker can still fix, {} is no result at all.
+  function classifyLive(verdict) {
+    if (verdict.payload) return { payload: verdict.payload };
+    if (verdict.invalid) return { error: verdict.invalid.detail ?? 'invalid result' };
+    if (verdict.read?.state === 'unparseable') return { error: verdict.read.error };
+    return {};
+  }
+
+  // With the chat gone there is no one to fix it in: never a failure.
+  function liveGoneOutcome(verdict) {
+    const { payload, error } = classifyLive(verdict);
+    return payload ?? { outcome: 'interrupted', detail: error ?? `no ${RESULT_FILE}` };
+  }
+
   function releaseClaim(live) {
     live.finishing = null;
     const reason = live.removedReason;
@@ -296,7 +348,7 @@ export function createRunner({
     claim(live, async () => {
       await materialize(live);
       const verdict = await judge(live, store.get(live.jobId), contextOf(live));
-      await finish(live, verdict.payload ?? failed('no-result', `session ${reason}`));
+      await finish(live, live.liveChat ? liveGoneOutcome(verdict) : (verdict.payload ?? failed('no-result', `session ${reason}`)));
     });
   }
 
@@ -323,9 +375,52 @@ export function createRunner({
     releaseClaim(live);
   }
 
+  // The live counterpart of nudge(): nothing recorded, and the next turn end
+  // is judged afresh whether or not there is anything to tell the worker.
+  async function tellLive(live, text) {
+    live.sawResult = false;
+    const row = registry.get(live.sessionId);
+    if (text && row && !stopping) {
+      live.promptSeq = row.eventLog.nextSeq - 1;
+      try {
+        await registry.sendInput(row.id, text);
+      } catch (err) {
+        if (registry.get(row.id)) log(`could not send attempt ${live.attemptId} a message`, err);
+      }
+    }
+    releaseClaim(live);
+  }
+
+  // Spec "Live on request". A failed append leaves sawResult set, so the next
+  // review tries again.
+  async function promote(live, reason) {
+    try {
+      await store.append(live.jobId, { type: 'attempt-live', attemptId: live.attemptId, reason });
+    } catch (err) {
+      const job = await store.load(live.jobId).catch(() => null);
+      if (!job?.attempts.some((a) => a.attemptId === live.attemptId && a.liveChat)) {
+        log(`could not record attempt ${live.attemptId} going live, will retry`, err);
+        return releaseClaim(live);
+      }
+      log(`attempt-live for attempt ${live.attemptId} reported failure but landed`, err);
+    }
+    live.liveChat = true;
+    notify(live, true);
+    return tellLive(live, LIVE_START_TEXT(reason));
+  }
+
   async function processTurnEnd(live) {
     await materialize(live);
     const verdict = await judge(live, store.get(live.jobId), contextOf(live));
+    if (live.liveChat) {
+      const { payload, error } = classifyLive(verdict);
+      return payload ? finish(live, payload) : tellLive(live, error != null ? liveInvalidText(error, live.dir) : null);
+    }
+    if (live.liveOnRequest) {
+      const request = await readLiveRequest(live.dir);
+      if (verdict.read.state === 'missing' && request.state === 'valid') return promote(live, request.reason);
+      if (verdict.read.state !== 'missing' && request.state !== 'missing') log(`attempt ${live.attemptId} wrote ${RESULT_FILE} and ${LIVE_REQUEST_FILE}; the result wins`);
+    }
     if (verdict.payload) return finish(live, verdict.payload);
     if (verdict.invalid) return live.nudge === null ? nudge(live, verdict.invalid) : finish(live, verdict.invalid);
     if (live.nudge === null) return nudge(live);
@@ -368,7 +463,7 @@ export function createRunner({
       return;
     }
     const stallMinutes = job.limits.stallMinutes;
-    if (row.pendingApprovals.length === 0 && now() - live.lastProgressAt >= stallMinutes * 60_000) {
+    if (!live.liveChat && row.pendingApprovals.length === 0 && now() - live.lastProgressAt >= stallMinutes * 60_000) {
       await claim(live, () => finish(live, failed('stalled', `no worker progress for ${stallMinutes} minutes`)));
     }
   }
@@ -576,7 +671,7 @@ export function createRunner({
         name: null,
         sdkOptions: {
           additionalDirectories: current.repos.filter((r) => r !== primary).map((r) => r.worktree),
-          maxTurns: action.maxTurns,
+          maxTurns: action.maxTurns ?? undefined,
           appendSystemPrompt: prompt.system,
           interceptEveryPermission: true,
           hooks: { PreCompact: [{ hooks: [preCompactHook(jobId, attemptId)] }] },
@@ -591,6 +686,7 @@ export function createRunner({
     live.promptSeq = live.scannedThrough = row.eventLog.nextSeq - 1;
     live.lastProgressAt = now();
     bySession.set(row.id, live);
+    if (live.liveChat) notify(live, true);
 
     try {
       await store.append(jobId, { type: 'attempt-session', attemptId, sessionId: row.id });
@@ -614,8 +710,10 @@ export function createRunner({
     for (const attempt of job.attempts) {
       if (attempt.outcome) continue;
       if (lives.get(job.jobId)?.attemptId === attempt.attemptId) continue;
-      const verdict = attempt.dir ? await judge({ ...attempt, jobId: job.jobId }, job, attemptContext(job, attempt)) : {};
-      await store.append(job.jobId, { type: 'attempt-ended', attemptId: attempt.attemptId, ...(verdict.payload ?? verdict.invalid ?? { outcome: 'interrupted' }), tokens: null });
+      const context = attemptContext(job, attempt);
+      const verdict = attempt.dir ? await judge({ ...attempt, jobId: job.jobId }, job, context) : {};
+      const outcome = context.liveChat ? liveGoneOutcome(verdict) : (verdict.payload ?? verdict.invalid ?? { outcome: 'interrupted' });
+      await store.append(job.jobId, { type: 'attempt-ended', attemptId: attempt.attemptId, ...outcome, tokens: null });
     }
   }
 
@@ -641,11 +739,29 @@ export function createRunner({
   // In `auto` mode the SDK does not call canUseTool for ordinary tools
   // (confirmed by the 2026-11-04 probe), so this deny rule only covers the
   // asks the SDK actually makes. Ownership outlives the attempt: a row whose
-  // close failed, or that shutdown has yet to close, is still denied.
-  function onApprovalRequest({ row }) {
+  // close failed, or that shutdown has yet to close, is still denied. A live
+  // chat's asks are allowed as its permission mode would, except
+  // AskUserQuestion, and the rest reach the user (no decision).
+  function isLiveChat(sessionId) {
+    const live = bySession.get(sessionId);
+    return live?.liveChat === true && !live.finishing;
+  }
+
+  function onApprovalRequest({ row, request }) {
     const phaseKind = ownedPhaseKinds.get(row?.id);
     if (phaseKind === undefined) return null;
-    return { behavior: 'deny', message: denyMessageFor(phaseKind) };
+    if (!isLiveChat(row.id)) return { behavior: 'deny', message: denyMessageFor(phaseKind) };
+    const job = store.get(bySession.get(row.id).jobId);
+    return AUTO_ALLOW_MODES.has(job?.workerPermissionMode) && request?.toolName !== 'AskUserQuestion' ? { behavior: 'allow', updatedInput: request.input } : null;
+  }
+
+  async function handOver(jobId, attemptId) {
+    const live = lives.get(jobId);
+    if (!live || live.attemptId !== attemptId || !live.liveChat || live.intended) return false;
+    const row = registry.get(live.sessionId);
+    if (!row) return false;
+    await registry.sendInput(row.id, HAND_OVER_TEXT);
+    return true;
   }
 
   function onSessionRemoved({ id, reason }) {
@@ -666,8 +782,10 @@ export function createRunner({
     stopAttempt,
     onApprovalRequest,
     onSessionRemoved,
+    handOver,
     ownsSession: (sessionId) => ownedPhaseKinds.has(sessionId),
-    liveCount: () => lives.size,
+    isLiveChat,
+    liveCount: () => [...lives.values()].filter((live) => !live.liveChat).length,
     isLive: (jobId) => lives.has(jobId),
     setStopping(flag) {
       stopping = Boolean(flag);
