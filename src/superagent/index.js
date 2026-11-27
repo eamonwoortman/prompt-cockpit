@@ -480,7 +480,7 @@ export function createSuperagent({
     if (stopping || stopRequested.has(jobId) || controller.signal.aborted) return true;
     const job = store.get(jobId);
     if (job?.state !== 'running' || hasDecision(job, action.forAttemptId)) return true;
-    return attemptsFor(job, action.phase, action.task ?? null).at(-1)?.attemptId !== action.forAttemptId;
+    return attemptsFor(job, action.phase, action.task ?? null, currentRound(job), action.checkpointRound ?? 0).at(-1)?.attemptId !== action.forAttemptId;
   }
 
   function decisionEvent(job, action, request, result) {

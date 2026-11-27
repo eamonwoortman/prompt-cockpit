@@ -14,7 +14,7 @@ const { reviewLoop, pickTask, taskStatus, routeTestFailure, buildFixTask } = seq
 const T0 = 1_000_000;
 const ctx = (over = {}) => ({ now: T0, liveSessions: 0, maxConcurrentSessions: 3, ...over });
 const limits = jobCreated().limits;
-const AUTHOR_EXTRAS = { purpose: 'author', round: null, final: false, taskDef: null, reviewFindings: null, contested: null, handoff: null, openQuestions: null, askedIds: null };
+const AUTHOR_EXTRAS = { purpose: 'author', round: null, final: false, taskDef: null, reviewFindings: null, contested: null, handoff: null, openQuestions: null, askedIds: null, liveChat: false, liveOnRequest: false };
 
 const started = (id, n, over = {}) => ({ type: 'attempt-started', attemptId: id, phase: 'spec', task: null, role: 'spec-writer', model: 'claude-opus-5-5', n, recovery: n > 1, previousAttemptId: n > 1 ? `a${n - 1}` : null, dir: '/d', ...over });
 const ended = (id, outcome, over = {}) => ({ type: 'attempt-ended', attemptId: id, outcome, ...over });
@@ -274,7 +274,7 @@ test('reviewLoop: injected failures - two failed reviewers before the first succ
 const atReview = (...specs) => m2(...upTo('spec-review'), ...specs.flatMap(attempt));
 const launchOf = (job, role, over) => ({
   type: 'launch', task: null, role, model: job.models[role].model, effort: job.models[role].effort ?? null, maxTurns: job.models[role].maxTurns,
-  n: 1, recovery: false, previousAttemptId: null, round: null, final: false, taskDef: null, reviewFindings: null, contested: null, handoff: null, openQuestions: null, askedIds: null, ...over,
+  n: 1, recovery: false, previousAttemptId: null, round: null, final: false, taskDef: null, reviewFindings: null, contested: null, handoff: null, openQuestions: null, askedIds: null, liveChat: false, liveOnRequest: false, ...over,
 });
 
 test('nextAction: with defaults (attemptsPerPhase 3) reviewer 1, fix 1, reviewer 2 is NOT stopped by the cap', () => {
@@ -509,21 +509,22 @@ test('nextAction: author phases of milestone-2 launch as in Plan 2 with purpose 
 });
 
 const contextOf = (job, id) => sequencer.attemptContext(job, job.attempts.find((a) => a.attemptId === id));
+const CONTEXT_EXTRAS = { liveChat: false, liveOnRequest: false, checkpointRound: 0, checkpointBaseline: null };
 
 test('attemptContext rebuilds taskDef, contested and reviewFindings from the job', () => {
   const T1 = taskCreated('T1', { verify: 'npm test' });
   const T2 = taskCreated('T2');
 
   const author = m2(started('a1', 1));
-  assert.deepEqual(contextOf(author, 'a1'), { purpose: 'author', round: null, final: false, task: null, taskDef: null, reviewFindings: null, contested: null, openQuestions: null, askedIds: null });
+  assert.deepEqual(contextOf(author, 'a1'), { purpose: 'author', round: null, final: false, task: null, taskDef: null, reviewFindings: null, contested: null, openQuestions: null, askedIds: null, ...CONTEXT_EXTRAS });
 
   const implementing = atImplement([T1, T2], ...forTask('T2', [{ purpose: 'implement', outcome: null, id: 'i1' }]));
-  assert.deepEqual(contextOf(implementing, 'i1'), { purpose: 'implement', round: null, final: false, task: 'T2', taskDef: T2, reviewFindings: null, contested: null, openQuestions: null, askedIds: null });
+  assert.deepEqual(contextOf(implementing, 'i1'), { purpose: 'implement', round: null, final: false, task: 'T2', taskDef: T2, reviewFindings: null, contested: null, openQuestions: null, askedIds: null, ...CONTEXT_EXTRAS });
 
   const reviewed = [{ purpose: 'implement' }, trev(1, 'changes', [{ ...F('m1', 'blocker'), disposition: 'open' }, F('m2')])];
   const taskFix = atImplement([T1], ...forTask('T1', [...reviewed, { purpose: 'fix', round: 1, outcome: null, id: 'tf1' }]));
   const before = atImplement([T1], ...forTask('T1', reviewed));
-  assert.deepEqual(contextOf(taskFix, 'tf1'), { purpose: 'fix', round: 1, final: false, task: 'T1', taskDef: T1, reviewFindings: [F('m1', 'blocker'), F('m2')], contested: null, openQuestions: null, askedIds: null });
+  assert.deepEqual(contextOf(taskFix, 'tf1'), { purpose: 'fix', round: 1, final: false, task: 'T1', taskDef: T1, reviewFindings: [F('m1', 'blocker'), F('m2')], contested: null, openQuestions: null, askedIds: null, ...CONTEXT_EXTRAS });
   assert.deepEqual(contextOf(taskFix, 'tf1').reviewFindings, nextAction(before, ctx()).reviewFindings, 'the same findings the launch action carried');
 
   const phaseFix = atReview(rev(1, 'changes', [F('b1', 'blocker')]), fix(1, { b1: 'fixed' }), rev(2, 'changes', [F('b2', 'major')]), { purpose: 'fix', round: 2, outcome: null, id: 'pf2' });
@@ -532,12 +533,12 @@ test('attemptContext rebuilds taskDef, contested and reviewFindings from the job
 
   const capped = [rev(1, 'changes', [F('b1', 'blocker')]), fix(1, { b1: 'open' }), rev(2, 'changes', [F('b1', 'blocker')]), fix(2, { b1: 'open' }), rev(3, 'changes', [F('b1', 'blocker'), F('b2', 'blocker')]), fix(3, { b1: 'declined: no', b2: 'fixed' }, true)];
   const verifying = atReview(...capped, { purpose: 'verify', outcome: null, id: 'v1' });
-  assert.deepEqual(contextOf(verifying, 'v1'), { purpose: 'verify', round: null, final: false, task: null, taskDef: null, reviewFindings: null, contested: ['b1'], openQuestions: null, askedIds: null });
+  assert.deepEqual(contextOf(verifying, 'v1'), { purpose: 'verify', round: null, final: false, task: null, taskDef: null, reviewFindings: null, contested: ['b1'], openQuestions: null, askedIds: null, ...CONTEXT_EXTRAS });
   assert.deepEqual(contextOf(verifying, 'v1').contested, nextAction(atReview(...capped), ctx()).contested);
 
   const taskCapped = forTask('T1', [{ purpose: 'implement' }, trev(1, 'changes', [F('b1', 'blocker')]), fix(1, { b1: 'fixed' }), trev(2, 'changes', [F('b1', 'blocker')]), fix(2, { b1: 'declined: works as intended' }, true)]);
   const taskVerifying = atImplement([T1], ...taskCapped, ...forTask('T1', [{ purpose: 'verify', outcome: null, id: 'tv1' }]));
-  assert.deepEqual(contextOf(taskVerifying, 'tv1'), { purpose: 'verify', round: null, final: false, task: 'T1', taskDef: T1, reviewFindings: null, contested: ['b1'], openQuestions: null, askedIds: null });
+  assert.deepEqual(contextOf(taskVerifying, 'tv1'), { purpose: 'verify', round: null, final: false, task: 'T1', taskDef: T1, reviewFindings: null, contested: ['b1'], openQuestions: null, askedIds: null, ...CONTEXT_EXTRAS });
 
   const finalFix = atReview(rev(1, 'changes', [F('b1', 'blocker')]), { purpose: 'fix', round: 1, final: true, outcome: null, id: 'ff1' });
   assert.equal(contextOf(finalFix, 'ff1').final, true);
@@ -943,7 +944,7 @@ test('the extra round in a task loop', () => {
 
 test('attemptContext rebuilds the extra-round fix', () => {
   const fixing = extra(...confirmedB1, ...answered('v1'), { purpose: 'fix', round: 2, final: true, outcome: null, id: 'xf2' });
-  assert.deepEqual(contextOf(fixing, 'xf2'), { purpose: 'fix', round: 2, final: true, task: null, taskDef: null, reviewFindings: [B1], contested: null, openQuestions: null, askedIds: null });
+  assert.deepEqual(contextOf(fixing, 'xf2'), { purpose: 'fix', round: 2, final: true, task: null, taskDef: null, reviewFindings: [B1], contested: null, openQuestions: null, askedIds: null, ...CONTEXT_EXTRAS });
   const verifying = extra(...confirmedB1, ...answered('v1'), fix(2, { B1: 'fixed' }, true), rev(2, 'changes', [B2]), { purpose: 'verify', round: 2, outcome: null, id: 'xv2' });
   assert.deepEqual(contextOf(verifying, 'xv2').contested, ['B2']);
 });
@@ -1097,7 +1098,7 @@ test('an interrupted stand-in answer relaunches the stand-in on the same batch',
 });
 
 test('attemptContext rebuilds ask and answer context', () => {
-  const NONE = { round: null, task: null, taskDef: null, reviewFindings: null, contested: null };
+  const NONE = { round: null, task: null, taskDef: null, reviewFindings: null, contested: null, ...CONTEXT_EXTRAS };
   const first = bs({}, bsStarted('b1', 'ask'));
   assert.deepEqual(nextAction(first, ctx()), { type: 'none' });
   assert.deepEqual(contextOf(first, 'b1'), { ...NONE, purpose: 'ask', final: false, openQuestions: null, askedIds: [] });
@@ -1266,7 +1267,7 @@ const subplanRound = (round, { planner = fa({ id: `p${round}`, phase: 'plan', pu
   ...fa({ id: `t${round}`, phase: 'test', purpose: 'test', fr: round, ord: 1 }),
   READY,
 ];
-const ROUND_LAUNCH = { type: 'launch', task: null, effort: null, n: 1, recovery: false, previousAttemptId: null, round: null, final: false, taskDef: null, reviewFindings: null, contested: null, handoff: null, openQuestions: null, askedIds: null };
+const ROUND_LAUNCH = { type: 'launch', task: null, effort: null, n: 1, recovery: false, previousAttemptId: null, round: null, final: false, taskDef: null, reviewFindings: null, contested: null, handoff: null, openQuestions: null, askedIds: null, liveChat: false, liveOnRequest: false };
 
 test('ready-to-try with no round needs the user', () => {
   assert.deepEqual(fj(...round0).feedbackRound, 0);
@@ -1416,4 +1417,199 @@ test('a reopened round retry carries its errors to the feedback-plan launch', ()
   assert.deepEqual(pick(nextAction(job, ctx()), 'type', 'phase', 'purpose', 'n', 'recovery', 'previousAttemptId', 'retryErrors', 'retryNote', 'feedbackRound'), {
     type: 'launch', phase: 'plan', purpose: 'feedback-plan', n: 1, recovery: true, previousAttemptId: 'p1', retryErrors: ['dup id T1'], retryNote: 'fix ids', feedbackRound: 1,
   });
+});
+
+// Job modes: live launches, Guided checkpoints and checkpoint rounds.
+const TROUBLE = JSON.parse(readFileSync(new URL('../workflows/troubleshooting.json', import.meta.url), 'utf8'));
+// A checkpoint response with no forNeedsYouSeq answers the latest needs-you.
+const modeJob = ({ mode, workflow = FEATURE, phases = workflow.phases, limits: over = {} }) => (...events) => {
+  const start = provisionedEvents({ mode, pipeline: phases, workflow: { id: workflow.id }, artifacts: workflow.artifacts, artifactRoot: 'ledger', models: { ...defaultConfig().models, ...workflow.roles }, limits: { ...limits, ...over } });
+  let latest = null;
+  return deriveJob([...start, ...events].map((e, i) => {
+    const out = { seq: i + 1, at: 1, ...e };
+    if (e.type === 'needs-you') latest = out.seq;
+    if (e.type.startsWith('checkpoint-') && e.forNeedsYouSeq === undefined) out.forNeedsYouSeq = latest;
+    return out;
+  }));
+};
+function ma({ id, phase, purpose = 'author', live = false, cr = 0, task = null, round = null, outcome = 'done', ...end }) {
+  const s = { type: 'attempt-started', attemptId: id, phase, task, role: 'r', model: 'm', n: 1, purpose, round, final: false, dir: `/d/${id}`, ...(live ? { live: true } : {}), ...(cr ? { checkpointRound: cr } : {}) };
+  return outcome == null ? [s] : [s, { type: 'attempt-ended', attemptId: id, outcome, at: T0, ...end }];
+}
+const semi = modeJob({ mode: 'semi-automatic' });
+const guided = modeJob({ mode: 'guided' });
+const LIVE_ASK = { phase: 'brainstorm', purpose: 'ask', final: true, askedIds: [], maxTurns: null, liveChat: true };
+const liveBrief = ma({ id: 'b0', phase: 'brainstorm', purpose: 'ask', live: true, questions: [] });
+const toSpecCheckpoint = [
+  ...liveBrief, ...ma({ id: 's0', phase: 'spec' }),
+  ...ma({ id: 'r0', phase: 'spec-review', purpose: 'review', round: 1, verdict: 'approve', findings: [] }), ev.phaseCompleted('spec-review', 1),
+];
+const SPEC_CHECKPOINT = { type: 'needs-you', reason: 'checkpoint', detail: { phase: 'spec-review', visit: 1, feedback: true, artifacts: ['spec'] } };
+const specFeedback = { type: 'checkpoint-feedback', phase: 'spec-review', visit: 1, text: 'Cover the offline case', baseline: { spec: 'sha-spec' } };
+
+test('a set checkpoint is the next action', () => {
+  const job = guided(...toSpecCheckpoint);
+  assert.deepEqual(job.checkpoint, { phase: 'spec-review', visit: 1, feedback: true });
+  assert.deepEqual(nextAction(job, ctx()), SPEC_CHECKPOINT);
+  assert.deepEqual(nextAction(job, ctx({ liveSessions: 3 })), SPEC_CHECKPOINT);
+  assert.deepEqual(nextAction(guided(...toSpecCheckpoint, SPEC_CHECKPOINT), ctx()), { type: 'none' }, 'once appended, the job waits on the user');
+  const continued = guided(...toSpecCheckpoint, SPEC_CHECKPOINT, { type: 'checkpoint-continued', phase: 'spec-review', visit: 1 });
+  assert.deepEqual(nextAction(continued, ctx()), launchOf(continued, 'planner', { phase: 'plan', purpose: 'author' }));
+  assert.equal(nextAction(semi(...toSpecCheckpoint), ctx()).phase, 'plan', 'semi-automatic has no checkpoints');
+});
+
+test('semi-automatic launches the brainstorm live and final', () => {
+  for (const job of [semi(), guided()]) {
+    assert.deepEqual(nextAction(job, ctx()), launchOf(job, 'brainstormer', LIVE_ASK), job.mode);
+  }
+});
+
+test('automatic keeps the stand-in relay', () => {
+  const auto = modeJob({ mode: 'automatic' });
+  const fresh = auto();
+  assert.deepEqual(nextAction(fresh, ctx()), launchOf(fresh, 'brainstormer', { ...BS, purpose: 'ask', final: false, askedIds: [] }));
+  const asked = auto(...askDone('b1', [Q1, Q2]));
+  assert.deepEqual(nextAction(asked, ctx()), launchOf(asked, 'stand-in', { ...BS, n: 2, purpose: 'answer', openQuestions: [Q1, Q2] }));
+  assert.equal(brainstormLog(asked).length, 2);
+});
+
+test('a live brainstorm ignores the exchange and token caps and never runs the stand-in', () => {
+  const capped = modeJob({ mode: 'semi-automatic', limits: { brainstormExchanges: 1, brainstormTokens: 10 } });
+  const events = [...askDone('b1', [Q1, Q2], { tokens: 1_000_000 }), ...replied('s1', [A('Q1'), A('Q2')], { tokens: 1_000_000 }), ...askDone('b2', [Q3])];
+  const job = capped(...events);
+  assert.deepEqual(nextAction(job, ctx()), launchOf(job, 'brainstormer', { ...LIVE_ASK, n: 4 }));
+  const interrupted = capped(...events, ...ma({ id: 'b3', phase: 'brainstorm', purpose: 'ask', live: true, outcome: 'interrupted', tokens: 1_000_000 }));
+  assert.deepEqual(nextAction(interrupted, ctx()), launchOf(job, 'brainstormer', { ...LIVE_ASK, n: 4, recovery: true, previousAttemptId: 'b3' }));
+  const running = capped(...events, ...ma({ id: 'b3', phase: 'brainstorm', purpose: 'ask', live: true, outcome: null }));
+  assert.deepEqual(pick(contextOf(running, 'b3'), 'purpose', 'openQuestions', 'askedIds', 'liveChat'), { purpose: 'ask', openQuestions: null, askedIds: [], liveChat: true });
+});
+
+test('brainstormLog is empty for a live brainstorm', () => {
+  const events = [...askDone('b1', [Q1]), ...replied('s1', [A('Q1')])];
+  assert.deepEqual(brainstormLog(semi(...events)), []);
+  assert.deepEqual(brainstormLog(guided(...events)), []);
+  assert.equal(brainstormLog(modeJob({ mode: 'automatic' })(...events)).length, 1);
+});
+
+test('a guided checkpoint round of an unattended brainstorm asks once, final, with the note', () => {
+  const phases = FEATURE.phases.map(({ live: _live, ...p }) => p);
+  const plain = modeJob({ mode: 'guided', phases });
+  const events = [...askDone('b1', [Q1]), ...replied('s1', [A('Q1')]), ...askDone('b2', [])];
+  const checkpoint = { type: 'needs-you', reason: 'checkpoint', detail: { phase: 'brainstorm', visit: 1, feedback: true, artifacts: ['brief'] } };
+  assert.deepEqual(nextAction(plain(...events), ctx()), checkpoint);
+  const job = plain(...events, checkpoint, { type: 'checkpoint-feedback', phase: 'brainstorm', visit: 1, text: 'Ask about billing', baseline: { brief: 'sha-brief' } });
+  assert.deepEqual(nextAction(job, ctx({ liveSessions: 3 })), { type: 'wait', until: null, why: 'concurrency' }, 'not live: the limit applies');
+  assert.deepEqual(nextAction(job, ctx()), launchOf(job, 'brainstormer', {
+    ...BS, purpose: 'ask', final: true, askedIds: [], checkpointRound: 1, checkpointNote: 'Ask about billing', checkpointBaseline: { brief: 'sha-brief' },
+  }));
+  assert.deepEqual(brainstormLog(job), [], 'the round has no exchanges');
+});
+
+const semiTrouble = modeJob({ mode: 'semi-automatic', workflow: TROUBLE });
+
+test('a creative live launch ignores the concurrency limit', () => {
+  const full = ctx({ liveSessions: 3, maxConcurrentSessions: 3 });
+  assert.deepEqual(nextAction(semi(), full), launchOf(semi(), 'brainstormer', LIVE_ASK));
+  const investigate = nextAction(semiTrouble(), full);
+  assert.deepEqual(pick(investigate, 'type', 'phase', 'role', 'purpose', 'liveChat', 'liveOnRequest', 'maxTurns'), {
+    type: 'launch', phase: 'investigate', role: 'investigator', purpose: 'author', liveChat: true, liveOnRequest: false, maxTurns: null,
+  });
+  assert.deepEqual(nextAction(modeJob({ mode: 'automatic', workflow: TROUBLE })(), full), { type: 'wait', until: null, why: 'concurrency' });
+});
+
+const ON_REQUEST = TROUBLE.phases.map((p) => (p.phase === 'verify' ? { ...p, live: 'on-request' } : p));
+const onRequest = (mode) => modeJob({ mode, workflow: TROUBLE, phases: ON_REQUEST });
+const toVerify = [...ma({ id: 'inv', phase: 'investigate', live: true }), ev.phaseCompleted('diagnosis-review', 1), ev.tasksLoaded([taskCreated('T1')]), ev.phaseCompleted('fix', 1)];
+
+test('an on-request launch still waits for a slot', () => {
+  const job = onRequest('semi-automatic')(...toVerify);
+  assert.equal(job.phaseId, 'verify');
+  assert.deepEqual(nextAction(job, ctx({ liveSessions: 3 })), { type: 'wait', until: null, why: 'concurrency' });
+  assert.deepEqual(pick(nextAction(job, ctx({ liveSessions: 2 })), 'type', 'phase', 'purpose', 'liveChat', 'liveOnRequest', 'maxTurns'), {
+    type: 'launch', phase: 'verify', purpose: 'test', liveChat: false, liveOnRequest: true, maxTurns: null,
+  });
+  const auto = onRequest('automatic')(...toVerify);
+  assert.deepEqual(pick(nextAction(auto, ctx()), 'liveChat', 'liveOnRequest', 'maxTurns'), { liveChat: false, liveOnRequest: false, maxTurns: 80 });
+});
+
+test('a creative live failure goes stuck without routing', () => {
+  for (const reason of ['failed', 'blocked']) {
+    const job = semi(...ma({ id: 'b1', phase: 'brainstorm', purpose: 'ask', live: true, outcome: 'failed', reason, signature: `${reason}|gave up`, summary: 'We agreed not to build it' }));
+    assert.deepEqual(nextAction(job, routing()), {
+      type: 'needs-you', reason: 'stuck', detail: { phase: 'brainstorm', task: null, why: 'live-ended', lastReason: reason, signature: `${reason}|gave up`, summary: 'We agreed not to build it' },
+    }, reason);
+  }
+  const investigateFailed = (mode, over = {}) => modeJob({ mode, workflow: TROUBLE, limits: over })(
+    ...ma({ id: 'i1', phase: 'investigate', live: mode !== 'automatic', outcome: 'failed', reason: 'failed', signature: 'failed|no repro', summary: 'Cannot reproduce', at: T0 + 10 * MIN }),
+  );
+  assert.deepEqual(pick(nextAction(investigateFailed('semi-automatic'), routing()).detail, 'why', 'summary'), { why: 'live-ended', summary: 'Cannot reproduce' }, 'before back-off and routing');
+  assert.equal(nextAction(investigateFailed('guided', { attemptsPerPhase: 1 }), routing()).detail.why, 'live-ended', 'before the cap');
+  assert.equal(nextAction(investigateFailed('automatic'), routing({ now: T0 + 20 * MIN })).type, 'route', 'automatic still routes');
+  const crashed = semiTrouble(...ma({ id: 'i1', phase: 'investigate', live: true, outcome: 'failed', reason: 'launch-failed', signature: 'launch-failed|x' }));
+  assert.equal(nextAction(crashed, routing()).type, 'launch', 'only blocked and failed end a live attempt');
+});
+
+test('a promoted on-request failure routes as usual', () => {
+  const job = onRequest('semi-automatic')(
+    ...toVerify,
+    { type: 'attempt-started', attemptId: 'v1', phase: 'verify', task: null, role: 'verifier-tester', model: 'm', n: 1, purpose: 'test', dir: '/d/v1' },
+    { type: 'attempt-live', attemptId: 'v1', reason: 'Please press the button' },
+    { type: 'attempt-ended', attemptId: 'v1', outcome: 'failed', reason: 'failed', signature: 'failed|v1', findings: TF, at: T0 },
+  );
+  assert.equal(job.attempts.at(-1).liveChat, true);
+  assert.deepEqual(nextAction(job, routing()), { type: 'route-test-failure', attemptId: 'v1', findings: TF });
+});
+
+test('an interrupted creative live attempt relaunches live as a recovery', () => {
+  const job = semi(...ma({ id: 'b1', phase: 'brainstorm', purpose: 'ask', live: true, outcome: 'interrupted' }));
+  assert.deepEqual(nextAction(job, ctx({ liveSessions: 3 })), launchOf(job, 'brainstormer', { ...LIVE_ASK, recovery: true, previousAttemptId: 'b1' }));
+  const investigator = semiTrouble(...ma({ id: 'i1', phase: 'investigate', live: true, outcome: 'interrupted' }));
+  assert.deepEqual(pick(nextAction(investigator, ctx()), 'type', 'n', 'recovery', 'previousAttemptId', 'liveChat', 'maxTurns'), {
+    type: 'launch', n: 1, recovery: true, previousAttemptId: 'i1', liveChat: true, maxTurns: null,
+  });
+});
+
+const guidedQ = modeJob({ mode: 'guided', limits: { questionsPerScope: 1 } });
+const answeredSpecQuestion = [
+  ...ma({ id: 'q0', phase: 'spec', outcome: 'question', question: 'Which DB?' }),
+  { type: 'needs-you', reason: 'question', detail: { attemptId: 'q0', question: 'Which DB?' } },
+  { type: 'question-answered', forAttemptId: 'q0', answer: 'Postgres' },
+];
+const inRound1 = [...liveBrief, ...answeredSpecQuestion, ...toSpecCheckpoint.slice(liveBrief.length), SPEC_CHECKPOINT, specFeedback];
+
+test('checkpoint round scopes out earlier attempts', () => {
+  const job = guidedQ(...inRound1);
+  assert.deepEqual([job.state, job.phaseId, job.checkpointRounds], ['running', 'spec', { spec: 1, 'spec-review': 1 }]);
+  assert.deepEqual(attemptsFor(job, 'spec'), []);
+  assert.deepEqual(attemptsFor(job, 'spec', null, 0, 0).map((a) => a.attemptId), ['q0', 's0']);
+  assert.deepEqual(nextAction(job, ctx()), launchOf(job, 'spec-writer', {
+    phase: 'spec', purpose: 'author', checkpointRound: 1, checkpointNote: 'Cover the offline case', checkpointBaseline: { spec: 'sha-spec' },
+  }));
+
+  const asking = guidedQ(...inRound1, ...ma({ id: 'q1', phase: 'spec', cr: 1, outcome: 'question', question: 'Offline how?' }));
+  assert.equal(answeredInScope(asking, 'spec'), 0);
+  assert.deepEqual(nextAction(asking, ctx()), { type: 'needs-you', reason: 'question', detail: { attemptId: 'q1', question: 'Offline how?' } }, 'the earlier answer does not count toward the cap');
+
+  const revised = guidedQ(...inRound1, ...ma({ id: 's1', phase: 'spec', cr: 1 }));
+  assert.equal(revised.phaseId, 'spec-review');
+  assert.deepEqual(nextAction(revised, ctx()), launchOf(revised, 'spec-reviewer', { phase: 'spec-review', purpose: 'review', round: 1, checkpointRound: 1 }), 'the old approve does not complete the loop');
+  const approved = guidedQ(...inRound1, ...ma({ id: 's1', phase: 'spec', cr: 1 }), ...ma({ id: 'r1', phase: 'spec-review', purpose: 'review', round: 1, cr: 1, verdict: 'approve', findings: [] }));
+  assert.deepEqual(nextAction(approved, ctx()), { type: 'complete-phase', phase: 'spec-review', visit: 2, unresolved: [], verification: [] });
+
+  const writing = guidedQ(...inRound1, ...ma({ id: 's1', phase: 'spec', cr: 1, outcome: null }));
+  assert.deepEqual(pick(contextOf(writing, 's1'), 'liveChat', 'liveOnRequest', 'checkpointRound', 'checkpointBaseline'), { liveChat: false, liveOnRequest: false, checkpointRound: 1, checkpointBaseline: { spec: 'sha-spec' } });
+  const reviewing = guidedQ(...inRound1, ...ma({ id: 's1', phase: 'spec', cr: 1 }), ...ma({ id: 'r1', phase: 'spec-review', purpose: 'review', round: 1, cr: 1, outcome: null }));
+  assert.deepEqual(pick(contextOf(reviewing, 'r1'), 'checkpointRound', 'checkpointBaseline'), { checkpointRound: 1, checkpointBaseline: null });
+  const live = semi(...ma({ id: 'b1', phase: 'brainstorm', purpose: 'ask', live: true, outcome: null }));
+  assert.deepEqual(pick(contextOf(live, 'b1'), 'liveChat', 'liveOnRequest', 'checkpointRound', 'askedIds'), { liveChat: true, liveOnRequest: false, checkpointRound: 0, askedIds: [] });
+});
+
+test('routeStale uses the action\'s checkpoint round', () => {
+  const job = guided(...toSpecCheckpoint, SPEC_CHECKPOINT, specFeedback, ...ma({ id: 's1', phase: 'spec', cr: 1 }),
+    ...ma({ id: 'r1', phase: 'spec-review', purpose: 'review', round: 1, cr: 1, outcome: 'failed', reason: 'invalid-result', signature: 'invalid-result|r1' }));
+  const action = nextAction(job, routing());
+  assert.deepEqual(pick(action, 'type', 'phase', 'forAttemptId', 'checkpointRound', 'attemptsUsed'), { type: 'route', phase: 'spec-review', forAttemptId: 'r1', checkpointRound: 1, attemptsUsed: 1 });
+  assert.equal(attemptsFor(job, action.phase, action.task, undefined, action.checkpointRound).at(-1).attemptId, 'r1');
+  assert.equal(attemptsFor(job, action.phase, action.task, undefined, 0).at(-1).attemptId, 'r0');
+  assert.equal('checkpointRound' in nextAction(build(...authorFail('a1', 'invalid-result')), routing()), false, 'round 0 leaves it off');
 });
