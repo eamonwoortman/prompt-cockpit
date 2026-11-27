@@ -62,7 +62,7 @@ test('the shipped feature file produces today\'s default pipeline', async () => 
   assert.equal(feature.name, 'Feature');
   assert.equal(feature.file, path.join(workflowsDir(), 'feature.json'));
   assert.equal(feature.doc.format, WORKFLOW_FORMAT);
-  assert.deepEqual(feature.doc.phases, defaultConfig().pipeline);
+  assert.deepEqual(feature.doc.phases.map(({ live, ...p }) => p), defaultConfig().pipeline);
   assert.deepEqual(feature.doc.artifacts, LEDGER_LEGACY_ARTIFACTS);
   assert.equal(def, 'feature');
   assert.equal(defaultNote, null);
@@ -495,6 +495,29 @@ test('models merge in four layers', () => {
     ...defaultConfig().models,
     implementer: { ...defaultConfig().models.implementer, model: 'defaults-model', effort: 'low' },
   });
+});
+
+test('live is validated per kind', () => {
+  const live = (index, value) => { const d = baseDoc(); d.phases[index].live = value; return check(d); };
+  assert.deepEqual(live(0, 'creative'), []);
+  assert.deepEqual(live(0, 'on-request'), []);
+  assert.ok(live(0, 'x').some((e) => e.path === 'phases[0].live' && e.message === 'live must be "creative" or "on-request"'));
+  assert.ok(live(1, 'creative').some((e) => e.path === 'phases[1].live' && e.message === 'live: "creative" is not allowed on review phases'));
+  assert.ok(live(2, 'on-request').some((e) => e.message === 'live: "on-request" is not allowed on per-task phases'));
+  const brainstorm = baseDoc();
+  brainstorm.artifacts.brief = 'docs/custom/brief.md';
+  brainstorm.phases.unshift({ phase: 'brainstorm', kind: 'brainstorm', role: 'brainstormer', inputs: ['idea'], outputs: ['brief'], live: 'on-request' });
+  assert.ok(check(brainstorm).some((e) => e.path === 'phases[0].live' && e.message === 'live: "on-request" is not allowed on brainstorm phases'));
+  brainstorm.phases[0].live = 'creative';
+  assert.deepEqual(check(brainstorm), []);
+});
+
+test('the built-in workflows mark their creative phases', async () => {
+  const empty = await tempDir('sa-wf-empty-');
+  const { workflows } = await loadWorkflows({ builtinDir: workflowsDir(), globalDir: empty, projectDir: null, fileConfig: {} });
+  const marked = (id) => workflows.find((w) => w.id === id).doc.phases.filter((p) => p.live).map((p) => [p.phase, p.live]);
+  assert.deepEqual(marked('feature'), [['brainstorm', 'creative']]);
+  assert.deepEqual(marked('troubleshooting'), [['investigate', 'creative']]);
 });
 
 test('the shipped troubleshooting file is valid', async () => {

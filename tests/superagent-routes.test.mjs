@@ -139,6 +139,19 @@ test('POST /api/superagent/jobs passes fields through and defaults the title', a
   assert.deepEqual(calls[1].additionalRepos, []);
 });
 
+test('create passes mode through and refuses an unknown one', async (t) => {
+  const calls = [];
+  const api = await serve(t, { host: fakeHost({ supervisor: { createJob: async (args) => { calls.push(args); return job(); } } }) });
+  const body = { idea: 'x', primaryRepo: process.cwd() };
+  assert.equal((await api('/api/superagent/jobs', { method: 'POST', body })).status, 200);
+  assert.equal((await api('/api/superagent/jobs', { method: 'POST', body: { ...body, mode: 'guided' } })).status, 200);
+  assert.deepEqual(calls.map((c) => c.mode), ['automatic', 'guided']);
+  const bad = await api('/api/superagent/jobs', { method: 'POST', body: { ...body, mode: 'manual' } });
+  assert.equal(bad.status, 400);
+  assert.equal(bad.body.code, 'ERR_INVALID_REQUEST');
+  assert.equal(calls.length, 2);
+});
+
 test('POST /api/superagent/jobs refuses a missing folder', async (t) => {
   const calls = [];
   const api = await serve(t, { host: fakeHost({ supervisor: { createJob: async (args) => { calls.push(args); return job(); } } }) });

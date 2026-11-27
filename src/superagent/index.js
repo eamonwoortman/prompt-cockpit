@@ -51,6 +51,7 @@ import { artifactStates as readArtifactStates, snapshotDirFor } from './artifact
 import { isValidBranchName } from './branch-name.js';
 import { FIXTURES, STAND_IN_ROLE, defaultSuperagentRoot, resolveEngineModel, templateFor, validateMilestoneFixture } from './config.js';
 import { currentRound, feedbackEligibility, feedbackShape, roundOf, roundOutputPaths } from './feedback.js';
+import { MODES, workflowModes } from './modes.js';
 import { checkGate, checkInPlace, folderChangedEvent, normaliseTop, provisionInPlace, readPendingChanges, refuseJobBranch } from './inplace.js';
 import { hasTemplate } from './prompts.js';
 import { RESULT_FILE, artifactPaths, attemptDir, ledgerArtifactRoot, parseTasks, primaryRepo } from './results.js';
@@ -883,7 +884,7 @@ export function createSuperagent({
 
   async function listWorkflows(primaryPath) {
     const { workflows, default: preselected, defaultNote } = await loadWorkflowList(primaryPath == null ? null : path.resolve(primaryPath), config.raw(), config.userFolders().entries);
-    return { workflows: workflows.map(({ doc, ...entry }) => entry), default: preselected, defaultNote };
+    return { workflows: workflows.map(({ doc, ...entry }) => ({ ...entry, modes: entry.valid ? workflowModes(doc.phases) : [] })), default: preselected, defaultNote };
   }
 
   function fixturePlan(resolved, fixture) {
@@ -1096,7 +1097,8 @@ export function createSuperagent({
     const resolved = config.resolve(origin);
     const folder = config.userFolders().entries;
     const { pipeline, models, recorded } = await resolvePipeline(resolved, { fixture, workflow }, origin, folder);
-    if (mode === 'manual' && pipeline.some((p) => p.kind === 'brainstorm')) throw fail('ERR_MODE_UNSUPPORTED', 'superagent: manual mode is not built yet');
+    if (!MODES.includes(mode)) throw fail('ERR_INVALID_REQUEST', 'superagent: mode must be automatic, semi-automatic or guided');
+    if (!workflowModes(pipeline).includes(mode)) throw fail('ERR_MODE_UNSUPPORTED', `superagent: workflow ${JSON.stringify(workflow ?? fixture)} cannot run ${mode}`);
     const jobId = idImpl();
     const folders = repoIds(origin, [...resolved.additionalRepos, ...additionalRepos].map((p) => path.resolve(p)));
     const inPlaceSet = inPlaceOrigins(inPlace, folders);

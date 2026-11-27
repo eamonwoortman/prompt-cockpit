@@ -11,7 +11,7 @@
     "testReport": "test-report.md"
   },
   "phases": [
-    { "phase": "brainstorm", "kind": "brainstorm", "role": "brainstormer", "inputs": ["idea"], "outputs": ["brief"] },
+    { "phase": "brainstorm", "kind": "brainstorm", "role": "brainstormer", "inputs": ["idea"], "outputs": ["brief"], "live": "creative" },
     { "phase": "spec", "kind": "author", "role": "spec-writer", "inputs": ["brief"], "outputs": ["spec"] },
     { "phase": "spec-review", "kind": "review", "role": "spec-reviewer", "author": "spec-writer", "target": "spec", "maxRounds": 3 },
     { "phase": "plan", "kind": "author", "role": "planner", "inputs": ["spec"], "outputs": ["plan", "tasks"] },
