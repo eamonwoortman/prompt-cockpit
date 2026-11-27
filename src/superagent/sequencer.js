@@ -21,6 +21,7 @@ import path from 'node:path';
 import { STAND_IN_ROLE } from './config.js';
 import { ANSWER_TAGS } from './results.js';
 import { currentRound, feedbackShape, isRoundScoped, roundOf, roundRoute } from './feedback.js';
+import { liveKind, stageAt } from './modes.js';
 
 export const CONSUMING_OUTCOMES = new Set(['done', 'failed', 'question']);
 // createJob's gate (index.js).
@@ -48,16 +49,29 @@ export const retriedAway = (a) => a.retried === true;
 
 // A feedback round re-enters the task-writing, plan review, test and human
 // phases: their scopes read only the round's attempts. Per-task scopes stay
-// per task id.
+// per task id. A Guided checkpoint round scopes its stage's phases the same way.
 // attemptsFor and attemptContext share it so a reconcile sees the live scope.
-function inScope(job, phase, task, round) {
+function inScope(job, phase, task, round, checkpointRound) {
   const scoped = isRoundScoped(job, phase);
-  return (a) => a.phase === phase && (a.task ?? null) === task && !gatedOut(a) && !retriedAway(a) && (!scoped || roundOf(a) === round);
+  return (a) => a.phase === phase && (a.task ?? null) === task && !gatedOut(a) && !retriedAway(a) && (!scoped || roundOf(a) === round) && (a.checkpointRound ?? 0) === checkpointRound;
 }
 
-export function attemptsFor(job, phase, task = null, round = currentRound(job)) {
-  return job.attempts.filter(inScope(job, phase, task, round));
+const checkpointRoundOf = (job, phase) => job.checkpointRounds?.[phase] ?? 0;
+
+export function attemptsFor(job, phase, task = null, round = currentRound(job), checkpointRound = checkpointRoundOf(job, phase)) {
+  return job.attempts.filter(inScope(job, phase, task, round, checkpointRound));
 }
+
+// Only the stage's first phase has a note: its author revises on it.
+const checkpointNoteFor = (job, phase, checkpointRound) =>
+  (checkpointRound > 0 ? (job.checkpointNotes ?? []).find((n) => n.phase === phase && n.round === checkpointRound) : null) ?? null;
+
+// The user was in the chat when a creative live attempt gave up: no router, no retry.
+const liveEnded = (job, phase, last) =>
+  last?.liveChat === true && liveKind(job, phase) === 'creative' && last.outcome === 'failed' && (last.reason === 'blocked' || last.reason === 'failed');
+
+// A creative live launch can wait on the user for hours, so it takes no slot.
+const waitsForSlot = (job, phase, { liveSessions, maxConcurrentSessions }) => liveKind(job, phase) !== 'creative' && liveSessions >= maxConcurrentSessions;
 
 // The scope's latest Retry that no attempt has started from yet, in the
 // current round (the round the next attempt-started carries).
@@ -257,6 +271,9 @@ function launch(job, { phase, task = null, role, attempts, recovery, previousAtt
   const model = modelFor(job, role);
   const retry = pendingRetry(job, phase.phase, task);
   const feedbackRound = currentRound(job);
+  const kind = liveKind(job, phase);
+  const checkpointRound = checkpointRoundOf(job, phase.phase);
+  const note = checkpointNoteFor(job, phase.phase, checkpointRound);
   return {
     type: 'launch',
     phase: phase.phase,
@@ -264,7 +281,9 @@ function launch(job, { phase, task = null, role, attempts, recovery, previousAtt
     role,
     model: modelOverride ?? model.model,
     effort: model.effort ?? null,
-    maxTurns: model.maxTurns,
+    maxTurns: kind === 'creative' || kind === 'on-request' ? null : model.maxTurns,
+    liveChat: kind === 'creative',
+    liveOnRequest: kind === 'on-request',
     n: attempts.filter((a) => CONSUMING_OUTCOMES.has(a.outcome)).length + 1,
     recovery: retry ? true : recovery,
     previousAttemptId: retry?.fromAttemptId ?? previousAttemptId,
@@ -281,6 +300,8 @@ function launch(job, { phase, task = null, role, attempts, recovery, previousAtt
     ...(retry?.errors != null ? { retryErrors: retry.errors } : {}),
     ...(feedbackRound > 0 ? { feedbackRound } : {}),
     ...(reportOrdinal != null ? { reportOrdinal } : {}),
+    ...(checkpointRound > 0 ? { checkpointRound } : {}),
+    ...(note ? { checkpointNote: note.text, checkpointBaseline: note.baseline } : {}),
   };
 }
 
@@ -321,6 +342,7 @@ function routeOrApply(job, ctx, { last, role, launchArgs, stuck }) {
     const { phase, task, attempts, purpose, round } = launchArgs;
     const byFailed = phase.kind !== 'author';
     const used = attempts.filter((a) => (byFailed ? a.outcome === 'failed' : consumes(job, a))).length;
+    const checkpointRound = checkpointRoundOf(job, phase.phase);
     return {
       type: 'route',
       forAttemptId: last.attemptId,
@@ -341,6 +363,7 @@ function routeOrApply(job, ctx, { last, role, launchArgs, stuck }) {
       detail: last.detail ?? null,
       attemptsUsed: used,
       attemptsLeft: attemptCap(job.limits, task) - used,
+      ...(checkpointRound > 0 ? { checkpointRound } : {}),
     };
   }
   const failed = (error) => stuck('router-failed', { error });
@@ -365,13 +388,14 @@ function authorPurpose(job, phase, round) {
 }
 
 function authorAction(job, phase, ctx) {
-  const { now, liveSessions, maxConcurrentSessions } = ctx;
+  const { now } = ctx;
   const attempts = attemptsFor(job, phase.phase);
   if (attempts.some((a) => !a.outcome)) return { type: 'none' };
 
   const last = attempts[attempts.length - 1];
   const limits = job.limits;
   const stuck = (why, extra) => stuckAction(phase, null, why, last, extra);
+  if (liveEnded(job, phase, last)) return stuck('live-ended', { summary: last.summary });
   if (last?.outcome === 'question' && answerFor(job, last.attemptId) == null) {
     if (answeredInScope(job, phase.phase) >= questionCap(job)) return stuck('question-cap', { attemptId: last.attemptId, question: last.question });
     return { type: 'needs-you', reason: 'question', detail: { attemptId: last.attemptId, question: last.question } };
@@ -411,7 +435,7 @@ function authorAction(job, phase, ctx) {
   const override = retry ? routeOrApply(job, ctx, { last, role: phase.role, launchArgs, stuck }) : null;
   if (override?.type) return override;
 
-  if (liveSessions >= maxConcurrentSessions) return { type: 'wait', until: null, why: 'concurrency' };
+  if (waitsForSlot(job, phase, ctx)) return { type: 'wait', until: null, why: 'concurrency' };
   return launch(job, { ...launchArgs, ...override });
 }
 
@@ -441,13 +465,15 @@ function triageAction(job, phase, ctx, round) {
 }
 
 // Guard order for one review scope (a review phase, or one task): in-flight,
-// loop state, failed-attempt cap, repeated error, back-off, routing, concurrency.
+// live-ended, loop state, failed-attempt cap, repeated error, back-off,
+// routing, concurrency.
 function scopeAction(job, phase, ctx, { attempts, loop, task, roles, onComplete }) {
-  const { now, liveSessions, maxConcurrentSessions } = ctx;
+  const { now } = ctx;
   if (loop.type === 'pending') return { type: 'none' };
-  if (loop.type === 'complete') return onComplete(loop);
   const last = attempts[attempts.length - 1];
   const stuck = (why, extra) => stuckAction(phase, task?.id ?? null, why, last, extra);
+  if (liveEnded(job, phase, last)) return stuck('live-ended', { summary: last.summary });
+  if (loop.type === 'complete') return onComplete(loop);
   if (loop.type === 'question' || loop.type === 'question-open') {
     if (answeredInScope(job, phase.phase, task?.id ?? null) >= questionCap(job)) return stuck('question-cap', { attemptId: loop.attemptId, question: loop.question });
     return {
@@ -481,7 +507,7 @@ function scopeAction(job, phase, ctx, { attempts, loop, task, roles, onComplete 
   const override = recovery ? routeOrApply(job, ctx, { last, role, launchArgs, stuck }) : null;
   if (override?.type) return override;
 
-  if (liveSessions >= maxConcurrentSessions) return { type: 'wait', until: null, why: 'concurrency' };
+  if (waitsForSlot(job, phase, ctx)) return { type: 'wait', until: null, why: 'concurrency' };
   return launch(job, { ...launchArgs, ...override });
 }
 
@@ -559,8 +585,12 @@ function exchangesOf(job, attempts) {
 
 export function brainstormLog(job) {
   const phase = job.pipeline.find((p) => p.kind === 'brainstorm');
-  return phase ? exchangesOf(job, attemptsFor(job, phase.phase)) : [];
+  return phase && liveKind(job, phase) !== 'creative' ? exchangesOf(job, attemptsFor(job, phase.phase)) : [];
 }
+
+// A live brainstorm, and a checkpoint round's revise, is one ask by the
+// brainstormer: no stand-in, and the exchange and token caps do not apply.
+const singleAsk = (job, phase, checkpointRound) => liveKind(job, phase) === 'creative' || checkpointRound > 0;
 
 // The latest done ask's questions the log has not settled yet.
 function openQuestionsOf(log, attempts) {
@@ -571,6 +601,7 @@ function openQuestionsOf(log, attempts) {
 // Decision 1: open questions go to the stand-in as one batch; otherwise the
 // brainstormer asks, on a final turn once the exchange or token cap is reached.
 function brainstormTurn(job, phase, attempts) {
+  if (singleAsk(job, phase, checkpointRoundOf(job, phase.phase))) return { role: phase.role, purpose: 'ask', final: true, openQuestions: null, askedIds: [] };
   const log = exchangesOf(job, attempts);
   const open = openQuestionsOf(log, attempts);
   if (open.length > 0) return { role: STAND_IN_ROLE, purpose: 'answer', final: false, openQuestions: open, askedIds: null };
@@ -581,15 +612,16 @@ function brainstormTurn(job, phase, attempts) {
   return { role: phase.role, purpose: 'ask', final, openQuestions: null, askedIds: log.map((e) => e.id) };
 }
 
-// Guard order mirrors scopeAction: in-flight, open escalation (question cap
-// first), failed-attempt cap, repeated error, back-off, routing, concurrency.
+// Guard order mirrors scopeAction: in-flight, live-ended, open escalation
+// (question cap first), failed-attempt cap, repeated error, back-off, routing, concurrency.
 function brainstormAction(job, phase, ctx) {
-  const { now, liveSessions, maxConcurrentSessions } = ctx;
+  const { now } = ctx;
   const attempts = attemptsFor(job, phase.phase);
   if (attempts.some((a) => !a.outcome)) return { type: 'none' };
 
   const last = attempts[attempts.length - 1];
   const stuck = (why, extra) => stuckAction(phase, null, why, last, extra);
+  if (liveEnded(job, phase, last)) return stuck('live-ended', { summary: last.summary });
   if (last?.outcome === 'question' && answerFor(job, last.attemptId) == null) {
     if (answeredInScope(job, phase.phase) >= questionCap(job)) return stuck('question-cap', { attemptId: last.attemptId, question: last.question });
     const entry = exchangesOf(job, attempts).find((e) => e.id === last.escalated) ?? null;
@@ -620,7 +652,7 @@ function brainstormAction(job, phase, ctx) {
   const override = recovery ? routeOrApply(job, ctx, { last, role, launchArgs, stuck }) : null;
   if (override?.type) return override;
 
-  if (liveSessions >= maxConcurrentSessions) return { type: 'wait', until: null, why: 'concurrency' };
+  if (waitsForSlot(job, phase, ctx)) return { type: 'wait', until: null, why: 'concurrency' };
   return launch(job, { ...launchArgs, ...override });
 }
 
@@ -634,10 +666,12 @@ export function attemptContext(job, attempt) {
   const task = attempt.task ?? null;
   const round = attempt.round ?? null;
   const feedbackRound = roundOf(attempt);
+  const checkpointRound = attempt.checkpointRound ?? 0;
   const at = job.attempts.findIndex((a) => a.attemptId === attempt.attemptId);
-  const before = (at < 0 ? job.attempts : job.attempts.slice(0, at)).filter(inScope(job, attempt.phase, task, feedbackRound));
+  const before = (at < 0 ? job.attempts : job.attempts.slice(0, at)).filter(inScope(job, attempt.phase, task, feedbackRound, checkpointRound));
   const done = before.filter((a) => a.outcome === 'done');
   const phase = job.pipeline.find((p) => p.phase === attempt.phase);
+  const kind = liveKind(job, phase);
 
   const state = () => loopState(done, phase.kind === 'per-task' ? taskLoopOptions(job, phase) : reviewLoopOptions(job, phase));
   let reviewFindings = null;
@@ -657,7 +691,8 @@ export function attemptContext(job, attempt) {
   }
   let openQuestions = null;
   let askedIds = null;
-  if (purpose === 'ask' || purpose === 'answer') {
+  if (purpose === 'ask' && phase && singleAsk(job, phase, checkpointRound)) askedIds = [];
+  else if (purpose === 'ask' || purpose === 'answer') {
     const log = exchangesOf(job, before);
     if (purpose === 'answer') openQuestions = openQuestionsOf(log, before);
     else askedIds = log.map((e) => e.id);
@@ -672,14 +707,28 @@ export function attemptContext(job, attempt) {
     contested,
     openQuestions,
     askedIds,
+    liveChat: kind === 'creative',
+    liveOnRequest: kind === 'on-request',
+    checkpointRound,
+    checkpointBaseline: checkpointNoteFor(job, attempt.phase, checkpointRound)?.baseline ?? null,
     // As on the launch action: absent means round 0 and no report ordinal.
     ...(feedbackRound > 0 ? { feedbackRound } : {}),
     ...(attempt.reportOrdinal != null ? { reportOrdinal: attempt.reportOrdinal } : {}),
   };
 }
 
+// A Guided checkpoint wins over everything else for the job, task loading
+// and test routing included.
+function checkpointAction(job) {
+  const { phase, visit, feedback } = job.checkpoint;
+  const at = job.pipeline.findIndex((p) => p.phase === phase);
+  const artifacts = at < 0 ? [] : stageAt(job.pipeline, at).phases.flatMap((i) => job.pipeline[i].outputs ?? []);
+  return { type: 'needs-you', reason: 'checkpoint', detail: { phase, visit, feedback, artifacts } };
+}
+
 export function nextAction(job, ctx) {
   if (job.state !== 'running') return { type: 'none' };
+  if (job.checkpoint) return checkpointAction(job);
   const phase = job.pipeline[job.phaseIndex];
   if (!phase) return { type: 'none' };
   if (phase.kind === 'human') {
