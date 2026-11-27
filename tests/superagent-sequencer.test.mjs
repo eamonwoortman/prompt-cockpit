@@ -1428,12 +1428,12 @@ const modeJob = ({ mode, workflow = FEATURE, phases = workflow.phases, limits: o
   return deriveJob([...start, ...events].map((e, i) => {
     const out = { seq: i + 1, at: 1, ...e };
     if (e.type === 'needs-you') latest = out.seq;
-    if (e.type.startsWith('checkpoint-') && e.forNeedsYouSeq === undefined) out.forNeedsYouSeq = latest;
+    if ((e.type.startsWith('checkpoint-') || e.type === 'feedback-given') && e.forNeedsYouSeq === undefined) out.forNeedsYouSeq = latest;
     return out;
   }));
 };
-function ma({ id, phase, purpose = 'author', live = false, cr = 0, task = null, round = null, outcome = 'done', ...end }) {
-  const s = { type: 'attempt-started', attemptId: id, phase, task, role: 'r', model: 'm', n: 1, purpose, round, final: false, dir: `/d/${id}`, ...(live ? { live: true } : {}), ...(cr ? { checkpointRound: cr } : {}) };
+function ma({ id, phase, purpose = 'author', live = false, cr = 0, fr = 0, task = null, round = null, outcome = 'done', ...end }) {
+  const s = { type: 'attempt-started', attemptId: id, phase, task, role: 'r', model: 'm', n: 1, purpose, round, final: false, dir: `/d/${id}`, ...(live ? { live: true } : {}), ...(cr ? { checkpointRound: cr } : {}), ...(fr ? { feedbackRound: fr } : {}) };
   return outcome == null ? [s] : [s, { type: 'attempt-ended', attemptId: id, outcome, at: T0, ...end }];
 }
 const semi = modeJob({ mode: 'semi-automatic' });
@@ -1625,4 +1625,47 @@ test('routeStale uses the action\'s checkpoint round', () => {
   assert.equal(attemptsFor(job, action.phase, action.task, undefined, action.checkpointRound).at(-1).attemptId, 'r1');
   assert.equal(attemptsFor(job, action.phase, action.task, undefined, 0).at(-1).attemptId, 'r0');
   assert.equal('checkpointRound' in nextAction(build(...authorFail('a1', 'invalid-result')), routing()), false, 'round 0 leaves it off');
+});
+
+test('a checkpoint note stays with the feedback round it was given in', () => {
+  const checkpointAt = (phase, visit) => [{ type: 'needs-you', reason: 'checkpoint', detail: { phase, visit } }];
+  const continued = (phase, visit) => [...checkpointAt(phase, visit), { type: 'checkpoint-continued', phase, visit }];
+  const planFeedback = [
+    ...checkpointAt('plan-review', 1),
+    { type: 'checkpoint-feedback', phase: 'plan-review', visit: 1, text: 'Split T1', baseline: { plan: 'h-plan', tasks: 'h-tasks' } },
+  ];
+  const toPlanRevise = [
+    ...toSpecCheckpoint, ...continued('spec-review', 1),
+    ...ma({ id: 'p0', phase: 'plan' }), ...ma({ id: 'pr0', phase: 'plan-review', purpose: 'review', round: 1, verdict: 'approve', findings: [] }), ev.phaseCompleted('plan-review', 1),
+    ...planFeedback,
+  ];
+  const NOTE = { checkpointRound: 1, checkpointNote: 'Split T1', checkpointBaseline: { plan: 'h-plan', tasks: 'h-tasks' } };
+  const revise = guided(...toPlanRevise);
+  assert.deepEqual(revise.checkpointNotes.map(({ phase, round, feedbackRound }) => ({ phase, round, feedbackRound })), [{ phase: 'plan', round: 1, feedbackRound: 0 }]);
+  assert.deepEqual(nextAction(revise, ctx()), launchOf(revise, 'planner', { phase: 'plan', purpose: 'author', ...NOTE }), 'the revise has the note');
+  const legacy = guided(...toPlanRevise);
+  delete legacy.checkpointNotes[0].feedbackRound;
+  assert.deepEqual(pick(nextAction(legacy, ctx()), 'checkpointNote', 'checkpointBaseline'), pick(NOTE, 'checkpointNote', 'checkpointBaseline'), 'a note without feedbackRound is round 0');
+
+  const toReady = [
+    ...toPlanRevise,
+    ...ma({ id: 'p1', phase: 'plan', cr: 1 }), ...ma({ id: 'pr1', phase: 'plan-review', purpose: 'review', round: 1, cr: 1, verdict: 'approve', findings: [] }), ev.phaseCompleted('plan-review', 2),
+    ...continued('plan-review', 2),
+    ev.tasksLoaded([FT1]),
+    ...ma({ id: 'i0', phase: 'implement', task: 'T1', purpose: 'implement' }), ...ma({ id: 'tr0', phase: 'implement', task: 'T1', purpose: 'task-review', round: 1, verdict: 'approve', findings: [] }),
+    ev.phaseCompleted('implement', 1), ...continued('implement', 1),
+    ...ma({ id: 't0', phase: 'test', purpose: 'test' }),
+    READY,
+  ];
+  const writing = guided(...toReady.slice(0, toReady.findIndex((e) => e.attemptId === 'p1') + 1));
+  assert.deepEqual(contextOf(writing, 'p1').checkpointBaseline, NOTE.checkpointBaseline);
+
+  const subplan = guided(...toReady, given(1), ...triaged(1, 'subplan'), routedTo(1, 'subplan'));
+  assert.deepEqual([subplan.feedbackRound, subplan.phaseId], [1, 'plan']);
+  const action = nextAction(subplan, ctx());
+  assert.deepEqual(pick(action, 'type', 'phase', 'purpose', 'n', 'recovery', 'feedbackRound', 'checkpointRound'), { type: 'launch', phase: 'plan', purpose: 'feedback-plan', n: 1, recovery: false, feedbackRound: 1, checkpointRound: 1 });
+  assert.equal('checkpointNote' in action, false);
+  assert.equal('checkpointBaseline' in action, false);
+  const planning = guided(...toReady, given(1), ...triaged(1, 'subplan'), routedTo(1, 'subplan'), ...ma({ id: 'p2', phase: 'plan', purpose: 'feedback-plan', cr: 1, fr: 1, outcome: null }));
+  assert.equal(contextOf(planning, 'p2').checkpointBaseline, null);
 });

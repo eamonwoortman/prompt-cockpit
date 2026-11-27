@@ -1028,7 +1028,7 @@ test('checkpoint feedback re-enters an author stage', () => {
   assert.equal(job.visits.spec, 2);
   assert.equal(job.visits['spec-review'], 2);
   assert.deepEqual(job.checkpointRounds, { spec: 1, 'spec-review': 1 });
-  assert.deepEqual(job.checkpointNotes, [{ phase: 'spec', round: 1, text: 'tighten it', baseline: { spec: 'h1' }, at: job.checkpointNotes[0].at }]);
+  assert.deepEqual(job.checkpointNotes, [{ phase: 'spec', round: 1, feedbackRound: 0, text: 'tighten it', baseline: { spec: 'h1' }, at: job.checkpointNotes[0].at }]);
   assert.deepEqual(job.checkpointResponses, [{ forNeedsYouSeq: seq, action: 'feedback' }]);
 });
 
