@@ -1,6 +1,6 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { artifactPaths, ledgerArtifactRoot, reviewPaths, requiredOutputs, reviseOutputs as reviseSet, BRAINSTORM_BATCH } from './results.js';
+import { artifactPaths, briefLive, briefReader, ledgerArtifactRoot, reviewPaths, requiredOutputs, reviseOutputs as reviseSet, BRAINSTORM_BATCH } from './results.js';
 import { attemptsFor, brainstormLog, DEFAULT_REVIEW_ROUNDS } from './sequencer.js';
 import { feedbackShape, isRoundScoped, roundDir, roundOf, roundOutputPaths, roundTestReportPaths, roundTriagePath } from './feedback.js';
 import { ROLE_NAME, resolvePromptPath, templatesDir } from './workflows.js';
@@ -66,12 +66,12 @@ export async function hasTemplate(role, { projectDir, recordedPrompt = null, use
 
 const KEYED_BY_PHASE_OUTPUT = new Set(['author', 'ask', 'test', 'feedback-plan']);
 
-function keyedOutputs(job, phase, { purpose, round, task, feedbackRound, reportOrdinal }) {
-  const list = requiredOutputs(job, { phase, purpose, round, task, feedbackRound, reportOrdinal });
+function keyedOutputs(job, phase, { purpose, round, task, feedbackRound, reportOrdinal, checkpointRound }) {
+  const list = requiredOutputs(job, { phase, purpose, round, task, feedbackRound, reportOrdinal, checkpointRound });
   if (purpose === 'answer') return {};
   if (purpose === 'triage') return { triage: list[0] };
   if (KEYED_BY_PHASE_OUTPUT.has(purpose)) return Object.fromEntries((phase.outputs ?? []).map((key, i) => [key, list[i]]));
-  const paths = reviewPaths(job, { phase: phase.phase, round, taskId: task, feedbackRound });
+  const paths = reviewPaths(job, { phase: phase.phase, round, taskId: task, feedbackRound, checkpointRound });
   const key = Object.keys(paths).find((k) => paths[k] === list[0]);
   return { [key]: list[0] };
 }
@@ -82,10 +82,12 @@ function settledExchanges(job, attempt) {
   return brainstormLog(job).filter((e) => e.tag !== null && (index.get(e.answeredBy) ?? Infinity) < own);
 }
 
-// A round-scoped phase hears only its own round's answers.
-function userAnswersFor(job, phaseId, task, feedbackRound) {
+// A round-scoped phase hears only its own round's answers, and every phase
+// only its own checkpoint round's.
+function userAnswersFor(job, phaseId, task, feedbackRound, checkpointRound) {
   const scoped = isRoundScoped(job, phaseId);
-  const asked = new Map(job.attempts.filter((a) => a.phase === phaseId && (a.task ?? null) === task && (!scoped || roundOf(a) === feedbackRound)).map((a) => [a.attemptId, a.question]));
+  const inScope = (a) => a.phase === phaseId && (a.task ?? null) === task && (!scoped || roundOf(a) === feedbackRound) && (a.checkpointRound ?? 0) === checkpointRound;
+  const asked = new Map(job.attempts.filter(inScope).map((a) => [a.attemptId, a.question]));
   return (job.answers ?? []).filter((a) => asked.has(a.forAttemptId)).map((a) => ({ question: a.question ?? asked.get(a.forAttemptId), answer: a.answer }));
 }
 
@@ -168,11 +170,12 @@ function purposeFields(job, phase, attempt) {
   const task = attempt.task ?? null;
   const feedbackRound = roundOf(attempt);
   const reportOrdinal = attempt.reportOrdinal ?? null;
+  const checkpointRound = attempt.checkpointRound ?? 0;
   const phaseId = attempt.phase ?? phase.phase;
   const shape = feedbackRound > 0 ? feedbackShape(job) : null;
-  const done = attemptsFor(job, phaseId, task, feedbackRound).filter((a) => a.outcome === 'done');
+  const done = attemptsFor(job, phaseId, task, feedbackRound, checkpointRound).filter((a) => a.outcome === 'done');
   const reviewFile = (r) => {
-    const paths = reviewPaths(job, { phase: phase.phase, round: r, taskId: task, feedbackRound });
+    const paths = reviewPaths(job, { phase: phase.phase, round: r, taskId: task, feedbackRound, checkpointRound });
     return task != null ? paths.taskReview : paths.review;
   };
 
@@ -184,7 +187,7 @@ function purposeFields(job, phase, attempt) {
   let previousResponse = null;
   if (purpose === 'review' && round > 1) {
     const fixRound = round > (phase.maxRounds ?? DEFAULT_REVIEW_ROUNDS) ? round : round - 1;
-    previousResponse = reviewPaths(job, { phase: phase.phase, round: fixRound, feedbackRound }).response;
+    previousResponse = reviewPaths(job, { phase: phase.phase, round: fixRound, feedbackRound, checkpointRound }).response;
   }
 
   let reviewFindings = null;
@@ -222,7 +225,7 @@ function purposeFields(job, phase, attempt) {
   }
 
   const exchanges = phase.kind === 'brainstorm' ? settledExchanges(job, attempt) : null;
-  const userAnswers = exchanges ? [] : userAnswersFor(job, phaseId, task, feedbackRound);
+  const userAnswers = exchanges ? [] : userAnswersFor(job, phaseId, task, feedbackRound, checkpointRound);
 
   let target = null;
   if (TARGET_PURPOSES.has(purpose) && task == null && phase.target) {
@@ -235,7 +238,7 @@ function purposeFields(job, phase, attempt) {
     round,
     final: attempt.final ?? false,
     target,
-    outputs: keyedOutputs(job, phase, { purpose, round, task, feedbackRound, reportOrdinal }),
+    outputs: keyedOutputs(job, phase, { purpose, round, task, feedbackRound, reportOrdinal, checkpointRound }),
     reviseOutputs,
     task: attempt.taskDef ?? (task != null ? (job.tasks ?? []).find((t) => t.id === task) ?? null : null),
     taskCommits,
@@ -291,6 +294,11 @@ export async function buildWorkerPrompt({ role, job, phase, attempt, projectDir 
     previousAttemptDir: previous?.dir ?? null,
     ...(previous?.outcome === 'failed' ? { previousFailure: { reason: previous.reason ?? null, detail: previous.detail ?? null } } : {}),
     handoff: attempt.handoff ?? null,
+    ...(attempt.liveChat ? { live: true } : {}),
+    ...(attempt.liveOnRequest && !attempt.liveChat ? { liveOffer: true } : {}),
+    ...(attempt.liveChat && attempt.recovery ? { previousTranscript: attempt.previousTranscript ?? null } : {}),
+    ...(attempt.checkpointNote ? { checkpointNote: attempt.checkpointNote } : {}),
+    ...(phase && briefReader(job)?.phase === phase.phase ? { briefLive: briefLive(job) } : {}),
     ...(attempt.retryNote ? { retryNote: attempt.retryNote } : {}),
     ...(attempt.retryErrors != null ? { retryErrors: attempt.retryErrors } : {}),
     ...(READ_ONLY_ROLES.has(role) ? { resultVia: 'final-message' } : {}),
@@ -324,3 +332,10 @@ export function nudgeText(kind, attempt) {
   }
   return `No \`result.json\` was published. Publish it now in ${attempt.dir}: write \`result.json.tmp\`, then rename it to \`result.json\`.`;
 }
+
+export const HAND_OVER_TEXT = 'The user is handing over. Write your outputs now and publish result.json in the attempt folder (result.json.tmp, then rename).';
+
+export const LIVE_START_TEXT = (reason) => `The user is joining this session (you asked: ${reason}). From now on they are here: ask them directly, work it out together, and publish result.json when they say they are done. Never publish a blocked question.`;
+
+// A job that commits its artifacts predates modes, so it never runs live.
+export const liveInvalidText = (error, dir) => `${nudgeText('invalid-result', { dir, ledger: true, error })} Tell the user what you are fixing.`;

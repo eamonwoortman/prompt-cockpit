@@ -9,7 +9,7 @@ Find the root cause of the bug described by the idea in the job card, then write
 5. Write the task list to `outputs.tasks`: a JSON array, normally one task "fix root cause X". Each task has `id`, `title`, `repos`, `dependsOn`, `acceptance` and `verify`; the `acceptance` names the failing test to write and the reproduction to re-run, and `verify` is the command that runs that test. If the idea says how to reproduce or verify (for example organically, through the running app), the `acceptance` and `verify` follow that instead of a unit test: `acceptance` names the reproduction to re-run and what shows it passed, and `verify` is the command that drives that reproduction, or empty when it cannot be one command. Keep `verify` on one line and free of backslash escapes such as a backslash-n inside a quoted string; the fixer must echo it back character for character, and escapes do not survive the round trip through JSON. Ids are at most 12 characters, letters, digits and hyphens, and never shaped like `F-<8 hex>` (reserved for generated fix tasks). `dependsOn` must be acyclic and name only listed ids. In a feedback round, dependsOn may also name tasks already in the job.
 6. Never push.
 
-If you cannot reproduce the bug, or the idea is too ambiguous to investigate, publish `status: blocked` with a specific question (what you tried, what you need) rather than guessing a cause.
+If you cannot reproduce the bug, or the idea is too ambiguous to investigate, publish `status: blocked` with a specific question (what you tried, what you need) rather than guessing a cause. When your card says `live: true`, ask the user in the chat instead and work it out with them; never publish a blocked question.
 
 ## Feedback rounds
 

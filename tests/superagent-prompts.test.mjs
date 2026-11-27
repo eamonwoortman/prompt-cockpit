@@ -9,7 +9,7 @@ import { roundDir, roundOutputPaths, roundTestReportPaths, roundTriagePath } fro
 import { MILESTONE_2_PIPELINE, defaultConfig } from '../src/superagent/config.js';
 import { brainstormLog } from '../src/superagent/sequencer.js';
 import { ANSWER_TAGS, BRAINSTORM_BATCH } from '../src/superagent/results.js';
-import { READ_ONLY_ROLES, READ_ONLY_TOOLS, RECOVERY_NOTE, UNATTENDED_DENY_MESSAGE, templatesDir, hasTemplate, buildWorkerPrompt, denyMessageFor, nudgeText } from '../src/superagent/prompts.js';
+import { HAND_OVER_TEXT, LIVE_START_TEXT, READ_ONLY_ROLES, READ_ONLY_TOOLS, RECOVERY_NOTE, UNATTENDED_DENY_MESSAGE, templatesDir, hasTemplate, buildWorkerPrompt, denyMessageFor, liveInvalidText, nudgeText } from '../src/superagent/prompts.js';
 
 const IDEA = 'Line one of the idea.\n\n  Indented line two with "quotes" and \ backslash.\nLast line';
 
@@ -603,7 +603,7 @@ test('contract carves out ask and answer from the blocked-question rule, and tem
   assert.ok(never.includes('the brainstormer asks only through `questions`'));
   assert.ok(never.includes('the stand-in escalates only as described under `answer`'));
   const blocked = contract.split('\n').find((l) => l.startsWith('A `blocked` result needs none'));
-  assert.ok(blocked.includes('Exception: a blocked `answer` still needs `escalated` and `answers`. `ask` never blocks.'));
+  assert.ok(blocked.includes('Exception: a blocked `answer` still needs `escalated` and `answers`. `ask` never blocks unless live.'));
   const brainstormer = await read('brainstormer.md');
   assert.ok(brainstormer.includes('`unasked:`') && brainstormer.includes('instead of a question id'));
   assert.ok((await read('stand-in.md')).includes('why the assumption is safe'));
@@ -1004,4 +1004,116 @@ test('buildWorkerPrompt takes the first user folder that has the role', async ()
   assert.ok(system.includes('FOLDER-A-MARKER'));
   assert.ok(!system.includes('FOLDER-B-MARKER'));
   assert.equal(await hasTemplate('spec-writer', { projectDir: root, userFolders: [a, b] }), true);
+});
+
+const LIVE_PIPELINE = defaultConfig().pipeline.map((p) => (p.kind === 'brainstorm' ? { ...p, live: 'creative' } : p));
+
+async function modeJob(mode, extra = []) {
+  const emptyDir = await tempDir('sa-prompts-mode-');
+  const job = deriveJob([...provisionedEvents({ jobId: 'j1', slug: 'add-hello-12345678', createdDate: '2026-11-03', idea: IDEA, pipeline: LIVE_PIPELINE, mode }), ...extra]);
+  const phaseOf = (id) => job.pipeline.find((p) => p.phase === id);
+  const card = async (role, phaseId, attempt) => parseCard((await buildWorkerPrompt({ role, job, phase: phaseOf(phaseId), attempt: { attemptId: 'cur', phase: phaseId, task: null, n: 1, recovery: false, previousAttemptId: null, dir: '/d/cur', ...attempt }, projectDir: emptyDir })).card);
+  return { job, card };
+}
+
+test('the card carries live, offer, checkpoint, briefLive and transcript fields', async () => {
+  const { card } = await modeJob('semi-automatic');
+  const live = await card('brainstormer', 'brainstorm', { purpose: 'ask', final: true, liveChat: true, liveOnRequest: false });
+  assert.equal(live.live, true);
+  assert.equal('liveOffer' in live, false);
+  assert.equal('previousTranscript' in live, false);
+  const unattended = await card('spec-writer', 'spec', { purpose: 'author', liveChat: false, liveOnRequest: false });
+  for (const key of ['live', 'liveOffer', 'checkpointNote', 'previousTranscript']) assert.equal(key in unattended, false, key);
+  assert.equal(unattended.briefLive, true);
+  assert.equal('briefLive' in (await card('planner', 'plan', { purpose: 'author' })), false);
+  assert.equal((await (await modeJob('automatic')).card('spec-writer', 'spec', { purpose: 'author' })).briefLive, false);
+
+  const offer = await card('tester', 'test', { purpose: 'test', liveChat: false, liveOnRequest: true });
+  assert.equal(offer.liveOffer, true);
+  assert.equal('live' in offer, false);
+  const promoted = await card('tester', 'test', { purpose: 'test', liveChat: true, liveOnRequest: true });
+  assert.deepEqual([promoted.live, 'liveOffer' in promoted], [true, false]);
+
+  const noted = await card('spec-writer', 'spec', { purpose: 'author', checkpointRound: 1, checkpointNote: 'Make it shorter.' });
+  assert.equal(noted.checkpointNote, 'Make it shorter.');
+  assert.equal('checkpointNote' in (await card('spec-writer', 'spec', { purpose: 'author', checkpointNote: null })), false);
+
+  const recovery = { purpose: 'ask', final: true, liveChat: true, recovery: true, previousAttemptId: 'b1' };
+  assert.equal((await card('brainstormer', 'brainstorm', { ...recovery, previousTranscript: '/t/b1.jsonl' })).previousTranscript, '/t/b1.jsonl');
+  assert.equal((await card('brainstormer', 'brainstorm', recovery)).previousTranscript, null);
+  assert.equal('previousTranscript' in (await card('brainstormer', 'brainstorm', { ...recovery, liveChat: false })), false);
+});
+
+test('a checkpoint-round fix and verifier read that round\'s findings and response', async () => {
+  const c1 = { checkpointRound: 1 };
+  const { job, card } = await m2([
+    started('r0', 'spec-review', 'review', { round: 3 }), ended('r0', { verdict: 'changes', findings: [{ id: 'B1', severity: 'blocker', text: 'old' }] }),
+    started('x0', 'spec-review', 'fix', { round: 3, final: true }), ended('x0', { findings: [{ id: 'B1', severity: 'blocker', text: 'old', disposition: 'open' }] }),
+    started('r1', 'spec-review', 'review', { round: 1, ...c1 }), ended('r1', { verdict: 'changes', findings: [{ id: 'M1', severity: 'major', text: 'm' }] }),
+    started('r3', 'spec-review', 'review', { round: 3, ...c1 }), ended('r3', { verdict: 'changes', findings: [{ id: 'B1', severity: 'blocker', text: 'new' }] }),
+    started('x3', 'spec-review', 'fix', { round: 3, final: true, ...c1 }), ended('x3', { findings: [{ id: 'B1', severity: 'blocker', text: 'new', disposition: 'declined: out of scope' }] }),
+  ]);
+  const paths = (round) => reviewPaths(job, { phase: 'spec-review', round, checkpointRound: 1 });
+  const fix = await card('spec-writer', 'spec-review', { purpose: 'fix', round: 1, ...c1 });
+  assert.equal(fix.previousFindings, paths(1).review);
+  assert.deepEqual(fix.outputs, { response: paths(1).response });
+  const review = await card('spec-reviewer', 'spec-review', { purpose: 'review', round: 2, ...c1 });
+  assert.deepEqual([review.previousFindings, review.previousResponse], [paths(1).review, paths(1).response]);
+  assert.deepEqual(review.outputs, { review: paths(2).review });
+  const verify = await card('verifier', 'spec-review', { purpose: 'verify', contested: ['B1'], ...c1 });
+  assert.deepEqual(verify.contested, [{ id: 'B1', text: 'new', disposition: 'declined: out of scope' }]);
+  assert.deepEqual(verify.outputs, { verify: paths(null).verify });
+  assert.ok(verify.outputs.verify.endsWith('/reviews/spec-review-c1-verify.md'));
+  const earlier = await card('spec-writer', 'spec-review', { purpose: 'fix', round: 1 });
+  assert.equal(earlier.previousFindings, null);
+});
+
+test('earlier checkpoint rounds\' answers stay off the card', async () => {
+  const asked = (id, over = {}) => [
+    started(id, 'spec', 'author', over), ended(id, { outcome: 'question', question: `${id}?` }),
+    { type: 'needs-you', reason: 'question', detail: { attemptId: id } },
+    { type: 'question-answered', forAttemptId: id, answer: `${id} answer` },
+  ];
+  const { card } = await modeJob('guided', [...asked('w0'), ...asked('w1', { checkpointRound: 1 })]);
+  assert.deepEqual((await card('spec-writer', 'spec', { purpose: 'author' })).userAnswers, [{ question: 'w0?', answer: 'w0 answer' }]);
+  assert.deepEqual((await card('spec-writer', 'spec', { purpose: 'author', checkpointRound: 1 })).userAnswers, [{ question: 'w1?', answer: 'w1 answer' }]);
+  assert.equal('userAnswers' in (await card('spec-writer', 'spec', { purpose: 'author', checkpointRound: 2 })), false);
+});
+
+test('contract.md has the live sections', async () => {
+  const read = (f) => fs.readFile(path.join(templatesDir(), f), 'utf8');
+  const contract = await read('contract.md');
+  assert.ok(contract.split('\n')[2].includes('unattended unless the card says `live`'));
+  const section = (heading) => {
+    const start = contract.indexOf(`## ${heading}\n`);
+    assert.ok(start >= 0, heading);
+    const end = contract.indexOf('\n## ', start + 1);
+    return contract.slice(start, end < 0 ? undefined : end);
+  };
+  const live = section('Live attempts');
+  for (const n of ['`live: true`', 'ask them', 'Hand over', 'Never publish `blocked` with a `question`']) assert.ok(live.includes(n), `live: ${n}`);
+  const offer = section('Live on request');
+  for (const n of ['`liveOffer: true`', '`live-request.json`', '{ "reason": "..." }', 'end your turn']) assert.ok(offer.includes(n), `offer: ${n}`);
+  const checkpoint = section('Checkpoint feedback');
+  for (const n of ['`checkpointNote`', '`unchanged`']) assert.ok(checkpoint.includes(n), `checkpoint: ${n}`);
+  const ask = contract.split('\n').find((l) => l.startsWith('- `ask` (brainstormer)'));
+  assert.ok(ask.includes('Unless your card says `live`, a brainstormer never publishes `blocked`'));
+  const blocked = contract.split('\n').find((l) => l.startsWith('A `blocked` result needs none'));
+  assert.ok(blocked.includes('`ask` never blocks unless live'));
+  const never = section('Never ask the user');
+  assert.ok(never.includes('Unless your card says `live`'));
+
+  const brainstormer = await read('brainstormer.md');
+  assert.ok(brainstormer.includes('`live: true`') && brainstormer.includes('`questions: []`'));
+  assert.ok((await read('investigator.md')).includes('`live: true`'));
+  const spec = await read('spec-writer.md');
+  assert.ok(spec.split('\n').find((l) => l.includes('## Assumptions made for you')).includes('unless `briefLive` is true'));
+});
+
+test('hand over, live start and live invalid texts', () => {
+  assert.equal(HAND_OVER_TEXT, 'The user is handing over. Write your outputs now and publish result.json in the attempt folder (result.json.tmp, then rename).');
+  assert.equal(LIVE_START_TEXT('the level needs a playtest'), 'The user is joining this session (you asked: the level needs a playtest). From now on they are here: ask them directly, work it out together, and publish result.json when they say they are done. Never publish a blocked question.');
+  const text = liveInvalidText('brief is missing', '/d/a1');
+  assert.ok(text.startsWith(nudgeText('invalid-result', { dir: '/d/a1', ledger: true, error: 'brief is missing' })));
+  assert.ok(text.endsWith('Tell the user what you are fixing.'));
 });

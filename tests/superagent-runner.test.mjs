@@ -1675,3 +1675,37 @@ test('a launch action\'s retryErrors reach attempt-started and the card; round 0
     await runner.drain();
   } finally { registry._reset(); }
 });
+
+test('a launch action\'s live and checkpoint fields reach attempt-started, the card and validation', async () => {
+  registry._reset();
+  try {
+    const g = await gitSetup({ artifactRoot: 'ledger' });
+    const cards = [];
+    const factory = sessionFactory(registry);
+    const reg = { ...factory.registry, sendInput: async (id, text) => { cards.push(text); return factory.registry.sendInput(id, text); } };
+    const runner = createRunner({ registry: reg, store: g.store, now: () => T0, idImpl: ids(), logImpl: quiet });
+    await runner.launch(g.job, launchAction({ liveChat: true, liveOnRequest: false, maxTurns: null, recovery: true, previousAttemptId: 'old', previousTranscript: '/t/old.jsonl', checkpointRound: 2, checkpointNote: 'Shorter, please.', checkpointBaseline: { spec: 'abc' } }));
+    const started = (await g.events()).find((e) => e.type === 'attempt-started');
+    assert.deepEqual([started.live, started.checkpointRound, started.checkpointNote], [true, 2, 'Shorter, please.']);
+    const card = JSON.parse(cards[0].match(/```json\n([\s\S]*?)\n```/)[1]);
+    assert.deepEqual([card.live, card.checkpointNote, card.previousTranscript], [true, 'Shorter, please.', '/t/old.jsonl']);
+    await runner.stopAttempt(g.jobId);
+    await runner.drain();
+
+    const plainRunner = createRunner({ registry: reg, store: g.store, now: () => T0, idImpl: ids('p'), logImpl: quiet });
+    await plainRunner.launch(g.store.get(g.jobId), launchAction({ liveChat: false, liveOnRequest: true }));
+    const plain = (await g.events()).filter((e) => e.type === 'attempt-started').at(-1);
+    for (const key of ['live', 'checkpointRound', 'checkpointNote']) assert.equal(key in plain, false, key);
+    assert.equal(JSON.parse(cards.at(-1).match(/```json\n([\s\S]*?)\n```/)[1]).liveOffer, true);
+    await plainRunner.stopAttempt(g.jobId);
+    await plainRunner.drain();
+
+    const spec = artifactPaths(g.job).spec;
+    await g.write({ [spec]: '# spec\n' });
+    const baseline = { spec: createHash('sha256').update('# spec\n').digest('hex') };
+    const same = await runLive(g, launchAction({ checkpointRound: 1, checkpointBaseline: baseline }), (a) => g.result(a, { artifacts: [spec] }));
+    assert.deepEqual([same.outcome, same.reason, same.detail], ['failed', 'invalid-result', 'you were given checkpoint feedback but no output changed: change it, or set unchanged to say why not']);
+    const kept = await runLive(g, launchAction({ checkpointRound: 1, checkpointBaseline: baseline }), (a) => g.result(a, { artifacts: [spec], unchanged: 'Already short.' }));
+    assert.deepEqual([kept.outcome, kept.unchanged], ['done', 'Already short.']);
+  } finally { registry._reset(); }
+});

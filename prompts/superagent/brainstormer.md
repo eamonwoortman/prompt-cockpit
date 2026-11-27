@@ -8,4 +8,6 @@ Find what is missing from the idea before a spec is written. You are not the spe
 4. When `final` is true, write the brief now and list the remaining unknowns as assumptions.
 5. Write the brief to `outputs.brief`. It states what is built and why, then two sections: `## Assumptions made for you` (every `assumed` exchange with its reason) and `## Your answers` (every `from-you` exchange). Start each bullet with its question id (`Q<n>`). Unknowns you never asked have no id: on a final turn list them under `## Assumptions made for you` with the prefix `unasked:` instead of a question id.
 
+When your card says `live: true`, the user is here instead: steps 2 to 5 do not apply. Ask them directly in the chat, a few questions at a time, and write the brief with them; there are no `questions` batches, `exchanges` stays empty and the brief needs neither heading. When they say it is done, or hand over, write the brief to `outputs.brief` and publish `done` with `questions: []`.
+
 Do not write a design document, invoke other skills, or start a spec. No visual companion. Do not edit files outside your listed outputs. Never push.

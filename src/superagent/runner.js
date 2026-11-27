@@ -194,8 +194,8 @@ export function createRunner({
 
   // As on the launch action and attemptContext(): absent means round 0, no
   // report ordinal and no retry errors.
-  const contextOf = ({ purpose, round, final, task, taskDef, reviewFindings, contested, openQuestions, askedIds, feedbackRound, reportOrdinal, retryErrors }) => ({
-    purpose, round, final, task, taskDef, reviewFindings, contested, openQuestions, askedIds,
+  const contextOf = ({ purpose, round, final, task, taskDef, reviewFindings, contested, openQuestions, askedIds, liveChat, liveOnRequest, checkpointRound, checkpointBaseline, previousTranscript, feedbackRound, reportOrdinal, retryErrors }) => ({
+    purpose, round, final, task, taskDef, reviewFindings, contested, openQuestions, askedIds, liveChat, liveOnRequest, checkpointRound, checkpointBaseline, previousTranscript,
     ...(feedbackRound > 0 ? { feedbackRound } : {}),
     ...(reportOrdinal != null ? { reportOrdinal } : {}),
     ...(retryErrors != null ? { retryErrors } : {}),
@@ -474,6 +474,11 @@ export function createRunner({
       feedbackRound: action.feedbackRound ?? 0,
       reportOrdinal: action.reportOrdinal ?? null,
       retryErrors: action.retryErrors ?? null,
+      liveChat: action.liveChat === true,
+      liveOnRequest: action.liveOnRequest === true,
+      checkpointRound: action.checkpointRound ?? 0,
+      checkpointBaseline: action.checkpointBaseline ?? null,
+      previousTranscript: action.previousTranscript ?? null,
       triageFile,
       readOnly: READ_ONLY_ROLES.has(action.role),
       finalText: null,
@@ -516,6 +521,9 @@ export function createRunner({
         ...(live.feedbackRound > 0 ? { feedbackRound: live.feedbackRound } : {}),
         ...(live.reportOrdinal != null ? { reportOrdinal: live.reportOrdinal } : {}),
         ...(live.retryErrors != null ? { retryErrors: live.retryErrors } : {}),
+        ...(live.liveChat ? { live: true } : {}),
+        ...(live.checkpointRound > 0 ? { checkpointRound: live.checkpointRound } : {}),
+        ...(action.checkpointNote ? { checkpointNote: action.checkpointNote } : {}),
       });
     } catch (err) {
       drop(live);
@@ -541,6 +549,7 @@ export function createRunner({
           previousAttemptId: action.previousAttemptId,
           handoff: action.handoff ?? null,
           retryNote: action.retryNote ?? null,
+          checkpointNote: action.checkpointNote ?? null,
           dir,
           ...contextOf(live),
         },
