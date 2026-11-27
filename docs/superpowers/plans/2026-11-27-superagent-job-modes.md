@@ -109,7 +109,7 @@
     - `the built-in workflows mark their creative phases`.
   - `tests/superagent-routes.test.mjs`: `create passes mode through and refuses an unknown one`. An unknown mode is a 400 `ERR_INVALID_REQUEST`; an omitted mode reaches the supervisor as `'automatic'`.
   - `tests/superagent.test.mjs`:
-    - **Replace** the existing manual-mode test (`superagent.test.mjs` ~111, and its fixture twin ~814) with `createJob refuses an unknown mode before touching the folder` (`'manual'` gives `ERR_INVALID_REQUEST` and no `.git` is created).
+    - **Replace** the existing manual-mode test (`superagent.test.mjs:814`, which covers both the Feature and fixture cases) with `createJob refuses an unknown mode before touching the folder` (`'manual'` gives `ERR_INVALID_REQUEST` and no `.git` is created).
     - Add `createJob refuses semi-automatic on a workflow without creative phases before touching the folder`. Write a valid temp project workflow with no marker into the primary folder's `.superpowers/superagent/workflows/` and use `fixture: null, workflow: '<id>'`. Expect `ERR_MODE_UNSUPPORTED`, and the folder has no `.git`.
     - Add `listWorkflows reports modes`.
   - `tests/superagent-store.test.mjs`: `a legacy job-created with mode manual still derives` (`job.mode === 'manual'`).
@@ -445,7 +445,7 @@
     - `cockpit:capabilities` calls `setWatchOnly(payload.watchOnly === true)` and `setLiveWorker(payload.live === true)`.
     - `cockpit:live-refused` renders an error line and does not change the mode.
 
-- [ ] **Step 1: Write the failing tests** in `tests/watch-only.test.mjs`. Migrate it to `sessionPolicy` and update the attach-token deep-equal (~:208) to include `live`. Then add:
+- [ ] **Step 1: Write the failing tests** in `tests/watch-only.test.mjs`. Migrate it to `sessionPolicy` and update the attach-token deep-equal (the test at `:167`) to include `live`. Then add:
   - `a live session accepts input and queue frames but not delegate`;
   - `a live session allows approval-decision only` (`interrupt`, `rewind`, `force-idle` and `mode` all give 403);
   - `DELETE is refused for a live session`;
