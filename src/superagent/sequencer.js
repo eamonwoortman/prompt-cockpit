@@ -707,7 +707,8 @@ export function attemptContext(job, attempt) {
     contested,
     openQuestions,
     askedIds,
-    liveChat: kind === 'creative',
+    // The attempt's own flag: a promoted attempt is live, an unattended one is not.
+    liveChat: attempt.liveChat === true,
     liveOnRequest: kind === 'on-request',
     checkpointRound,
     checkpointBaseline: checkpointNoteFor(job, attempt.phase, checkpointRound)?.baseline ?? null,
