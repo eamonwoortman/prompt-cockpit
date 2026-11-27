@@ -311,6 +311,66 @@ test('feedback requires the needs-you, passes seq and text, and maps refusals', 
   assert.deepEqual([stale.status, stale.body.code], [409, 'ERR_INVALID_STATE']);
 });
 
+test('checkpoint route validates its body', async (t) => {
+  const calls = [];
+  const supervisor = {
+    answerCheckpoint: async (jobId, opts) => {
+      calls.push([jobId, opts]);
+      if (opts.action === 'bogus') throw Object.assign(new Error('superagent: action must be continue or feedback'), { code: 'ERR_INVALID_REQUEST' });
+      if (opts.needsYouSeq !== 7) throw Object.assign(new Error('stale'), { code: 'ERR_INVALID_STATE' });
+      return job({ jobId, state: 'running' });
+    },
+  };
+  const api = await serve(t, { host: fakeHost({ supervisor }) });
+  const post = (body) => api('/api/superagent/jobs/job-1/checkpoint', { method: 'POST', body });
+  for (const needsYouSeq of [undefined, null, '7', 7.5]) {
+    const res = await post({ needsYouSeq, action: 'continue' });
+    assert.deepEqual([res.status, res.body.code, res.body.error], [400, 'ERR_INVALID_REQUEST', 'needsYouSeq is required: the checkpoint this answer was written for'], String(needsYouSeq));
+  }
+  for (const text of [5, null, undefined, ['x']]) {
+    const res = await post({ needsYouSeq: 7, action: 'feedback', text });
+    assert.deepEqual([res.status, res.body.code, res.body.error], [400, 'ERR_INVALID_REQUEST', 'text must be text'], String(text));
+  }
+  assert.deepEqual(calls, [], 'nothing reaches the supervisor');
+
+  const cont = await post({ needsYouSeq: 7, action: 'continue' });
+  assert.deepEqual([cont.status, cont.body.jobId, cont.body.status], [200, 'job-1', 'running']);
+  const fed = await post({ needsYouSeq: 7, action: 'feedback', text: 'name the config file' });
+  assert.equal(fed.status, 200);
+  assert.deepEqual(calls, [
+    ['job-1', { needsYouSeq: 7, action: 'continue', text: undefined }],
+    ['job-1', { needsYouSeq: 7, action: 'feedback', text: 'name the config file' }],
+  ]);
+  const bogus = await post({ needsYouSeq: 7, action: 'bogus' });
+  assert.deepEqual([bogus.status, bogus.body.code], [400, 'ERR_INVALID_REQUEST']);
+  const stale = await post({ needsYouSeq: 4, action: 'continue' });
+  assert.deepEqual([stale.status, stale.body.code], [409, 'ERR_INVALID_STATE']);
+});
+
+test('hand-over route returns alreadyRequested', async (t) => {
+  const calls = [];
+  const supervisor = {
+    handOver: async (jobId, attemptId) => {
+      calls.push([jobId, attemptId]);
+      if (attemptId === 'gone') throw Object.assign(new Error('not live'), { code: 'ERR_INVALID_STATE' });
+      if (attemptId === 'broken') throw new Error('send failed');
+      return { alreadyRequested: calls.length > 1 };
+    },
+  };
+  const api = await serve(t, { host: fakeHost({ supervisor }) });
+  const post = (attemptId) => api(`/api/superagent/jobs/job-1/attempts/${attemptId}/hand-over`, { method: 'POST' });
+  assert.deepEqual(await post('a1'), { status: 200, body: { alreadyRequested: false } });
+  assert.deepEqual(await post('a1'), { status: 200, body: { alreadyRequested: true } });
+  const gone = await post('gone');
+  assert.deepEqual([gone.status, gone.body.code], [409, 'ERR_INVALID_STATE']);
+  assert.equal((await post('broken')).status, 500);
+  assert.deepEqual(calls.map(([j, a]) => `${j}/${a}`), ['job-1/a1', 'job-1/a1', 'job-1/gone', 'job-1/broken']);
+
+  const refused = await serve(t, { host: fakeHost({ refusal: { status: 503, state: 'initialising', ownerPort: null } }) });
+  const res = await refused('/api/superagent/jobs/job-1/attempts/a1/hand-over', { method: 'POST' });
+  assert.deepEqual([res.status, res.body.code], [503, 'ERR_SUPERAGENT_UNAVAILABLE']);
+});
+
 test('rename passes the title through, refuses a non-text title before the supervisor, and maps refusals', async (t) => {
   const calls = [];
   const supervisor = {

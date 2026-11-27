@@ -185,6 +185,24 @@ test('actions are refused while initialising and admitted once ready', async () 
   assert.equal(host.read((s) => s === supervisor), true);
 });
 
+test('isLiveChat is false unless ready', async () => {
+  const calls = [];
+  const acquired = deferred();
+  const { host } = makeHost({ calls, lock: fakeLock(calls, () => acquired.promise), supervisor: fakeSupervisor(calls, { isLiveChat: (id) => id === 'worker-1' }) });
+  assert.equal(host.isLiveChat('worker-1'), false, 'off');
+  const init = host.init();
+  assert.equal(host.isLiveChat('worker-1'), false, 'initialising');
+  acquired.resolve({ owned: true });
+  await init;
+  assert.equal(host.isLiveChat('worker-1'), true);
+  assert.equal(host.isLiveChat('other'), false);
+  const stopped = host.stop();
+  assert.equal(host.isLiveChat('worker-1'), false, 'stopping');
+  await stopped;
+  await host.afterClose();
+  assert.equal(host.isLiveChat('worker-1'), false, 'stopped');
+});
+
 test('read and notifications use the supervisor once it exists', async () => {
   const job = { jobId: 'j1', title: 'Add hello', state: 'needs-you', reason: 'ready-to-try', needsYouSeq: 4 };
   const calls = [];

@@ -7,7 +7,7 @@
 import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { readFileSync, writeFileSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -20,6 +20,7 @@ import { ANSWER_TAGS, artifactPaths } from '../src/superagent/results.js';
 import { createSuperagent, pipelineRoles } from '../src/superagent/index.js';
 import { workflowsDir } from '../src/superagent/workflows.js';
 import { ROUTER_SYSTEM_PROMPT } from '../src/superagent/router.js';
+import { HAND_OVER_TEXT } from '../src/superagent/prompts.js';
 
 const quiet = () => {};
 // The slowest test takes about 10s; a hung git call fails the test instead of the suite.
@@ -60,7 +61,7 @@ function handlersWith(over = {}) {
   };
 }
 
-async function harness({ handlers = handlersWith(), limits = null, defaults = {}, projects = null, router: firstRouter, budgetCheck, commitOutputs = false } = {}) {
+async function harness({ handlers = handlersWith(), limits = null, defaults = {}, projects = null, router: firstRouter, budgetCheck, commitOutputs = false, transcripts = missingTranscripts() } = {}) {
   registry._reset();
   const root = await fs.mkdtemp(path.join(shared.root, 'h-'));
   const configFile = path.join(root, 'config.json');
@@ -88,7 +89,7 @@ async function harness({ handlers = handlersWith(), limits = null, defaults = {}
       logImpl: quiet,
       platform: 'linux',
       workflowDirs: { builtin: workflowsDir(), global: path.join(root, 'workflows') },
-      transcripts: missingTranscripts(),
+      transcripts,
       ...(router === undefined ? {} : { router }),
       ...(budgetCheck === undefined ? {} : { budgetCheck }),
     });
@@ -1812,6 +1813,262 @@ test('a triage summary is kept whole on the decision; the attempt summary is sti
     const triage = done.attempts.find((a) => a.purpose === 'triage');
     assert.equal(triage.triage.summary, summary);
     assert.equal(triage.summary.split(' ').length, 60);
+    await h.sa.stop();
+  } finally { registry._reset(); }
+});
+
+// --- Job modes: hand over, Guided checkpoints, live recovery ---
+
+// A live brainstorm needs no brief headings: the brief is written with the user.
+const LIVE_BRIEF = { 'brainstorm:ask': ({ publish }) => publish({ questions: [] }) };
+const createGuided = (h, over = {}) => createFeature(h, { mode: 'guided', ...over });
+const sha256 = (data) => createHash('sha256').update(data).digest('hex');
+const startedIn = (phase, count) => (job, events) => events.filter((e) => e.type === 'attempt-started' && e.dir && e.phase === phase).length >= count;
+
+async function guidedAtSpecCheckpoint(over = {}) {
+  const h = await harness({ handlers: handlersWith({ ...LIVE_BRIEF, ...over }) });
+  const job = await createGuided(h);
+  const parked = await h.drive(job.jobId);
+  assert.deepEqual(h.worker.errors, []);
+  assert.deepEqual([parked.state, parked.reason, parked.detail.phase], ['needs-you', 'checkpoint', 'spec-review']);
+  return { h, job, parked };
+}
+
+test('a guided job stops at the spec checkpoint and continues', { timeout: TEST_TIMEOUT_MS }, async () => {
+  try {
+    const { h, job, parked } = await guidedAtSpecCheckpoint();
+    assert.deepEqual(parked.detail, { phase: 'spec-review', visit: 1, feedback: true, artifacts: ['spec'] });
+    assert.deepEqual(steps(h.started(job.jobId)), [
+      ['brainstorm', null, 'ask', 'brainstormer'],
+      ['spec', null, 'author', 'spec-writer'],
+      ['spec-review', null, 'review', 'spec-reviewer'],
+    ]);
+    assert.equal(h.started(job.jobId, 'brainstorm')[0].live, true);
+
+    const resumed = await h.sa.answerCheckpoint(job.jobId, { needsYouSeq: parked.needsYouSeq, action: 'continue' });
+    assert.deepEqual([resumed.state, resumed.checkpoint], ['running', null]);
+    const continued = h.events(job.jobId).at(-1);
+    assert.deepEqual([continued.type, continued.phase, continued.visit, continued.forNeedsYouSeq], ['checkpoint-continued', 'spec-review', 1, parked.needsYouSeq]);
+    assert.equal('text' in continued || 'baseline' in continued, false);
+
+    const next = await h.drive(job.jobId);
+    assert.deepEqual(h.worker.errors, []);
+    assert.deepEqual([next.state, next.reason, next.detail.phase, next.detail.artifacts], ['needs-you', 'checkpoint', 'plan-review', ['plan', 'tasks']]);
+    assert.deepEqual(steps(h.started(job.jobId)).slice(3), [['plan', null, 'author', 'planner'], ['plan-review', null, 'review', 'plan-reviewer']]);
+    await h.sa.stop();
+  } finally { registry._reset(); }
+});
+
+test('checkpoint feedback reruns the spec author with the note and a fresh review', { timeout: TEST_TIMEOUT_MS }, async () => {
+  try {
+    const { h, job, parked } = await guidedAtSpecCheckpoint();
+    const specFile = path.join(primaryWt(job), ...artifactPaths(job).spec.split('/'));
+    const seen = readFileSync(specFile);
+    const got = await h.sa.answerCheckpoint(job.jobId, { needsYouSeq: parked.needsYouSeq, action: 'feedback', text: '  Name the config file.  ' });
+    assert.equal(got.state, 'running');
+    const fed = h.events(job.jobId).at(-1);
+    assert.deepEqual(
+      { type: fed.type, phase: fed.phase, visit: fed.visit, forNeedsYouSeq: fed.forNeedsYouSeq, text: fed.text, baseline: fed.baseline },
+      { type: 'checkpoint-feedback', phase: 'spec-review', visit: 1, forNeedsYouSeq: parked.needsYouSeq, text: 'Name the config file.', baseline: { spec: sha256(seen) } },
+    );
+
+    const again = await h.drive(job.jobId);
+    assert.deepEqual(h.worker.errors, []);
+    assert.deepEqual([again.state, again.reason, again.detail.phase, again.detail.visit], ['needs-you', 'checkpoint', 'spec-review', 2]);
+    assert.deepEqual(steps(h.started(job.jobId)).slice(3), [['spec', null, 'author', 'spec-writer'], ['spec-review', null, 'review', 'spec-reviewer']]);
+    const [revise, review] = h.worker.cards().slice(-2);
+    assert.equal(revise.checkpointNote, 'Name the config file.');
+    assert.equal(review.checkpointNote, undefined);
+    assert.equal(review.previousFindings, null, 'nothing from the first visit is read as current');
+    assert.ok(Object.values(review.outputs).includes(`${ledgerOf(job)}/reviews/spec-review-c1-r1.md`), JSON.stringify(review.outputs));
+    assert.notEqual(sha256(readFileSync(specFile)), sha256(seen), 'the revise changed the spec');
+    await h.sa.stop();
+  } finally { registry._reset(); }
+});
+
+test('hand over sends first and records once', { timeout: TEST_TIMEOUT_MS }, async () => {
+  try {
+    const h = await harness({ handlers: handlersWith({ 'brainstorm:ask': () => HOLD }) });
+    const job = await createFeature(h, { mode: 'semi-automatic' });
+    await h.drive(job.jobId, launchedIn('brainstorm'));
+    const [{ attemptId, live }] = h.started(job.jobId, 'brainstorm');
+    assert.equal(live, true);
+    const sent = [];
+    let failNext = true;
+    const send = h.factory.registry.sendInput;
+    h.factory.registry.sendInput = async (id, text) => {
+      if (text === HAND_OVER_TEXT) {
+        sent.push(id);
+        if (failNext) {
+          failNext = false;
+          throw new Error('the session went away');
+        }
+      }
+      return send(id, text);
+    };
+    const handovers = () => h.events(job.jobId).filter((e) => e.type === 'attempt-handover');
+
+    await assert.rejects(h.sa.handOver(job.jobId, attemptId), /the session went away/);
+    assert.deepEqual(handovers(), [], 'a failed send records nothing');
+    assert.deepEqual(await h.sa.handOver(job.jobId, attemptId), { alreadyRequested: false });
+    assert.deepEqual(await h.sa.handOver(job.jobId, attemptId), { alreadyRequested: true });
+    assert.equal(sent.length, 2, 'the failed send and one more; the repeat sends nothing');
+    assert.deepEqual(handovers().map((e) => e.attemptId), [attemptId]);
+    assert.equal(h.store.get(job.jobId).attempts.find((a) => a.attemptId === attemptId).handedOver, true);
+    await rejectsWith(h.sa.handOver(job.jobId, 'no-such-attempt'), 'ERR_INVALID_STATE');
+    await rejectsWith(h.sa.handOver('no-such-job', attemptId), 'ERR_UNKNOWN_JOB');
+    await h.sa.stop();
+  } finally { registry._reset(); }
+});
+
+test('hand over refuses an attempt that is not a live chat in flight', { timeout: TEST_TIMEOUT_MS }, async () => {
+  try {
+    const { h, job } = await guidedAtSpecCheckpoint();
+    const [brainstorm] = h.started(job.jobId, 'brainstorm');
+    const [spec] = h.started(job.jobId, 'spec');
+    await rejectsWith(h.sa.handOver(job.jobId, brainstorm.attemptId), 'ERR_INVALID_STATE');
+    await rejectsWith(h.sa.handOver(job.jobId, spec.attemptId), 'ERR_INVALID_STATE');
+    assert.equal(h.events(job.jobId).some((e) => e.type === 'attempt-handover'), false);
+    await h.sa.stop();
+  } finally { registry._reset(); }
+});
+
+test('a stale or missing needsYouSeq is refused through the library', { timeout: TEST_TIMEOUT_MS }, async () => {
+  try {
+    const { h, job, parked } = await guidedAtSpecCheckpoint();
+    const seq = parked.needsYouSeq;
+    const count = h.events(job.jobId).length;
+    const answer = (opts) => h.sa.answerCheckpoint(job.jobId, opts);
+    await rejectsWith(answer({ action: 'continue' }), 'ERR_INVALID_REQUEST');
+    await rejectsWith(answer({ needsYouSeq: String(seq), action: 'continue' }), 'ERR_INVALID_REQUEST');
+    await rejectsWith(answer({ needsYouSeq: seq - 1, action: 'continue' }), 'ERR_INVALID_STATE');
+    await assert.rejects(answer({ needsYouSeq: seq, action: 'skip' }), { code: 'ERR_INVALID_REQUEST', message: 'superagent: action must be continue or feedback' });
+    await rejectsWith(answer({ needsYouSeq: seq }), 'ERR_INVALID_REQUEST');
+    for (const text of ['', '   ', 'x'.repeat(4001), 5, undefined]) {
+      await assert.rejects(answer({ needsYouSeq: seq, action: 'feedback', text }), { code: 'ERR_INVALID_REQUEST', message: 'superagent: feedback must be 1-4000 characters' }, String(text));
+    }
+    assert.equal(h.events(job.jobId).length, count, 'nothing appended');
+
+    const other = await createFeature(h, { title: 'Ready one' });
+    const ready = await readyToTry(h, other);
+    await rejectsWith(h.sa.answerCheckpoint(other.jobId, { needsYouSeq: ready.needsYouSeq, action: 'continue' }), 'ERR_INVALID_STATE');
+
+    await answer({ needsYouSeq: seq, action: 'continue' });
+    await rejectsWith(answer({ needsYouSeq: seq, action: 'continue' }), 'ERR_INVALID_STATE');
+    assert.equal(h.events(job.jobId).filter((e) => e.type === 'checkpoint-continued').length, 1);
+    await h.sa.stop();
+  } finally { registry._reset(); }
+});
+
+const LOOSE = {
+  format: 1,
+  id: 'loose',
+  name: 'Spec, notes, then a late review',
+  artifacts: { spec: 'spec.md', notes: 'notes.md' },
+  phases: [
+    { phase: 'spec', kind: 'author', role: 'spec-writer', inputs: ['idea'], outputs: ['spec'] },
+    { phase: 'notes', kind: 'author', role: 'planner', inputs: ['spec'], outputs: ['notes'] },
+    { phase: 'spec-review', kind: 'review', role: 'spec-reviewer', author: 'spec-writer', target: 'spec', maxRounds: 3 },
+    { phase: 'accept', kind: 'human', inputs: ['spec', 'notes'] },
+  ],
+};
+
+test('checkpoint feedback is refused where the checkpoint takes none', { timeout: TEST_TIMEOUT_MS }, async () => {
+  try {
+    const h = await harness({ handlers: handlersWith({ 'notes:author': ({ publish }) => publish() }) });
+    await fs.mkdir(path.join(h.root, 'workflows'), { recursive: true });
+    await fs.writeFile(path.join(h.root, 'workflows', 'loose.json'), JSON.stringify(LOOSE));
+    const job = await createJob(h, { fixture: null, workflow: 'loose', mode: 'guided' });
+    let parked = await h.drive(job.jobId);
+    for (const phase of ['spec', 'notes']) {
+      assert.deepEqual([parked.reason, parked.detail.phase, parked.detail.feedback], ['checkpoint', phase, true]);
+      await h.sa.answerCheckpoint(job.jobId, { needsYouSeq: parked.needsYouSeq, action: 'continue' });
+      parked = await h.drive(job.jobId);
+    }
+    assert.deepEqual(h.worker.errors, []);
+    assert.deepEqual([parked.reason, parked.detail.phase, parked.detail.feedback], ['checkpoint', 'spec-review', false]);
+    const count = h.events(job.jobId).length;
+    await assert.rejects(
+      h.sa.answerCheckpoint(job.jobId, { needsYouSeq: parked.needsYouSeq, action: 'feedback', text: 'Rename it.' }),
+      { code: 'ERR_INVALID_REQUEST', message: 'superagent: this checkpoint takes no feedback' },
+    );
+    assert.equal(h.events(job.jobId).length, count);
+    await h.sa.answerCheckpoint(job.jobId, { needsYouSeq: parked.needsYouSeq, action: 'continue' });
+    const ready = await h.drive(job.jobId);
+    assert.deepEqual([ready.state, ready.reason], ['needs-you', 'ready-to-try']);
+    await h.sa.stop();
+  } finally { registry._reset(); }
+});
+
+test('a checkpoint answer that lands before its append rejects is confirmed, not repeated', { timeout: TEST_TIMEOUT_MS }, async () => {
+  try {
+    const { h, job, parked } = await guidedAtSpecCheckpoint();
+    const append = h.store.append;
+    const failures = { before: 0, after: 0 };
+    h.store.append = async (jobId, event) => {
+      if (event.type === 'checkpoint-continued' && failures.before === 0) {
+        failures.before += 1;
+        throw new Error('disk full before the write');
+      }
+      const out = await append.call(h.store, jobId, event);
+      if (event.type === 'checkpoint-feedback' && failures.after === 0) {
+        failures.after += 1;
+        throw new Error('disk full after the write');
+      }
+      return out;
+    };
+    const answer = (opts) => h.sa.answerCheckpoint(job.jobId, { needsYouSeq: parked.needsYouSeq, ...opts });
+
+    await assert.rejects(answer({ action: 'continue' }), /disk full before the write/);
+    assert.equal(h.store.get(job.jobId).reason, 'checkpoint', 'an append that did not land changes nothing');
+
+    const got = await answer({ action: 'feedback', text: 'Name the config file.' });
+    assert.deepEqual(failures, { before: 1, after: 1 });
+    assert.equal(got.state, 'running');
+    assert.deepEqual(got.checkpointResponses, [{ forNeedsYouSeq: parked.needsYouSeq, action: 'feedback' }]);
+    assert.equal(got.visits.spec, 2);
+    await rejectsWith(answer({ action: 'feedback', text: 'Name the config file.' }), 'ERR_INVALID_STATE');
+    const evs = h.events(job.jobId);
+    assert.equal(evs.filter((e) => e.type === 'checkpoint-feedback').length, 1);
+    assert.equal(evs.filter((e) => e.type === 'checkpoint-continued').length, 0);
+    await h.sa.stop();
+  } finally { registry._reset(); }
+});
+
+function stubTranscripts() {
+  const stub = {
+    status: 'found',
+    fileFor: (attemptId) => path.join(shared.root, `transcript-${attemptId}.jsonl`),
+    find: async (job, attempt) => (stub.status === 'found' ? { status: 'found', file: stub.fileFor(attempt.attemptId), claudeSessionId: 'c1', cwd: shared.root } : { status: 'missing' }),
+    usage: async () => { throw new Error('stubTranscripts: no usage in this test'); },
+    verify: async () => false,
+  };
+  return stub;
+}
+
+test('a live recovery card names the previous transcript', { timeout: TEST_TIMEOUT_MS }, async () => {
+  try {
+    const transcripts = stubTranscripts();
+    let h = await harness({ handlers: handlersWith({ 'brainstorm:ask': () => HOLD }), transcripts });
+    const job = await createFeature(h, { mode: 'semi-automatic' });
+    await h.drive(job.jobId, launchedIn('brainstorm'));
+    const [first] = h.started(job.jobId, 'brainstorm');
+    assert.equal(h.worker.cards()[0].previousTranscript, undefined, 'a first attempt has no previous transcript');
+
+    for (const [n, expected] of [[2, () => transcripts.fileFor(first.attemptId)], [3, () => null]]) {
+      if (n === 3) transcripts.status = 'missing';
+      await h.sa.stop();
+      h = await h.restart();
+      await h.sa.start();
+      await h.drive(job.jobId, startedIn('brainstorm', n));
+      const recovery = h.started(job.jobId, 'brainstorm').at(-1);
+      const previous = h.started(job.jobId, 'brainstorm').at(-2);
+      assert.deepEqual([recovery.live, recovery.recovery, recovery.previousAttemptId], [true, true, previous.attemptId]);
+      assert.equal(h.ended(job.jobId).find((e) => e.attemptId === previous.attemptId).outcome, 'interrupted');
+      const [card] = h.worker.cards();
+      assert.equal(card.attemptId, recovery.attemptId);
+      assert.equal(card.previousTranscript, expected(), `recovery ${n - 1}`);
+    }
     await h.sa.stop();
   } finally { registry._reset(); }
 });
