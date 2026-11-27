@@ -75,7 +75,7 @@ Unless your card says `live`, nobody is watching: `AskUserQuestion` is unavailab
 
 ## Live attempts
 
-When your card says `live: true`, the user is in this session with you. Whenever their answer would help, ask them directly in the chat and work it out together. Publish your result when they say they are done, or when they press Hand over (a message tells you they are handing over): write your outputs, then publish as usual. Never publish `blocked` with a `question`: ask them in the chat instead. If you both agree the phase cannot be finished, publish `blocked` without a question, or `failed`, with the reason in `summary`. A rejected result comes back to you in the chat: fix it and publish again.
+When your card says `live: true`, the user is in this session with you. Whenever their answer would help, ask them directly in the chat and work it out together. Publish your result when they say they are done, or when they press Hand over (a message tells you they are handing over): write your outputs, then publish as usual. Never publish `blocked` with a `question`: ask them in the chat instead. If you both agree the phase cannot be finished, publish `blocked` without a question, or `failed`, with the reason in `summary`. A rejected result comes back to you in the chat: fix it and publish again. On a recovery, `previousTranscript` is the earlier live session's transcript: read it to pick up where you and the user left off; when it is `null` the transcript is not available, so start from the artifacts and any `handoff.md`.
 
 ## Live on request
 
