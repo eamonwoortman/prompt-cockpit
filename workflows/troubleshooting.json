@@ -9,7 +9,7 @@
     "testReport": "test-report.md"
   },
   "phases": [
-    { "phase": "investigate", "kind": "author", "role": "investigator", "inputs": ["idea"], "outputs": ["diagnosis", "tasks"] },
+    { "phase": "investigate", "kind": "author", "role": "investigator", "inputs": ["idea"], "outputs": ["diagnosis", "tasks"], "live": "creative" },
     { "phase": "diagnosis-review", "kind": "review", "role": "diagnosis-reviewer", "author": "investigator", "target": "diagnosis", "inputs": ["tasks"], "maxRounds": 3 },
     { "phase": "fix", "kind": "per-task", "role": "fixer", "taskReview": "fix-reviewer", "inputs": ["diagnosis", "tasks"] },
     { "phase": "verify", "kind": "author", "role": "verifier-tester", "inputs": ["diagnosis", "tasks"], "outputs": ["testReport"], "test": true },

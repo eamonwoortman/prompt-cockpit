@@ -11,6 +11,7 @@ import { respondJson, readJsonBody } from '../http-utils.js';
 import { isValidCwd } from '../session-launcher.js';
 import { readSessionDefaults } from '../session-defaults.js';
 import { CLAUDE_EFFORTS } from '../provider-registry.js';
+import { MODES } from '../superagent/modes.js';
 import { artifactWriterEnded, jobSummary, jobDetail } from '../superagent/view-model.js';
 import { readArtifact, snapshotDirFor } from '../superagent/artifacts.js';
 import { defaultSuperagentRoot } from '../superagent/config.js';
@@ -59,6 +60,9 @@ async function readJob(host, id) {
 
 function validateCreate(body) {
   if (body.workflow != null && typeof body.workflow !== 'string') return { code: 'ERR_INVALID_REQUEST', error: 'workflow must be a workflow id' };
+  if (body.mode !== undefined && !MODES.includes(body.mode)) {
+    return { code: 'ERR_INVALID_REQUEST', error: 'mode must be automatic, semi-automatic or guided' };
+  }
   if (body.inPlace !== undefined && (!Array.isArray(body.inPlace) || body.inPlace.some((p) => typeof p !== 'string'))) {
     return { code: 'ERR_INVALID_REQUEST', error: 'inPlace must be a list of folder paths' };
   }
@@ -289,7 +293,7 @@ export function registerSuperagentRoutes(router, { host, registry, readArtifactI
         idea: body.idea,
         primaryRepo: body.primaryRepo,
         additionalRepos: body.additionalRepos ?? [],
-        mode: 'automatic',
+        mode: body.mode ?? 'automatic',
         fixture: null,
         workflow: body.workflow?.trim() || null,
         inPlace: body.inPlace ?? [],

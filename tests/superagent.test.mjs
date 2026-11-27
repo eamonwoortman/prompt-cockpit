@@ -811,14 +811,21 @@ test('createJob rejects a pipeline whose role has no template with ERR_NO_TEMPLA
   } finally { registry._reset(); }
 });
 
-test('createJob refuses manual mode on a pipeline with a brainstorm; a fixture without one is unaffected', async () => {
+const plainFolder = async (h) => {
+  const plain = path.join(h.root, 'plain');
+  await fs.mkdir(plain, { recursive: true });
+  return plain;
+};
+
+test('createJob refuses an unknown mode before touching the folder', async () => {
   try {
     const h = await harness();
-    await assert.rejects(create(h, { fixture: undefined, mode: 'manual' }), { code: 'ERR_MODE_UNSUPPORTED', message: 'superagent: manual mode is not built yet' });
+    const plain = await plainFolder(h);
+    await assert.rejects(create(h, { primaryRepo: plain, fixture: undefined, mode: 'manual' }), { code: 'ERR_INVALID_REQUEST', message: 'superagent: mode must be automatic, semi-automatic or guided' });
+    await assert.rejects(create(h, { primaryRepo: plain, mode: 'manual' }), { code: 'ERR_INVALID_REQUEST' });
+    assert.equal(existsSync(path.join(plain, '.git')), false);
     await noJobDirs(h.jobsRoot);
     assert.deepEqual(h.sa.listJobs(), []);
-    const job = await create(h, { mode: 'manual' });
-    assert.deepEqual([job.state, job.mode], ['running', 'manual']);
   } finally { registry._reset(); }
 });
 
@@ -929,6 +936,34 @@ test('createJob refuses an unknown or invalid workflow before the job exists', a
   } finally { registry._reset(); }
 });
 
+test('createJob refuses semi-automatic on a workflow without creative phases before touching the folder', async () => {
+  try {
+    const h = await harness();
+    const plain = await plainFolder(h);
+    await writeWorkflow(projectWorkflows(plain), QUICK);
+    await writeWorkflow(projectWorkflows(h.repo), QUICK);
+    await assert.rejects(createFrom(h, 'quick', { primaryRepo: plain, mode: 'semi-automatic' }), { code: 'ERR_MODE_UNSUPPORTED', message: 'superagent: workflow "quick" cannot run semi-automatic' });
+    assert.equal(existsSync(path.join(plain, '.git')), false);
+    await noJobDirs(h.jobsRoot);
+    assert.deepEqual(h.sa.listJobs(), []);
+    assert.equal((await createFrom(h, 'quick', { mode: 'guided' })).mode, 'guided');
+  } finally { registry._reset(); }
+});
+
+test('listWorkflows reports modes', async () => {
+  try {
+    const h = await harness();
+    await writeWorkflow(projectWorkflows(h.repo), QUICK);
+    await writeWorkflow(projectWorkflows(h.repo), { ...QUICK, id: 'broken', phases: QUICK.phases.slice(0, 1) });
+    const { workflows } = await h.sa.listWorkflows(h.repo);
+    const modes = Object.fromEntries(workflows.map((w) => [w.id, w.modes]));
+    assert.deepEqual(modes.feature, ['automatic', 'semi-automatic', 'guided']);
+    assert.deepEqual(modes.troubleshooting, ['automatic', 'semi-automatic', 'guided']);
+    assert.deepEqual(modes.quick, ['automatic', 'guided']);
+    assert.deepEqual(modes.broken, []);
+  } finally { registry._reset(); }
+});
+
 test('a raw config pipeline is offered and pre-selected', async () => {
   try {
     const plain = await harness();
@@ -960,7 +995,8 @@ test('createJob without workflow uses the default', async () => {
     const job = await createFrom(h, undefined);
     const created = h.events(job.jobId)[0];
     assert.deepEqual(created.workflow, { id: 'feature', name: 'Feature', source: 'built-in', file: path.join(workflowsDir(), 'feature.json') });
-    assert.deepEqual(created.pipeline, JSON.parse(JSON.stringify(defaultConfig().pipeline)));
+    assert.deepEqual(created.pipeline.map(({ live, ...p }) => p), JSON.parse(JSON.stringify(defaultConfig().pipeline)));
+    assert.equal(created.pipeline[0].live, 'creative');
     assert.equal(created.artifacts.brief, 'brief.md');
     assert.equal(job.artifacts.brief, `.superpowers/superagent/${job.jobId}/artifacts/brief.md`);
     assert.ok(Object.keys(created.prompts).includes('spec-writer'));

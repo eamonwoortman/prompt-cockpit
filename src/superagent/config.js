@@ -294,6 +294,13 @@ function checkPipeline(d, errors, { composition }) {
       else if (!produced.has('tasks')) errors.push({ path: at('inputs'), message: '"tasks" is not produced by an earlier phase' });
       if (phase.taskReview !== undefined) requireRole(phase.taskReview, 'taskReview', i);
     }
+    if (phase.live !== undefined) {
+      if (phase.live !== 'creative' && phase.live !== 'on-request') {
+        errors.push({ path: at('live'), message: 'live must be "creative" or "on-request"' });
+      } else if (!(phase.kind === 'author' || (phase.kind === 'brainstorm' && phase.live === 'creative'))) {
+        errors.push({ path: at('live'), message: `live: "${phase.live}" is not allowed on ${phase.kind} phases` });
+      }
+    }
     if (phase?.maxRounds !== undefined && !isPositiveInt(phase.maxRounds)) {
       errors.push({ path: at('maxRounds'), message: 'maxRounds must be a positive integer' });
     }

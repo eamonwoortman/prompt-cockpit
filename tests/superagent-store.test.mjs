@@ -198,6 +198,11 @@ const m2 = (...more) => stamp([jobCreated({ pipeline: MILESTONE_2_PIPELINE }), {
 const started = (attemptId, phase, over = {}) => ({ type: 'attempt-started', attemptId, phase, task: null, role: 'r', model: 'm', n: 1, ...over });
 const ended = (attemptId, outcome = 'done', over = {}) => ({ type: 'attempt-ended', attemptId, outcome, ...over });
 
+test('a legacy job-created with mode manual still derives', () => {
+  const job = deriveJob(stamp([jobCreated({ mode: 'manual' }), { type: 'job-provisioned' }]));
+  assert.equal(job.mode, 'manual');
+});
+
 test('a Plan 2 attempt without purpose derives as purpose author, round null', () => {
   const job = deriveJob(m2(started('a1', 'spec'), ended('a1')));
   const a = job.attempts[0];
@@ -616,7 +621,7 @@ test('old event logs derive unchanged: feature job through plan, a retried revie
     },
     prompts: {},
     pipeline: [
-      { phase: 'brainstorm', kind: 'brainstorm', role: 'brainstormer', inputs: [ 'idea' ], outputs: [ 'brief' ] },
+      { phase: 'brainstorm', kind: 'brainstorm', role: 'brainstormer', inputs: [ 'idea' ], outputs: [ 'brief' ], live: 'creative' },
       { phase: 'spec', kind: 'author', role: 'spec-writer', inputs: [ 'brief' ], outputs: [ 'spec' ] },
       { phase: 'spec-review', kind: 'review', role: 'spec-reviewer', author: 'spec-writer', target: 'spec', maxRounds: 3 },
       { phase: 'plan', kind: 'author', role: 'planner', inputs: [ 'spec' ], outputs: [ 'plan', 'tasks' ] },
