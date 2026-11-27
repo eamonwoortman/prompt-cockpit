@@ -62,9 +62,10 @@ export function attemptsFor(job, phase, task = null, round = currentRound(job), 
   return job.attempts.filter(inScope(job, phase, task, round, checkpointRound));
 }
 
-// Only the stage's first phase has a note: its author revises on it.
-const checkpointNoteFor = (job, phase, checkpointRound) =>
-  (checkpointRound > 0 ? (job.checkpointNotes ?? []).find((n) => n.phase === phase && n.round === checkpointRound) : null) ?? null;
+// Only the stage's first phase has a note: its author revises on it, in the
+// feedback round the note was given in.
+const checkpointNoteFor = (job, phase, checkpointRound, feedbackRound) =>
+  (checkpointRound > 0 ? (job.checkpointNotes ?? []).find((n) => n.phase === phase && n.round === checkpointRound && (n.feedbackRound ?? 0) === feedbackRound) : null) ?? null;
 
 // The user was in the chat when a creative live attempt gave up: no router, no retry.
 const liveEnded = (job, phase, last) =>
@@ -273,7 +274,7 @@ function launch(job, { phase, task = null, role, attempts, recovery, previousAtt
   const feedbackRound = currentRound(job);
   const kind = liveKind(job, phase);
   const checkpointRound = checkpointRoundOf(job, phase.phase);
-  const note = checkpointNoteFor(job, phase.phase, checkpointRound);
+  const note = checkpointNoteFor(job, phase.phase, checkpointRound, feedbackRound);
   return {
     type: 'launch',
     phase: phase.phase,
@@ -711,7 +712,7 @@ export function attemptContext(job, attempt) {
     liveChat: attempt.liveChat === true,
     liveOnRequest: kind === 'on-request',
     checkpointRound,
-    checkpointBaseline: checkpointNoteFor(job, attempt.phase, checkpointRound)?.baseline ?? null,
+    checkpointBaseline: checkpointNoteFor(job, attempt.phase, checkpointRound, feedbackRound)?.baseline ?? null,
     // As on the launch action: absent means round 0 and no report ordinal.
     ...(feedbackRound > 0 ? { feedbackRound } : {}),
     ...(attempt.reportOrdinal != null ? { reportOrdinal: attempt.reportOrdinal } : {}),

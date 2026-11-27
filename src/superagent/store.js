@@ -402,7 +402,7 @@ export function deriveJob(events) {
             job.checkpointRounds[id] = (job.checkpointRounds[id] ?? 0) + 1;
           }
           const first = job.pipeline[stage.phases[0]].phase;
-          job.checkpointNotes.push({ phase: first, round: job.checkpointRounds[first], text: ev.text, baseline: structuredClone(ev.baseline ?? {}), at: ev.at ?? null });
+          job.checkpointNotes.push({ phase: first, round: job.checkpointRounds[first], feedbackRound: job.feedbackRound, text: ev.text, baseline: structuredClone(ev.baseline ?? {}), at: ev.at ?? null });
         }
         break;
       }
