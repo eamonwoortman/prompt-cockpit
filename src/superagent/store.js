@@ -20,10 +20,11 @@ import { writeJsonAtomic } from '../json-store.js';
 import { isSafeSessionId } from '../safe-id.js';
 import { defaultConfig, defaultSuperagentRoot } from './config.js';
 import { feedbackIndexes } from './feedback.js';
+import { checkpointAfter, stageAt } from './modes.js';
 import { ledgerArtifactRoot } from './results.js';
 import { LEDGER_LEGACY_ARTIFACTS, LEGACY_ARTIFACTS, substituteArtifacts } from './workflows.js';
 
-export const EVENT_TYPES = ['job-created', 'worktree-created', 'job-provisioned', 'job-failed', 'attempt-started', 'attempt-session', 'attempt-nudged', 'attempt-ended', 'needs-you', 'job-accepted', 'job-stopped', 'precompact', 'tasks-loaded', 'test-routed', 'phase-completed', 'router-decided', 'question-answered', 'folder-restored', 'job-retried', 'job-renamed', 'branch-renamed', 'feedback-given', 'feedback-routed', 'tasks-appended'];
+export const EVENT_TYPES = ['job-created', 'worktree-created', 'job-provisioned', 'job-failed', 'attempt-started', 'attempt-session', 'attempt-nudged', 'attempt-ended', 'needs-you', 'job-accepted', 'job-stopped', 'precompact', 'tasks-loaded', 'test-routed', 'phase-completed', 'router-decided', 'question-answered', 'folder-restored', 'job-retried', 'job-renamed', 'branch-renamed', 'feedback-given', 'feedback-routed', 'tasks-appended', 'attempt-live', 'attempt-handover', 'checkpoint-continued', 'checkpoint-feedback'];
 
 const NEWLINE = 0x0a;
 
@@ -101,6 +102,10 @@ export function deriveJob(events) {
     retries: [],
     feedbackRound: 0,
     feedbackRounds: [],
+    checkpoint: null,
+    checkpointRounds: {},
+    checkpointNotes: [],
+    checkpointResponses: [],
     lastSeq: first.seq ?? null,
   };
   const attempt = (id) => job.attempts.find((a) => a.attemptId === id);
@@ -109,6 +114,17 @@ export function deriveJob(events) {
     job.reason = reason;
     job.detail = detail;
     job.needsYouSeq = null;
+  };
+  const setCheckpoint = (index, options) => {
+    const rule = checkpointAfter(job, index, options);
+    const phase = job.pipeline[index].phase;
+    job.checkpoint = rule ? { phase, visit: job.visits[phase] ?? 1, feedback: rule.feedback } : null;
+  };
+  const checkpointMatches = (ev) => job.state === 'needs-you' && job.reason === 'checkpoint' && job.checkpoint?.phase === ev.phase && job.checkpoint.visit === ev.visit && ev.forNeedsYouSeq === job.needsYouSeq;
+  const respond = (ev, action) => {
+    job.checkpoint = null;
+    job.checkpointResponses.push({ forNeedsYouSeq: ev.forNeedsYouSeq, action });
+    setState('running');
   };
   for (let i = 1; i < events.length; i++) {
     const ev = events[i];
@@ -225,6 +241,11 @@ export function deriveJob(events) {
           feedbackRound: ev.feedbackRound ?? 0,
           reportOrdinal: ev.reportOrdinal ?? null,
           triage: null,
+          liveChat: ev.live === true,
+          liveRequest: null,
+          handedOver: false,
+          checkpointRound: ev.checkpointRound ?? 0,
+          unchanged: null,
         });
         break;
       }
@@ -260,10 +281,14 @@ export function deriveJob(events) {
           escalated: ev.escalated ?? null,
           tokens: ev.tokens ?? null,
           triage: ev.triage ?? null,
+          unchanged: ev.unchanged ?? null,
         });
         const current = job.pipeline[job.phaseIndex];
-        if (ev.outcome === 'done' && current?.kind === 'author' && a.phase === current.phase) job.phaseIndex++;
-        if (ev.outcome === 'done' && current?.kind === 'brainstorm' && a.phase === current.phase && a.purpose === 'ask' && (ev.questions ?? []).length === 0) job.phaseIndex++;
+        const advanced = ev.outcome === 'done' && a.phase === current?.phase && ((current.kind === 'author') || (current.kind === 'brainstorm' && a.purpose === 'ask' && (ev.questions ?? []).length === 0));
+        if (advanced) {
+          const at = job.phaseIndex++;
+          setCheckpoint(at, { liveCompleted: a.liveChat });
+        }
         break;
       }
       case 'tasks-loaded':
@@ -333,7 +358,52 @@ export function deriveJob(events) {
       case 'phase-completed': {
         if (job.pipeline[job.phaseIndex]?.phase !== ev.phase || ev.visit !== (job.visits[ev.phase] ?? 1)) break;
         job.completions.push({ phase: ev.phase, visit: ev.visit, unresolved: ev.unresolved ?? [], verification: ev.verification ?? null });
-        job.phaseIndex++;
+        const at = job.phaseIndex++;
+        setCheckpoint(at);
+        break;
+      }
+      case 'attempt-live': {
+        const a = attempt(ev.attemptId);
+        if (!a || a.endedAt !== null || a.outcome !== null || a.liveChat) break;
+        a.liveChat = true;
+        a.liveRequest = ev.reason ?? null;
+        break;
+      }
+      case 'attempt-handover': {
+        const a = attempt(ev.attemptId);
+        if (a) a.handedOver = true;
+        break;
+      }
+      case 'checkpoint-continued':
+        if (!checkpointMatches(ev)) break;
+        respond(ev, 'continue');
+        break;
+      case 'checkpoint-feedback': {
+        if (!checkpointMatches(ev)) break;
+        respond(ev, 'feedback');
+        const at = job.pipeline.findIndex((p) => p.phase === ev.phase);
+        const stage = stageAt(job.pipeline, at);
+        const bump = (index) => {
+          const id = job.pipeline[index].phase;
+          job.visits[id] = (job.visits[id] ?? 1) + 1;
+        };
+        if (stage.kind === 'per-task') {
+          const used = new Set((job.tasks ?? []).map((t) => t.id.toLowerCase()));
+          let id = `C-${ev.forNeedsYouSeq}`;
+          for (let n = 2; used.has(id.toLowerCase()); n++) id = `C-${ev.forNeedsYouSeq}-${n}`;
+          job.tasks = [...(job.tasks ?? []), { id, title: `Checkpoint feedback ${ev.forNeedsYouSeq}`, repos: job.repos.map((r) => r.id), dependsOn: [], acceptance: ev.text, verify: '', origin: 'checkpoint' }];
+          job.phaseIndex = stage.phases[0];
+          bump(stage.phases[0]);
+        } else {
+          job.phaseIndex = stage.phases[0];
+          for (const index of stage.phases) {
+            const id = job.pipeline[index].phase;
+            bump(index);
+            job.checkpointRounds[id] = (job.checkpointRounds[id] ?? 0) + 1;
+          }
+          const first = job.pipeline[stage.phases[0]].phase;
+          job.checkpointNotes.push({ phase: first, round: job.checkpointRounds[first], text: ev.text, baseline: structuredClone(ev.baseline ?? {}), at: ev.at ?? null });
+        }
         break;
       }
       case 'router-decided':

@@ -574,13 +574,15 @@ test('old event logs derive unchanged: feature job through plan, a retried revie
     ev.phaseCompleted('plan-review', 1),
     { type: 'needs-you', reason: 'ready-to-try', detail: { phase: 'accept' } },
   ]);
-  const { feedbackRound, feedbackRounds, userFolders, ...job } = deriveJob(log);
+  const { feedbackRound, feedbackRounds, userFolders, checkpoint, checkpointRounds, checkpointNotes, checkpointResponses, ...job } = deriveJob(log);
   assert.equal(feedbackRound, 0);
   assert.deepEqual(feedbackRounds, []);
   assert.deepEqual(userFolders, []);
+  assert.deepEqual([checkpoint, checkpointRounds, checkpointNotes, checkpointResponses], [null, {}, [], []]);
   job.attempts = job.attempts.map((a) => {
     assert.deepEqual([a.feedbackRound, a.reportOrdinal, a.triage], [0, null, null]);
-    const { feedbackRound: _r, reportOrdinal: _o, triage: _t, ...rest } = a;
+    assert.deepEqual([a.liveChat, a.liveRequest, a.handedOver, a.checkpointRound, a.unchanged], [false, null, false, 0, null]);
+    const { feedbackRound: _r, reportOrdinal: _o, triage: _t, liveChat: _l, liveRequest: _q, handedOver: _h, checkpointRound: _c, unchanged: _u, ...rest } = a;
     return rest;
   });
   job.retries = job.retries.map((r) => {
@@ -968,4 +970,122 @@ test('legacy userFolder becomes a one-item list', () => {
   assert.deepEqual(folders({ userFolder: null }), []);
   assert.deepEqual(folders({ userFolders: [], userFolder: '/u' }), []);
   assert.equal('userFolder' in deriveJob(provisionedEvents({ userFolder: '/u' })), false);
+});
+
+const guidedLog = (...more) => stamp([...provisionedEvents({ mode: 'guided', pipeline: featureWorkflow.phases, workflow: { id: 'feature' }, artifacts: featureWorkflow.artifacts, artifactRoot: 'ledger' }), ...more]);
+const brainstormDone = [started('b1', 'brainstorm', { role: 'brainstormer', purpose: 'ask', final: true }), ended('b1', 'done', { questions: [] })];
+const specDone = [started('s1', 'spec', { role: 'spec-writer' }), ended('s1'), ev.phaseCompleted('spec-review', 1)];
+const planDone = [started('p1', 'plan', { role: 'planner' }), ended('p1'), ev.tasksLoaded([taskCreated('t1')]), ev.phaseCompleted('plan-review', 1)];
+const implementDone = [ev.phaseCompleted('implement', 1)];
+const checkpointNeeds = (phase, visit, feedback) => ({ type: 'needs-you', reason: 'checkpoint', detail: { phase, visit, feedback } });
+const withCheckpoint = (before, phase, visit = 1, feedback = true) => {
+  const seq = guidedLog(...before).length + 1;
+  return { seq, log: [...before, checkpointNeeds(phase, visit, feedback)] };
+};
+const continued = (seq, phase, visit = 1) => ({ type: 'checkpoint-continued', phase, visit, forNeedsYouSeq: seq });
+const feedbackEv = (seq, phase, visit = 1, over = {}) => ({ type: 'checkpoint-feedback', phase, visit, forNeedsYouSeq: seq, text: 'tighten it', baseline: { spec: 'h1' }, ...over });
+
+test('a done spec review sets the checkpoint', () => {
+  const job = deriveJob(guidedLog(...brainstormDone, ...specDone));
+  assert.deepEqual(job.checkpoint, { phase: 'spec-review', visit: 1, feedback: true });
+  assert.equal(deriveJob(guidedLog(...brainstormDone, started('s1', 'spec', { role: 'spec-writer' }), ended('s1'))).checkpoint, null);
+});
+
+test('a live brainstorm sets no checkpoint, an unattended one in guided does', () => {
+  const live = deriveJob(guidedLog(started('b1', 'brainstorm', { role: 'brainstormer', purpose: 'ask', final: true, live: true }), ended('b1', 'done', { questions: [] })));
+  assert.equal(live.phaseIndex, 1);
+  assert.equal(live.checkpoint, null);
+  const unattended = deriveJob(guidedLog(...brainstormDone));
+  assert.deepEqual(unattended.checkpoint, { phase: 'brainstorm', visit: 1, feedback: true });
+});
+
+test('a promoted on-request attempt counts as live for the checkpoint', () => {
+  const log = guidedLog(...brainstormDone, started('s1', 'spec', { role: 'spec-writer' }), { type: 'attempt-live', attemptId: 's1', reason: 'help' }, ended('s1'), ev.phaseCompleted('spec-review', 1));
+  assert.deepEqual(deriveJob(log).checkpoint, { phase: 'spec-review', visit: 1, feedback: true });
+});
+
+test('automatic jobs never set a checkpoint', () => {
+  const job = deriveJob(featureLog(...brainstormDone, ...specDone, ...planDone, ...implementDone));
+  assert.equal(job.checkpoint, null);
+  assert.deepEqual([job.checkpointRounds, job.checkpointNotes, job.checkpointResponses], [{}, [], []]);
+});
+
+test('checkpoint-continued clears it and runs', () => {
+  const { seq, log } = withCheckpoint([...brainstormDone, ...specDone], 'spec-review');
+  const job = deriveJob(guidedLog(...log, continued(seq, 'spec-review')));
+  assert.equal(job.checkpoint, null);
+  assert.equal(job.state, 'running');
+  assert.equal(job.phaseIndex, 3);
+  assert.deepEqual(job.checkpointResponses, [{ forNeedsYouSeq: seq, action: 'continue' }]);
+});
+
+test('checkpoint feedback re-enters an author stage', () => {
+  const { seq, log } = withCheckpoint([...brainstormDone, ...specDone], 'spec-review');
+  const job = deriveJob(guidedLog(...log, feedbackEv(seq, 'spec-review')));
+  assert.equal(job.phaseIndex, 1);
+  assert.equal(job.state, 'running');
+  assert.equal(job.checkpoint, null);
+  assert.equal(job.visits.spec, 2);
+  assert.equal(job.visits['spec-review'], 2);
+  assert.deepEqual(job.checkpointRounds, { spec: 1, 'spec-review': 1 });
+  assert.deepEqual(job.checkpointNotes, [{ phase: 'spec', round: 1, text: 'tighten it', baseline: { spec: 'h1' }, at: job.checkpointNotes[0].at }]);
+  assert.deepEqual(job.checkpointResponses, [{ forNeedsYouSeq: seq, action: 'feedback' }]);
+});
+
+test('checkpoint feedback on implement appends a checkpoint task', () => {
+  const { seq, log } = withCheckpoint([...brainstormDone, ...specDone, ...planDone, ...implementDone], 'implement');
+  const job = deriveJob(guidedLog(...log, feedbackEv(seq, 'implement')));
+  assert.equal(job.phaseIndex, 5);
+  assert.equal(job.visits.implement, 2);
+  assert.deepEqual(job.tasks.at(-1), { id: `C-${seq}`, title: `Checkpoint feedback ${seq}`, repos: ['primary'], dependsOn: [], acceptance: 'tighten it', verify: '', origin: 'checkpoint' });
+  const clash = (id) => [...brainstormDone, ...specDone, started('p1', 'plan', { role: 'planner' }), ended('p1'), ev.tasksLoaded([taskCreated('t1'), taskCreated(id)]), ev.phaseCompleted('plan-review', 1), ...implementDone];
+  const clashSeq = guidedLog(...clash('x')).length + 1;
+  const again = deriveJob(guidedLog(...clash(`c-${clashSeq}`), checkpointNeeds('implement', 1, true), feedbackEv(clashSeq, 'implement')));
+  assert.equal(again.tasks.at(-1).id, `C-${clashSeq}-2`);
+});
+
+test('a replayed checkpoint response is ignored', () => {
+  const { seq, log } = withCheckpoint([...brainstormDone, ...specDone], 'spec-review');
+  const job = deriveJob(guidedLog(...log, feedbackEv(seq, 'spec-review'), feedbackEv(seq, 'spec-review')));
+  assert.equal(job.checkpointNotes.length, 1);
+  assert.equal(job.visits.spec, 2);
+  const cont = deriveJob(guidedLog(...log, continued(seq, 'spec-review'), continued(seq, 'spec-review')));
+  assert.equal(cont.checkpointResponses.length, 1);
+  assert.equal(cont.phaseIndex, 3);
+});
+
+test('a stale forNeedsYouSeq or a mismatched phase and visit is ignored', () => {
+  const { seq, log } = withCheckpoint([...brainstormDone, ...specDone], 'spec-review');
+  for (const bad of [continued(seq - 1, 'spec-review'), continued(seq, 'spec-review', 2), continued(seq, 'spec'), feedbackEv(seq + 5, 'spec-review')]) {
+    const job = deriveJob(guidedLog(...log, bad));
+    assert.equal(job.state, 'needs-you');
+    assert.deepEqual(job.checkpoint, { phase: 'spec-review', visit: 1, feedback: true });
+    assert.deepEqual([job.checkpointResponses, job.checkpointNotes], [[], []]);
+  }
+});
+
+test('a task-writing checkpoint inside a feedback round takes no feedback', () => {
+  const upToReady = [...brainstormDone, ...specDone, ...planDone, ...implementDone, started('t1', 'test', { role: 'tester' }), ended('t1'), { type: 'needs-you', reason: 'ready-to-try', detail: { phase: 'accept' } }];
+  const readyAt = guidedLog(...upToReady).length;
+  const log = guidedLog(...upToReady, { type: 'feedback-given', round: 1, forNeedsYouSeq: readyAt, text: 'redo', triageModel: null, baseline: {}, pendingChanges: {} }, { type: 'feedback-routed', round: 1, attemptId: 'tri', route: 'subplan' }, started('p2', 'plan', { role: 'planner', feedbackRound: 1 }), ended('p2'), ev.phaseCompleted('plan-review', 2));
+  assert.deepEqual(deriveJob(log).checkpoint, { phase: 'plan-review', visit: 2, feedback: false });
+});
+
+test('attempt-live marks an in-flight attempt only', () => {
+  const log = (...more) => deriveJob(guidedLog(started('a1', 'brainstorm', { purpose: 'ask' }), ...more));
+  const marked = log({ type: 'attempt-live', attemptId: 'a1', reason: 'need you' }, { type: 'attempt-live', attemptId: 'a1', reason: 'second' }).attempts[0];
+  assert.deepEqual([marked.liveChat, marked.liveRequest], [true, 'need you']);
+  const fresh = log().attempts[0];
+  assert.deepEqual([fresh.liveChat, fresh.liveRequest, fresh.handedOver, fresh.checkpointRound, fresh.unchanged], [false, null, false, 0, null]);
+  const late = log(ended('a1', 'failed'), { type: 'attempt-live', attemptId: 'a1', reason: 'late' }).attempts[0];
+  assert.deepEqual([late.liveChat, late.liveRequest], [false, null]);
+  assert.equal(log({ type: 'attempt-live', attemptId: 'nope', reason: 'x' }).attempts[0].liveChat, false);
+  const liveStart = deriveJob(guidedLog(started('a2', 'brainstorm', { live: true, checkpointRound: 2 }), { type: 'attempt-live', attemptId: 'a2', reason: 'again' })).attempts[0];
+  assert.deepEqual([liveStart.liveChat, liveStart.liveRequest, liveStart.checkpointRound], [true, null, 2]);
+});
+
+test('attempt-handover is idempotent and attempt-ended records unchanged', () => {
+  const job = deriveJob(guidedLog(started('a1', 'spec', { live: true }), { type: 'attempt-handover', attemptId: 'a1' }, { type: 'attempt-handover', attemptId: 'a1' }, { type: 'attempt-handover', attemptId: 'none' }, ended('a1', 'done', { unchanged: 'already fine' })));
+  assert.equal(job.attempts[0].handedOver, true);
+  assert.equal(job.attempts[0].unchanged, 'already fine');
 });

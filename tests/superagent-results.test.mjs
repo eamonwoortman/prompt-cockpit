@@ -1438,3 +1438,12 @@ test('results and feedback load in either import order', () => {
     assert.equal(out.trim(), 'ok', `${first} first`);
   }
 });
+
+test('parseTasks reserves checkpoint task ids', () => {
+  for (const id of ['C-12', 'c-7', 'C-12-2', 'c-3-10']) {
+    const parsed = parseTasks(JSON.stringify([task(id)]), libJob());
+    assert.equal(parsed.ok, false, id);
+    assert.match(parsed.errors.join('\n'), /tasks\[0\]\.id: .*reserved for checkpoint feedback tasks \(C-<n>\)/, id);
+  }
+  for (const id of ['C-', 'C-x', 'C1', 'C-1-', 'CC-1']) assert.equal(parseTasks(JSON.stringify([task(id)]), libJob()).ok, true, id);
+});
