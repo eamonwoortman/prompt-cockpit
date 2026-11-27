@@ -1091,7 +1091,7 @@ test('contract.md has the live sections', async () => {
     return contract.slice(start, end < 0 ? undefined : end);
   };
   const live = section('Live attempts');
-  for (const n of ['`live: true`', 'ask them', 'Hand over', 'Never publish `blocked` with a `question`']) assert.ok(live.includes(n), `live: ${n}`);
+  for (const n of ['`live: true`', 'ask them', 'Hand over', 'Never publish `blocked` with a `question`', '`previousTranscript`', 'when it is `null` the transcript is not available', 'any `handoff.md`']) assert.ok(live.includes(n), `live: ${n}`);
   const offer = section('Live on request');
   for (const n of ['`liveOffer: true`', '`live-request.json`', '{ "reason": "..." }', 'end your turn']) assert.ok(offer.includes(n), `offer: ${n}`);
   const checkpoint = section('Checkpoint feedback');
