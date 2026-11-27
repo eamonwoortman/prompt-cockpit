@@ -741,10 +741,11 @@ export function createRunner({
   // asks the SDK actually makes. Ownership outlives the attempt: a row whose
   // close failed, or that shutdown has yet to close, is still denied. A live
   // chat's asks are allowed as its permission mode would, except
-  // AskUserQuestion, and the rest reach the user (no decision).
+  // AskUserQuestion, and the rest reach the user (no decision). The capability
+  // ends when finish starts (intended), not while a turn end is judged.
   function isLiveChat(sessionId) {
     const live = bySession.get(sessionId);
-    return live?.liveChat === true && !live.finishing;
+    return live?.liveChat === true && !live.intended;
   }
 
   function onApprovalRequest({ row, request }) {

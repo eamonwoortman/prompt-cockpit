@@ -2022,6 +2022,54 @@ test('going live and ending notify the session\'s clients', async () => {
   } finally { registry._reset(); }
 });
 
+test('a live chat keeps its capability while a turn is judged, and loses it once finish starts', async () => {
+  registry._reset();
+  try {
+    const probes = [];
+    const order = [];
+    let runnerRef;
+    let sessionId;
+    const probe = (label) => {
+      const row = registry.get(sessionId);
+      const ask = row ? runnerRef.onApprovalRequest({ row, request: { toolName: 'Edit', input: { file_path: 'a.md' } } }) : null;
+      probes.push([label, runnerRef.isLiveChat(sessionId), ask?.behavior ?? null]);
+    };
+    const probing = { readResult, validateResult: async (value, opts) => { probe('judging'); return stubValidate(value, opts); } };
+    const recording = (reg) => ({
+      ...reg,
+      notifyClients(id, frame) {
+        order.push(`notify:${frame.live}:${runnerRef.isLiveChat(id)}`);
+        return reg.notifyClients(id, frame);
+      },
+      closeSession(id) {
+        order.push(`close:${runnerRef.isLiveChat(id)}`);
+        return reg.closeSession(id);
+      },
+    });
+    const { store, job, ended, factory, runner } = await liveSetup({ results: probing, registry: recording });
+    runnerRef = runner;
+    await runner.launch(job, liveAction());
+    const attempt = lastAttempt(store, job.jobId);
+    sessionId = attempt.sessionId;
+    const impl = factory.impls.get(sessionId);
+    await writeValidResult(job, attempt, { status: 'finished' });
+    endTurn(impl);
+    await runner.review(job);
+    await runner.drain();
+    assert.deepEqual(probes, [['judging', true, 'allow']], 'still live, and the ask is allowed, while the turn is judged');
+    assert.match(impl.lastInput, /was rejected: /);
+    assert.deepEqual(await ended(), []);
+
+    await writeValidResult(job, attempt);
+    endTurn(impl);
+    await runner.review(job);
+    await runner.drain();
+    assert.deepEqual(probes.at(-1), ['judging', true, 'allow']);
+    assert.deepEqual(order, ['notify:true:true', 'notify:false:false', 'close:false'], 'revoked before the live: false notice and the close');
+    assert.deepEqual((await ended()).map((e) => e.outcome), ['done']);
+  } finally { registry._reset(); }
+});
+
 test('a live session\'s asks reach the user', async () => {
   registry._reset();
   try {
