@@ -1560,6 +1560,19 @@ test('a promoted on-request failure routes as usual', () => {
   assert.deepEqual(nextAction(job, routing()), { type: 'route-test-failure', attemptId: 'v1', findings: TF });
 });
 
+test('attemptContext reports a promoted attempt as live and an unattended creative one as not', () => {
+  const promoted = onRequest('semi-automatic')(
+    ...toVerify,
+    { type: 'attempt-started', attemptId: 'v1', phase: 'verify', task: null, role: 'verifier-tester', model: 'm', n: 1, purpose: 'test', dir: '/d/v1' },
+    { type: 'attempt-live', attemptId: 'v1', reason: 'Please press the button' },
+  );
+  assert.deepEqual(pick(contextOf(promoted, 'v1'), 'liveChat', 'liveOnRequest'), { liveChat: true, liveOnRequest: true });
+  const unpromoted = onRequest('semi-automatic')(...toVerify, ...ma({ id: 'v1', phase: 'verify', purpose: 'test', outcome: null }));
+  assert.deepEqual(pick(contextOf(unpromoted, 'v1'), 'liveChat', 'liveOnRequest'), { liveChat: false, liveOnRequest: true });
+  const unattended = modeJob({ mode: 'automatic', workflow: TROUBLE })(...ma({ id: 'i1', phase: 'investigate', outcome: null }));
+  assert.deepEqual(pick(contextOf(unattended, 'i1'), 'liveChat', 'liveOnRequest'), { liveChat: false, liveOnRequest: false });
+});
+
 test('an interrupted creative live attempt relaunches live as a recovery', () => {
   const job = semi(...ma({ id: 'b1', phase: 'brainstorm', purpose: 'ask', live: true, outcome: 'interrupted' }));
   assert.deepEqual(nextAction(job, ctx({ liveSessions: 3 })), launchOf(job, 'brainstormer', { ...LIVE_ASK, recovery: true, previousAttemptId: 'b1' }));
