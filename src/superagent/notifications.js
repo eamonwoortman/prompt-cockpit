@@ -1,4 +1,4 @@
-import { needsYouQuestionText, needsYouType } from './view-model.js';
+import { checkpointText, needsYouQuestionText, needsYouType, yourTurn } from './view-model.js';
 
 const QUESTION_MAX_CHARS = 120;
 
@@ -10,13 +10,14 @@ function firstLine(text) {
 
 function messageFor(job) {
   if (job.reason === 'question') return `"${job.title}" has a question: ${firstLine(needsYouQuestionText(job))}`;
+  if (job.reason === 'checkpoint') return checkpointText(job);
   if (job.reason === 'ready-to-try') return `"${job.title}" is ready to try`;
   if (job.reason === 'folder-changed') return `"${job.title}" is paused: ${job.detail?.text ?? ''}`;
   return `"${job.title}" is stuck: ${job.detail?.why ?? job.reason}`;
 }
 
 export function superagentNotifications(jobs) {
-  return jobs
+  const needing = jobs
     .filter((job) => job?.title && needsYouType(job) !== null)
     .map((job) => ({
       kind: 'superagent',
@@ -26,4 +27,11 @@ export function superagentNotifications(jobs) {
       title: job.title,
       message: messageFor(job),
     }));
+  const turns = jobs
+    .filter((job) => job?.title && job.state === 'running')
+    .flatMap((job) => {
+      const turn = yourTurn(job);
+      return turn ? [{ kind: 'superagent', type: 'your-turn', key: turn.key, jobId: job.jobId, title: job.title, message: turn.text }] : [];
+    });
+  return [...needing, ...turns];
 }
