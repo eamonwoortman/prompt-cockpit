@@ -252,7 +252,7 @@ export function registerSuperagentRoutes(router, { host, registry, readArtifactI
     try {
       const listing = await host.admit((supervisor) => supervisor.listWorkflows(primary));
       return respondJson(res, 200, {
-        workflows: listing.workflows.map(({ id, name, description, source, valid, errors }) => ({ id, name, description, source, valid, errors })),
+        workflows: listing.workflows.map(({ id, name, description, source, valid, errors, modes }) => ({ id, name, description, source, valid, errors, modes })),
         default: listing.default,
         defaultNote: listing.defaultNote ?? null,
       });
