@@ -130,8 +130,8 @@
   border-bottom: 1px solid var(--warn-border);
   font-size: 13px;
 }
-/* A live worker keeps its input, queue and approvals (ws-input.js, and
-   session-actions.js's LIVE_ACTIONS); everything below the first group is
+/* A live worker keeps its input, queue, approvals (allow-once) and Stop
+   (ws-input.js, and session-actions.js's LIVE_ACTIONS); everything below the first group is
    refused for both. */
 body.watch-only #compose,
 body.watch-only #queueList .btn,
@@ -141,8 +141,8 @@ body.watch-only #questionForm,
 body.watch-only #compactBtn,
 body.watch-only .msg-action,
 body.live-worker .msg-action,
+body.live-worker #alwaysAllowLabel,
 body.watch-only #stopBtn,
-body.live-worker #stopBtn,
 body.watch-only #pendingTurnsBadge,
 body.live-worker #pendingTurnsBadge,
 body.watch-only #autoContinueLabel,

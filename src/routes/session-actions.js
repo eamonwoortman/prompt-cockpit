@@ -17,10 +17,11 @@ import { respondJson, readJsonBody, extractToken } from '../http-utils.js';
 import { seedSessionDefaults, WATCH_ONLY_REFUSAL } from './sessions.js';
 import { getProvider } from '../provider-registry.js';
 
-// The only non-GET action a live superagent worker takes: the rest would
-// fork a session in the worker's folder (rewind), change the turn state the
-// runner judges completion by (interrupt, force-idle) or its settings.
-const LIVE_ACTIONS = new Set(['approval-decision']);
+// The only non-GET actions a live superagent worker takes: the rest would
+// fork a session in the worker's folder (rewind), force the turn state the
+// runner judges completion by (force-idle) or change its settings. An
+// interrupted live turn ends with no result, which the runner ignores.
+const LIVE_ACTIONS = new Set(['approval-decision', 'interrupt']);
 
 // `sessionPolicy(sessionId) => 'live' | 'watch-only' | 'normal'` is supplied
 // by server.js from the superagent host; absent, every session is normal.
@@ -394,6 +395,9 @@ export function registerSessionActionRoutes(router, { sessionPolicy = () => 'nor
 
     if (action === 'approval-decision' && req.method === 'POST') {
       const body = await readJsonBody(req);
+      // A live superagent session's approvals are allow-once: it must not
+      // grant the worker a standing permission or write into its folder.
+      if (sessionPolicy(id) === 'live') delete body.alwaysAllow;
       // `alwaysAllow` (the permission "always allow this tool" toggle)
       // rides along on the same decision object session.js's resolveApproval
       // already receives - stripped back off before it's ever handed to the

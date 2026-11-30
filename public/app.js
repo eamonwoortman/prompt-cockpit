@@ -1497,8 +1497,8 @@ function showThinkingError(message) {
   thinkingErrorEl.hidden = false;
 }
 document.addEventListener('keydown', (event) => {
-  if (isSupervisedWorker()) return; // both shortcuts POST to the session
-  if (event.key === 'Tab' && event.shiftKey && sessionId) {
+  if (document.body.classList.contains('watch-only')) return; // both shortcuts POST to the session
+  if (event.key === 'Tab' && event.shiftKey && sessionId && !isSupervisedWorker()) {
     event.preventDefault();
     cycleMode();
   }
@@ -2725,10 +2725,10 @@ function setWatchOnly(on) {
   document.getElementById('gitGuardModeBtn').disabled = isSupervisedWorker();
 }
 
-// A live superagent attempt takes the user's input, queue edits and approval
-// decisions, and nothing else (session-actions.js's LIVE_ACTIONS), so
-// body.live-worker hides the same refused controls as watch-only but leaves
-// the composer, the queue and the approval controls.
+// A live superagent attempt takes the user's input, queue edits, approval
+// decisions (allow-once) and Stop, and nothing else (session-actions.js's
+// LIVE_ACTIONS), so body.live-worker hides the same refused controls as
+// watch-only but leaves the composer, the queue, the approval controls and Stop.
 function setLiveWorker(on) {
   document.body.classList.toggle('live-worker', on);
   document.getElementById('liveWorkerBanner').hidden = !on;

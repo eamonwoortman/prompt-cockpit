@@ -24,7 +24,7 @@ const WATCH_ONLY_BODY = { error: 'superagent worker sessions are watch only', co
 
 // Every handle method (and every handle.query method) records its name in
 // `calls`, so a refused request can be shown to have reached nothing.
-function recordingStartSession(calls) {
+function recordingStartSession(calls, decisions = []) {
   const record = (name, fn) => (...args) => { calls.push(name); return fn(...args); };
   return () => ({
     pushInput: record('pushInput', () => {}),
@@ -33,7 +33,10 @@ function recordingStartSession(calls) {
     listQueue: () => [],
     setMode: record('setMode', async (m) => m),
     getMode: () => 'default',
-    resolveApproval: record('resolveApproval', () => ({ resolved: true, toolName: 'Bash', scope: null })),
+    resolveApproval: record('resolveApproval', (requestId, decision) => {
+      decisions.push(decision);
+      return { resolved: true, toolName: 'Bash', scope: decision.alwaysAllow === 'project' ? 'project' : decision.alwaysAllow ? 'session' : null };
+    }),
     rewind: record('rewind', async () => ({ canRewind: false })),
     query: {
       setModel: record('setModel', async () => {}),
@@ -80,11 +83,11 @@ async function serve(t, { policies, supervisorOwned = new Set() }) {
   };
 }
 
-async function makeRow(t, calls = []) {
+async function makeRow(t, calls = [], decisions = []) {
   const cwd = await mkdtemp(path.join(tmpdir(), 'cockpit-watch-only-cwd-'));
   t.after(() => rm(cwd, { recursive: true, force: true }));
-  const row = registry.createSession({ cwd, resume: 'transcript-watch-only', startSessionImpl: recordingStartSession(calls) });
-  return { row, cwd, calls };
+  const row = registry.createSession({ cwd, resume: 'transcript-watch-only', startSessionImpl: recordingStartSession(calls, decisions) });
+  return { row, cwd, calls, decisions };
 }
 
 const MUTATING_ACTIONS = [
@@ -270,12 +273,12 @@ test('a live session accepts input and queue frames but not delegate', () => {
   assert.deepEqual(ws.sent, [{ type: 'cockpit:live-refused', error: 'live superagent sessions cannot delegate' }]);
 });
 
-test('a live session allows approval-decision only', async (t) => {
+test('a live session allows approval-decision and interrupt only', async (t) => {
   registry._reset();
   const { row, cwd, calls } = await makeRow(t);
   const api = await serve(t, { policies: { [row.id]: 'live' } });
   for (const [method, action, body] of MUTATING_ACTIONS) {
-    if (action === 'approval-decision') continue;
+    if (action === 'approval-decision' || action === 'interrupt') continue;
     const res = await api(`/api/sessions/${row.id}/${action}`, { method, token: row.token, body });
     assert.equal(res.status, 403, `${method} ${action}`);
     assert.deepEqual(res.body, WATCH_ONLY_BODY, `${method} ${action}`);
@@ -287,6 +290,33 @@ test('a live session allows approval-decision only', async (t) => {
   const decided = await api(`/api/sessions/${row.id}/approval-decision`, { method: 'POST', token: row.token, body: { requestId: 'r1', decision: 'allow' } });
   assert.equal(decided.status, 200);
   assert.deepEqual(calls, ['resolveApproval']);
+
+  const stopped = await api(`/api/sessions/${row.id}/interrupt`, { method: 'POST', token: row.token, body: {} });
+  assert.equal(stopped.status, 200);
+  assert.deepEqual(calls, ['resolveApproval', 'interrupt']);
+});
+
+test('a live approval is allow-once: alwaysAllow is ignored and nothing is persisted', async (t) => {
+  registry._reset();
+  const { row, cwd, decisions } = await makeRow(t);
+  const api = await serve(t, { policies: { [row.id]: 'live' } });
+  for (const alwaysAllow of ['project', 'session', true]) {
+    const res = await api(`/api/sessions/${row.id}/approval-decision`, { method: 'POST', token: row.token, body: { requestId: 'r1', decision: 'allow', alwaysAllow } });
+    assert.equal(res.status, 200, String(alwaysAllow));
+  }
+  assert.equal(decisions.length, 3);
+  for (const d of decisions) assert.equal(d.alwaysAllow, undefined);
+  assert.deepEqual(await readdir(cwd), [], 'no settings file was written');
+});
+
+test('a normal session keeps always-allow on approval-decision', async (t) => {
+  registry._reset();
+  const { row, cwd, decisions } = await makeRow(t);
+  const api = await serve(t, { policies: {} });
+  const res = await api(`/api/sessions/${row.id}/approval-decision`, { method: 'POST', token: row.token, body: { requestId: 'r1', decision: 'allow', alwaysAllow: 'project' } });
+  assert.equal(res.status, 200);
+  assert.equal(decisions[0].alwaysAllow, 'project');
+  assert.deepEqual(await readdir(cwd), ['.claude']);
 });
 
 test('DELETE is refused for a live session', async (t) => {
