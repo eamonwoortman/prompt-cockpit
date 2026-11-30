@@ -154,7 +154,7 @@ Plan 6 (the Superagent view) shipped without each of these; every one is a contr
 - [2026-11-17] [M] Spend so far (per job, per router) and a budget override on the New job form. No usage ledger or budget check yet (`budgetCheck` defaults to allow). Later plan: step 5.
 - [2026-11-19] Spend display shipped (superagent view UX plan); the budget override and budget checks remain open.
 - [2026-11-17] [M] Answering a budget question ("extend budget"). `answerQuestion` refuses `detail.kind: 'budget'`, and the view shows such a question with Stop only. Later plan: step 5.
-- [2026-11-17] [M] Give feedback on a ready-to-try job. No triage worker. Later plan: feedback triage and sub-plans (step 6).
+- [2026-11-30] Give feedback on a ready-to-try job (triage worker, `fix`/`subplan`/`separate` routes, `src/superagent/feedback.js`) shipped, replacing the 2026-11-17 entry.
 - [2026-11-30] Job modes (Automatic / Semi-Automatic / Guided), live attempts, **Hand over** and Guided checkpoints shipped (`docs/superpowers/specs/2026-11-27-superagent-job-modes-design.md`), replacing the 2026-11-17 manual-mode entry. Left open:
   - [L] A Hand over button inside the Cockpit chat tab (`public/app.js`). Hand over lives only in the Superagent tab (a spec non-goal).
   - [M] A live attempt's spend is unlimited apart from `budgetCheck` at launch: it has no `maxTurns`, no stall limit and no concurrency slot, and can run for hours.
