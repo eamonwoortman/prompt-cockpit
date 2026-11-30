@@ -41,11 +41,16 @@ export async function seedSessionDefaults(row, defaults) {
 export const WATCH_ONLY_REFUSAL = Object.freeze({ error: 'superagent worker sessions are watch only', code: 'ERR_WATCH_ONLY' });
 
 // `isSupervisorOwned(sessionId) => boolean` (auto-pilot or superagent) and
-// `isWatchOnly(sessionId) => boolean` (superagent worker) are supplied by
-// server.js. Optional so the route module stays importable (and testable)
-// without a supervisor; absent, attach-token refuses everything and nothing
-// is watch only.
-export function registerSessionRoutes(router, { isSupervisorOwned, isWatchOnly = () => false } = {}) {
+// `sessionPolicy(sessionId) => 'live' | 'watch-only' | 'normal'` (a superagent
+// worker is one of the first two) are supplied by server.js. Optional so the
+// route module stays importable (and testable) without a supervisor; absent,
+// attach-token refuses everything and every session is normal.
+export function registerSessionRoutes(router, { isSupervisorOwned, sessionPolicy = () => 'normal' } = {}) {
+  const capabilities = (id) => {
+    const policy = sessionPolicy(id);
+    return { watchOnly: policy === 'watch-only', live: policy === 'live' };
+  };
+
   router.get('/api/resumable', async (req, res, url) => {
     let provider;
     try {
@@ -170,7 +175,7 @@ export function registerSessionRoutes(router, { isSupervisorOwned, isWatchOnly =
     if (!registry.checkToken(id, extractToken(req, url))) {
       return respondJson(res, 401, { error: 'invalid or missing session token' });
     }
-    return respondJson(res, 200, { ...registry.toSummary(row), watchOnly: isWatchOnly(id) });
+    return respondJson(res, 200, { ...registry.toSummary(row), ...capabilities(id) });
   });
 
   router.delete('/api/sessions/:id', async (req, res, url, { id }) => {
@@ -179,7 +184,7 @@ export function registerSessionRoutes(router, { isSupervisorOwned, isWatchOnly =
     if (!registry.checkToken(id, extractToken(req, url))) {
       return respondJson(res, 401, { error: 'invalid or missing session token' });
     }
-    if (isWatchOnly(id)) return respondJson(res, 403, WATCH_ONLY_REFUSAL);
+    if (sessionPolicy(id) !== 'normal') return respondJson(res, 403, WATCH_ONLY_REFUSAL);
     // Wired to the header's "Close session" button (app.js's closeSessionBtn)
     // - without this, every session's live query() process runs for the
     // cockpit process's whole lifetime, start or rewind, with no way to end
@@ -219,6 +224,6 @@ export function registerSessionRoutes(router, { isSupervisorOwned, isWatchOnly =
     if (!isSupervisorOwned || !isSupervisorOwned(id)) {
       return respondJson(res, 403, { error: 'attach-token is only available for auto-pilot and superagent sessions' });
     }
-    return respondJson(res, 200, { id: row.id, token: row.token, watchOnly: isWatchOnly(id) });
+    return respondJson(res, 200, { id: row.id, token: row.token, ...capabilities(id) });
   });
 }

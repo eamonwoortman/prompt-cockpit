@@ -17,9 +17,14 @@ import { respondJson, readJsonBody, extractToken } from '../http-utils.js';
 import { seedSessionDefaults, WATCH_ONLY_REFUSAL } from './sessions.js';
 import { getProvider } from '../provider-registry.js';
 
-// `isWatchOnly(sessionId) => boolean` is supplied by server.js from the
-// superagent host; absent, nothing is watch only.
-export function registerSessionActionRoutes(router, { isWatchOnly = () => false } = {}) {
+// The only non-GET action a live superagent worker takes: the rest would
+// fork a session in the worker's folder (rewind), change the turn state the
+// runner judges completion by (interrupt, force-idle) or its settings.
+const LIVE_ACTIONS = new Set(['approval-decision']);
+
+// `sessionPolicy(sessionId) => 'live' | 'watch-only' | 'normal'` is supplied
+// by server.js from the superagent host; absent, every session is normal.
+export function registerSessionActionRoutes(router, { sessionPolicy = () => 'normal' } = {}) {
   router.any('/api/sessions/:id/:action', async (req, res, url, { id, action }) => {
     const row = registry.get(id);
     if (!row) return respondJson(res, 404, { error: `unknown session: ${id}` });
@@ -31,10 +36,14 @@ export function registerSessionActionRoutes(router, { isWatchOnly = () => false 
       return respondJson(res, 401, { error: 'invalid or missing session token' });
     }
 
-    // Any method but GET on a superagent worker is refused, so an action added
-    // here later is covered without being listed.
-    if (req.method !== 'GET' && isWatchOnly(id)) {
-      return respondJson(res, 403, WATCH_ONLY_REFUSAL);
+    // Any method but GET on a superagent worker is refused unless the session
+    // is live and the action allowlisted, so an action added here later is
+    // covered without being listed.
+    if (req.method !== 'GET') {
+      const policy = sessionPolicy(id);
+      if (policy === 'watch-only' || (policy === 'live' && !LIVE_ACTIONS.has(action))) {
+        return respondJson(res, 403, WATCH_ONLY_REFUSAL);
+      }
     }
 
     if (action === 'mode' && req.method === 'POST') {

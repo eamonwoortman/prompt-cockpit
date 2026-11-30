@@ -1,6 +1,6 @@
-// Watch-only superagent worker sessions: the session routes over a bare http
-// server and the ws input handler called directly, with `isWatchOnly` a Set
-// lookup. Operator auth and the Origin/Host check live in server.js and are
+// Watch-only and live superagent worker sessions: the session routes over a
+// bare http server and the ws input handler called directly, with
+// `sessionPolicy` a map lookup. Operator auth and the Origin/Host check live in server.js and are
 // covered by server-auth.test.mjs.
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
@@ -18,7 +18,7 @@ const registry = await import('../src/session-registry.js');
 const { createRouter } = await import('../src/router.js');
 const { registerSessionRoutes } = await import('../src/routes/sessions.js');
 const { registerSessionActionRoutes } = await import('../src/routes/session-actions.js');
-const { handleClientMessage } = await import('../src/ws-input.js');
+const { handleClientMessage, attachSocket } = await import('../src/ws-input.js');
 
 const WATCH_ONLY_BODY = { error: 'superagent worker sessions are watch only', code: 'ERR_WATCH_ONLY' };
 
@@ -51,10 +51,13 @@ function recordingStartSession(calls) {
   });
 }
 
-async function serve(t, { watchOnly, supervisorOwned = new Set() }) {
+const policyOf = (policies) => (id) => policies[id] ?? 'normal';
+
+async function serve(t, { policies, supervisorOwned = new Set() }) {
   const router = createRouter();
-  registerSessionRoutes(router, { isSupervisorOwned: (id) => supervisorOwned.has(id), isWatchOnly: (id) => watchOnly.has(id) });
-  registerSessionActionRoutes(router, { isWatchOnly: (id) => watchOnly.has(id) });
+  const sessionPolicy = policyOf(policies);
+  registerSessionRoutes(router, { isSupervisorOwned: (id) => supervisorOwned.has(id), sessionPolicy });
+  registerSessionActionRoutes(router, { sessionPolicy });
   const server = createServer((req, res) => {
     router.handle(req, res, new URL(req.url, 'http://127.0.0.1')).then((handled) => {
       if (!handled) { res.writeHead(404); res.end(); }
@@ -107,7 +110,7 @@ const MUTATING_ACTIONS = [
 test('every mutating session action is refused for a watch-only session', async (t) => {
   registry._reset();
   const { row, cwd, calls } = await makeRow(t);
-  const api = await serve(t, { watchOnly: new Set([row.id]) });
+  const api = await serve(t, { policies: { [row.id]: 'watch-only' } });
   const before = registry.toSummary(registry.get(row.id));
   for (const [method, action, body] of MUTATING_ACTIONS) {
     const res = await api(`/api/sessions/${row.id}/${action}`, { method, token: row.token, body });
@@ -123,7 +126,7 @@ test('every mutating session action is refused for a watch-only session', async 
 test('a watch-only refusal still requires the session token first', async (t) => {
   registry._reset();
   const { row } = await makeRow(t);
-  const api = await serve(t, { watchOnly: new Set([row.id]) });
+  const api = await serve(t, { policies: { [row.id]: 'watch-only' } });
   const res = await api(`/api/sessions/${row.id}/mode`, { method: 'POST', token: 'wrong', body: { mode: 'plan' } });
   assert.equal(res.status, 401);
 });
@@ -131,7 +134,7 @@ test('a watch-only refusal still requires the session token first', async (t) =>
 test('reads stay allowed', async (t) => {
   registry._reset();
   const { row } = await makeRow(t);
-  const api = await serve(t, { watchOnly: new Set([row.id]) });
+  const api = await serve(t, { policies: { [row.id]: 'watch-only' } });
   for (const action of ['models', 'diff', 'earlier-history']) {
     const res = await api(`/api/sessions/${row.id}/${action}`, { token: row.token });
     assert.notEqual(res.status, 403, `GET ${action}`);
@@ -140,12 +143,13 @@ test('reads stay allowed', async (t) => {
   assert.equal(summary.status, 200);
   assert.equal(summary.body.id, row.id);
   assert.equal(summary.body.watchOnly, true);
+  assert.equal(summary.body.live, false);
 });
 
 test('DELETE /api/sessions/:id is refused for a watch-only session', async (t) => {
   registry._reset();
   const { row, calls } = await makeRow(t);
-  const api = await serve(t, { watchOnly: new Set([row.id]) });
+  const api = await serve(t, { policies: { [row.id]: 'watch-only' } });
   const res = await api(`/api/sessions/${row.id}`, { method: 'DELETE', token: row.token });
   assert.equal(res.status, 403);
   assert.deepEqual(res.body, WATCH_ONLY_BODY);
@@ -156,23 +160,24 @@ test('DELETE /api/sessions/:id is refused for a watch-only session', async (t) =
 test('a session that is not watch-only is unaffected', async (t) => {
   registry._reset();
   const { row } = await makeRow(t);
-  const api = await serve(t, { watchOnly: new Set(['some-other-session']) });
+  const api = await serve(t, { policies: { 'some-other-session': 'watch-only' } });
   const res = await api(`/api/sessions/${row.id}/title`, { method: 'POST', token: row.token, body: { title: 'Renamed' } });
   assert.equal(res.status, 200);
   assert.deepEqual(res.body, { title: 'Renamed' });
   const summary = await api(`/api/sessions/${row.id}`, { token: row.token });
   assert.equal(summary.body.watchOnly, false);
+  assert.equal(summary.body.live, false);
 });
 
 test('attach-token admits a supervisor-owned session and reports watchOnly', async (t) => {
   registry._reset();
   const { row } = await makeRow(t);
-  const api = await serve(t, { watchOnly: new Set([row.id]), supervisorOwned: new Set([row.id]) });
+  const api = await serve(t, { policies: { [row.id]: 'watch-only' }, supervisorOwned: new Set([row.id]) });
   const res = await api(`/api/sessions/${row.id}/attach-token`);
   assert.equal(res.status, 200);
-  assert.deepEqual(res.body, { id: row.id, token: row.token, watchOnly: true });
+  assert.deepEqual(res.body, { id: row.id, token: row.token, watchOnly: true, live: false });
 
-  const refused = await serve(t, { watchOnly: new Set() });
+  const refused = await serve(t, { policies: {} });
   const denied = await refused(`/api/sessions/${row.id}/attach-token`);
   assert.equal(denied.status, 403);
   assert.equal(denied.body.error, 'attach-token is only available for auto-pilot and superagent sessions');
@@ -205,18 +210,18 @@ const REFUSED_PAYLOADS = [
 ];
 
 test('ws input is refused for a watch-only session', () => {
-  const isWatchOnly = (id) => id === 'worker';
+  const sessionPolicy = policyOf({ worker: 'watch-only' });
   for (const payload of REFUSED_PAYLOADS) {
     const reg = fakeWsRegistry();
     const ws = fakeWs();
-    handleClientMessage({ id: 'worker', payload, ws, registry: reg, isWatchOnly });
+    handleClientMessage({ id: 'worker', payload, ws, registry: reg, sessionPolicy });
     assert.deepEqual(reg.calls, [], payload.type);
     assert.deepEqual(ws.sent, [{ type: 'cockpit:watch-only', error: 'superagent worker sessions are watch only' }], payload.type);
   }
 
   const reg = fakeWsRegistry();
   const ws = fakeWs();
-  handleClientMessage({ id: 'hand-driven', payload: { type: 'input', text: 'hello' }, ws, registry: reg, isWatchOnly });
+  handleClientMessage({ id: 'hand-driven', payload: { type: 'input', text: 'hello' }, ws, registry: reg, sessionPolicy });
   assert.deepEqual(reg.calls, [['sendInput', 'hand-driven', 'hello']]);
   assert.deepEqual(ws.sent, []);
 });
@@ -224,7 +229,7 @@ test('ws input is refused for a watch-only session', () => {
 test('ws input of other types on a watch-only session is ignored, not answered', () => {
   const reg = fakeWsRegistry();
   const ws = fakeWs();
-  handleClientMessage({ id: 'worker', payload: { type: 'ping' }, ws, registry: reg, isWatchOnly: () => true });
+  handleClientMessage({ id: 'worker', payload: { type: 'ping' }, ws, registry: reg, sessionPolicy: () => 'watch-only' });
   assert.deepEqual(reg.calls, []);
   assert.deepEqual(ws.sent, []);
 });
@@ -234,9 +239,151 @@ test('a ws frame that is not an object is ignored, not thrown on', () => {
     for (const id of ['worker', 'hand-driven']) {
       const reg = fakeWsRegistry();
       const ws = fakeWs();
-      assert.doesNotThrow(() => handleClientMessage({ id, payload, ws, registry: reg, isWatchOnly: (sid) => sid === 'worker' }), `${JSON.stringify(payload)} on ${id}`);
+      assert.doesNotThrow(() => handleClientMessage({ id, payload, ws, registry: reg, sessionPolicy: policyOf({ worker: 'watch-only' }) }), `${JSON.stringify(payload)} on ${id}`);
       assert.deepEqual(reg.calls, [], `${JSON.stringify(payload)} on ${id}`);
       assert.deepEqual(ws.sent, [], `${JSON.stringify(payload)} on ${id}`);
     }
   }
+});
+
+const LIVE_ALLOWED_PAYLOADS = [
+  [{ type: 'input', text: 'hello' }, ['sendInput', 'worker', 'hello']],
+  [{ type: 'queue-remove', queueId: 'q1' }, ['removeQueued', 'worker', 'q1']],
+  [{ type: 'queue-reorder', queueIds: ['q1', 'q2'] }, ['reorderQueue', 'worker', ['q1', 'q2']]],
+  [{ type: 'queue-send-now', queueId: 'q1' }, ['sendNow', 'worker', 'q1']],
+];
+
+test('a live session accepts input and queue frames but not delegate', () => {
+  const sessionPolicy = policyOf({ worker: 'live' });
+  for (const [payload, call] of LIVE_ALLOWED_PAYLOADS) {
+    const reg = fakeWsRegistry();
+    const ws = fakeWs();
+    handleClientMessage({ id: 'worker', payload, ws, registry: reg, sessionPolicy });
+    assert.deepEqual(reg.calls, [call], payload.type);
+    assert.deepEqual(ws.sent, [], payload.type);
+  }
+
+  const reg = fakeWsRegistry();
+  const ws = fakeWs();
+  handleClientMessage({ id: 'worker', payload: { type: 'delegate', targetName: 'Other', text: 'hi' }, ws, registry: reg, sessionPolicy });
+  assert.deepEqual(reg.calls, []);
+  assert.deepEqual(ws.sent, [{ type: 'cockpit:live-refused', error: 'live superagent sessions cannot delegate' }]);
+});
+
+test('a live session allows approval-decision only', async (t) => {
+  registry._reset();
+  const { row, cwd, calls } = await makeRow(t);
+  const api = await serve(t, { policies: { [row.id]: 'live' } });
+  for (const [method, action, body] of MUTATING_ACTIONS) {
+    if (action === 'approval-decision') continue;
+    const res = await api(`/api/sessions/${row.id}/${action}`, { method, token: row.token, body });
+    assert.equal(res.status, 403, `${method} ${action}`);
+    assert.deepEqual(res.body, WATCH_ONLY_BODY, `${method} ${action}`);
+  }
+  assert.deepEqual(calls, [], 'no refused action reached the session handle');
+  assert.deepEqual(await readdir(cwd), [], 'no refused action wrote project settings');
+  assert.equal(registry.list().length, 1, 'rewind did not fork a new row');
+
+  const decided = await api(`/api/sessions/${row.id}/approval-decision`, { method: 'POST', token: row.token, body: { requestId: 'r1', decision: 'allow' } });
+  assert.equal(decided.status, 200);
+  assert.deepEqual(calls, ['resolveApproval']);
+});
+
+test('DELETE is refused for a live session', async (t) => {
+  registry._reset();
+  const { row, calls } = await makeRow(t);
+  const api = await serve(t, { policies: { [row.id]: 'live' } });
+  const res = await api(`/api/sessions/${row.id}`, { method: 'DELETE', token: row.token });
+  assert.equal(res.status, 403);
+  assert.deepEqual(res.body, WATCH_ONLY_BODY);
+  assert.ok(registry.get(row.id), 'the row survives');
+  assert.deepEqual(calls, []);
+});
+
+test('the session summary reports live for a live attempt', async (t) => {
+  registry._reset();
+  const { row } = await makeRow(t);
+  const api = await serve(t, { policies: { [row.id]: 'live' }, supervisorOwned: new Set([row.id]) });
+  const summary = await api(`/api/sessions/${row.id}`, { token: row.token });
+  assert.equal(summary.status, 200);
+  assert.equal(summary.body.watchOnly, false);
+  assert.equal(summary.body.live, true);
+  const attach = await api(`/api/sessions/${row.id}/attach-token`);
+  assert.deepEqual(attach.body, { id: row.id, token: row.token, watchOnly: false, live: true });
+});
+
+function fakeSocket() {
+  const sent = [];
+  const handlers = {};
+  return {
+    sent,
+    send: (frame) => sent.push(JSON.parse(frame)),
+    on: (event, fn) => { handlers[event] = fn; },
+    emit: (event, ...args) => handlers[event](...args),
+  };
+}
+
+function fakeAttachRegistry() {
+  const reg = fakeWsRegistry();
+  reg.attachClient = (id, ws, since) => { reg.calls.push(['attachClient', id, since]); ws.send(JSON.stringify({ type: 'cockpit:hello' })); return true; };
+  reg.detachClient = (id, ws) => { reg.calls.push(['detachClient', id]); };
+  return reg;
+}
+
+test('the same socket follows the policy across promotion and end', () => {
+  let policy = 'watch-only';
+  const reg = fakeAttachRegistry();
+  const ws = fakeSocket();
+  attachSocket({ id: 'worker', ws, since: 0, registry: reg, sessionPolicy: () => policy });
+  const input = (text) => ws.emit('message', Buffer.from(JSON.stringify({ type: 'input', text })));
+  const sendInputs = () => reg.calls.filter(([name]) => name === 'sendInput');
+  const refusals = () => ws.sent.filter((f) => f.type === 'cockpit:watch-only');
+
+  input('before');
+  assert.deepEqual(sendInputs(), []);
+  assert.equal(refusals().length, 1);
+
+  policy = 'live';
+  input('during');
+  assert.deepEqual(sendInputs(), [['sendInput', 'worker', 'during']]);
+  assert.equal(refusals().length, 1);
+
+  policy = 'watch-only';
+  input('after');
+  assert.deepEqual(sendInputs(), [['sendInput', 'worker', 'during']]);
+  assert.equal(refusals().length, 2);
+
+  ws.emit('close');
+  assert.deepEqual(reg.calls.at(-1), ['detachClient', 'worker']);
+});
+
+test('attach sends the current capability', () => {
+  for (const [policy, frame] of [
+    ['live', { type: 'cockpit:capabilities', live: true, watchOnly: false }],
+    ['watch-only', { type: 'cockpit:capabilities', live: false, watchOnly: true }],
+    ['normal', { type: 'cockpit:capabilities', live: false, watchOnly: false }],
+  ]) {
+    const reg = fakeAttachRegistry();
+    const ws = fakeSocket();
+    attachSocket({ id: 'worker', ws, since: 0, registry: reg, sessionPolicy: () => policy });
+    assert.deepEqual(reg.calls, [['attachClient', 'worker', 0]], policy);
+    assert.deepEqual(ws.sent, [{ type: 'cockpit:hello' }, frame], policy);
+  }
+
+  let policy = 'watch-only';
+  const reg = fakeAttachRegistry();
+  attachSocket({ id: 'worker', ws: fakeSocket(), since: 0, registry: reg, sessionPolicy: () => policy });
+  policy = 'live';
+  const reconnect = fakeSocket();
+  attachSocket({ id: 'worker', ws: reconnect, since: 42, registry: reg, sessionPolicy: () => policy });
+  assert.deepEqual(reg.calls.at(-1), ['attachClient', 'worker', 42]);
+  assert.deepEqual(reconnect.sent.at(-1), { type: 'cockpit:capabilities', live: true, watchOnly: false });
+});
+
+test('attach to a session the registry no longer has sends no capability', () => {
+  const reg = fakeAttachRegistry();
+  reg.attachClient = () => false;
+  const ws = fakeSocket();
+  attachSocket({ id: 'gone', ws, since: 0, registry: reg, sessionPolicy: () => 'live' });
+  assert.deepEqual(ws.sent, []);
 });
