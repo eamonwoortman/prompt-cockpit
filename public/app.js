@@ -1252,6 +1252,7 @@ function returnToLauncher() {
   tabChrome.setNeedsAttention(false);
   statsPanel.reset();
   setWatchOnly(false);
+  setLiveWorker(false);
   document.body.dataset.screen = 'launcher';
   autoContinueLabel.hidden = true;
   rateLimitBanner.hidden = true;

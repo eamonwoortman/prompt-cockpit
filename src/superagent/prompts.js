@@ -330,7 +330,8 @@ export function nudgeText(kind, attempt) {
   if (kind === 'turn-cap') {
     return `The turn limit was reached. If only writing your outputs remains, do that now and publish \`result.json\` with \`status: done\`. Otherwise write \`handoff.md\` in ${attempt.dir} (current state and next steps). Either way, publish \`result.json\` there via \`result.json.tmp\` and rename.`;
   }
-  return `No \`result.json\` was published. Publish it now in ${attempt.dir}: write \`result.json.tmp\`, then rename it to \`result.json\`.`;
+  const invalidRequest = attempt.liveRequestError ? ` Your \`live-request.json\` is invalid: ${attempt.liveRequestError}.` : '';
+  return `No \`result.json\` was published. Publish it now in ${attempt.dir}: write \`result.json.tmp\`, then rename it to \`result.json\`.${invalidRequest}`;
 }
 
 export const HAND_OVER_TEXT = 'The user is handing over. Write your outputs now and publish result.json in the attempt folder (result.json.tmp, then rename).';

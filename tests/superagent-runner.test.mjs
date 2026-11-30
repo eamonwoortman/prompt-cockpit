@@ -1970,6 +1970,31 @@ test('live-request.json is ignored for a phase that is not on-request', async ()
   } finally { registry._reset(); }
 });
 
+test('an invalid live-request.json is named in the no-result nudge', async () => {
+  registry._reset();
+  try {
+    const { store, newJob, events, factory, runner } = await liveSetup();
+    const cases = [
+      ['j1', { reason: '   ' }, /live-request.json` is invalid: reason must be 1-1000 characters/],
+      ['j2', { reason: 'x'.repeat(1001) }, /live-request.json` is invalid: reason must be 1-1000 characters/],
+      ['j3', 'not json', /live-request.json` is invalid: not valid JSON/],
+    ];
+    for (const [jobId, request, expected] of cases) {
+      const j = jobId === 'j1' ? store.get('j1') : await newJob(jobId);
+      await runner.launch(j, onRequestAction());
+      const attempt = lastAttempt(store, jobId);
+      await writeLiveRequest(attempt.dir, request);
+      const impl = factory.impls.get(attempt.sessionId);
+      endTurn(impl);
+      await runner.review(j);
+      await runner.drain();
+      assert.deepEqual((await ofType(events, 'attempt-nudged', jobId)).map((e) => e.kind), ['result'], jobId);
+      assert.match(impl.lastInput, /No `result\.json` was published/, jobId);
+      assert.match(impl.lastInput, expected, jobId);
+    }
+  } finally { registry._reset(); }
+});
+
 test('going live and ending notify the session\'s clients', async () => {
   registry._reset();
   try {

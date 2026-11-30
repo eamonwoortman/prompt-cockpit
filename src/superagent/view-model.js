@@ -46,7 +46,13 @@ export function needsYouQuestionText(job) {
 
 // Shared by the bell and the pane.
 export const yourTurnText = (job, requestReason = null) => `"${job.title}": your turn in ${job.phaseId ?? ''}${requestReason ? ` (${requestReason})` : ''}`;
-export const checkpointText = (job) => `"${job.title}" finished ${job.checkpoint?.phase ?? job.detail?.phase ?? ''}: ${job.checkpoint?.feedback === false ? 'continue when ready' : 'continue or send feedback'}`;
+export function checkpointStage(job) {
+  const phase = job.checkpoint?.phase ?? job.detail?.phase ?? '';
+  const pipeline = job.pipeline ?? [];
+  const index = pipeline.findIndex((p) => p.phase === phase);
+  return index < 0 ? phase : pipeline[stageAt(pipeline, index).phases[0]].phase;
+}
+export const checkpointText = (job) => `"${job.title}" finished ${checkpointStage(job)}: ${job.checkpoint?.feedback === false ? 'continue when ready' : 'continue or send feedback'}`;
 
 export function yourTurn(job) {
   const a = (job.attempts ?? []).findLast((x) => x.liveChat && x.endedAt == null && x.outcome == null && x.sessionId != null);
@@ -66,7 +72,7 @@ export function yourTurn(job) {
 
 function phaseChips(job) {
   const index = job.phaseIndex ?? 0;
-  const waitingAt = job.checkpoint?.phase ?? null;
+  const waitingAt = job.state === 'needs-you' && job.reason === 'checkpoint' ? job.checkpoint?.phase ?? null : null;
   return (job.pipeline ?? []).map((p, i) => {
     let status = 'todo';
     if (waitingAt !== null) status = p.phase === waitingAt ? 'waiting' : i < index ? 'done' : 'todo';
@@ -296,7 +302,7 @@ function needsYouView(job) {
     detail: d,
     answerable: job.reason === 'question' && d?.kind !== 'budget',
     retryable: job.reason === 'stuck',
-    ...(checkpoint ? { checkpoint: { phase: d?.phase ?? null, visit: d?.visit ?? null, feedback: d?.feedback !== false, artifacts: d?.artifacts ?? [] }, actions: { continue: true, feedback: d?.feedback !== false } } : {}),
+    ...(checkpoint ? { checkpoint: { phase: d?.phase ?? null, stage: checkpointStage(job), visit: d?.visit ?? null, feedback: d?.feedback !== false, artifacts: d?.artifacts ?? [] }, actions: { continue: true, feedback: d?.feedback !== false } } : {}),
   };
 }
 

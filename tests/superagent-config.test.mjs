@@ -71,6 +71,7 @@ test('contract validation rejects broken compositions', () => {
     ['extra phase', (d) => { d.pipeline.splice(1, 0, { phase: 'deploy', kind: 'author', role: 'planner', inputs: ['idea'], outputs: [] }); }, 'pipeline'],
     ['spec phase removed', (d) => { d.pipeline = without(d.pipeline, 'spec'); }, 'pipeline'],
     ['milestone-1 pipeline', (d) => { d.pipeline = [...MILESTONE_1_PIPELINE]; }, 'pipeline'],
+    ['mode manual (dropped)', (d) => { d.mode = 'manual'; }, 'mode'],
     ['permission mode default', (d) => { d.workerPermissionMode = 'default'; }, 'workerPermissionMode'],
     ['permission mode plan', (d) => { d.workerPermissionMode = 'plan'; }, 'workerPermissionMode'],
     ['router model off the allowlist', (d) => { d.models.router.model = 'claude-opus-5-5'; }, 'models.router.model'],
@@ -80,6 +81,12 @@ test('contract validation rejects broken compositions', () => {
     mutate(d);
     assert.ok(hasError(validateDefaults(d), expectedPath), `${name}: expected an error at ${expectedPath}`);
   }
+});
+
+test('a config mode that is a job mode validates', () => {
+  const d = defaultConfig();
+  d.mode = 'guided';
+  assert.equal(hasError(validateDefaults(d), 'mode'), false);
 });
 
 test('validated compositions pass', () => {

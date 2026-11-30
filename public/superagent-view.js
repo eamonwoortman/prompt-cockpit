@@ -975,8 +975,8 @@ export function initSuperagentView() {
       row.append(stopButton(rightError));
       box.append(row);
     } else if (needsYou.type === 'checkpoint') {
-      const { phase, artifacts = [] } = needsYou.checkpoint ?? {};
-      box.append(el('h3', 'sa-subheading', 'Checkpoint'), el('div', 'sa-reason', `Stage done: ${phase ?? '—'}`));
+      const { phase, stage, artifacts = [] } = needsYou.checkpoint ?? {};
+      box.append(el('h3', 'sa-subheading', 'Checkpoint'), el('div', 'sa-reason', `Stage done: ${stage ?? phase ?? '—'}`));
       if (artifacts.length) {
         const chips = box.appendChild(el('div', 'sa-artifacts'));
         for (const key of artifacts) {
