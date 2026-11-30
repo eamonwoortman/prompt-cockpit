@@ -606,6 +606,19 @@ test('GET /api/superagent/workflows lists entries without the file, with the def
   assert.deepEqual(res.body.workflows[2].errors, [{ path: 'phases', message: 'missing' }]);
 });
 
+test('GET /api/superagent/workflows passes each workflow\'s modes through', async (t) => {
+  const entries = [
+    { id: 'feature', name: 'Feature', description: '', source: 'built-in', valid: true, errors: [], modes: ['automatic', 'semi-automatic', 'guided'] },
+    { id: 'plain', name: 'Plain', description: '', source: 'built-in', valid: true, errors: [], modes: ['automatic', 'guided'] },
+    { id: 'broken', name: 'broken', description: '', source: 'project', valid: false, errors: [{ path: 'phases', message: 'missing' }], modes: [] },
+  ];
+  const supervisor = { listWorkflows: async () => ({ workflows: entries, default: 'feature' }) };
+  const api = await serve(t, { host: fakeHost({ supervisor }) });
+  const res = await api(`/api/superagent/workflows?primary=${encodeURIComponent(process.cwd())}`);
+  assert.equal(res.status, 200);
+  assert.deepEqual(res.body.workflows.map((w) => w.modes), [['automatic', 'semi-automatic', 'guided'], ['automatic', 'guided'], []]);
+});
+
 test('GET /api/superagent/workflows needs a folder primary and an admitting host', async (t) => {
   const supervisor = { listWorkflows: async () => ({ workflows: [], default: null, defaultNote: null }) };
   const api = await serve(t, { host: fakeHost({ supervisor }) });
