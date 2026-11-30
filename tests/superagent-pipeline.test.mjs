@@ -12,7 +12,7 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import * as registry from '../src/session-registry.js';
-import { HOLD, MIN, T0, deferred, ev, initRepo, missingTranscripts, scriptedWorker, sessionFactory, tempDir } from './superagent-helpers.mjs';
+import { HOLD, IDLE, MIN, T0, deferred, ev, initRepo, missingTranscripts, scriptedWorker, sessionFactory, tempDir } from './superagent-helpers.mjs';
 import { createSuperagentStore } from '../src/superagent/store.js';
 import { MILESTONE_2_PIPELINE, createSuperagentConfig, defaultConfig } from '../src/superagent/config.js';
 import { brainstormLog } from '../src/superagent/sequencer.js';
@@ -61,7 +61,7 @@ function handlersWith(over = {}) {
   };
 }
 
-async function harness({ handlers = handlersWith(), limits = null, defaults = {}, projects = null, router: firstRouter, budgetCheck, commitOutputs = false, transcripts = missingTranscripts() } = {}) {
+async function harness({ handlers = handlersWith(), onMessage = null, limits = null, defaults = {}, projects = null, router: firstRouter, budgetCheck, commitOutputs = false, transcripts = missingTranscripts() } = {}) {
   registry._reset();
   const root = await fs.mkdtemp(path.join(shared.root, 'h-'));
   const configFile = path.join(root, 'config.json');
@@ -76,7 +76,7 @@ async function harness({ handlers = handlersWith(), limits = null, defaults = {}
     const config = createSuperagentConfig({ filePath: configFile, home: root });
     await config.load();
     const factory = sessionFactory(registry);
-    const worker = scriptedWorker({ factory, handlers, commitOutputs });
+    const worker = scriptedWorker({ factory, handlers, onMessage, commitOutputs });
     const sa = createSuperagent({
       registry: factory.registry,
       store,
@@ -2069,6 +2069,157 @@ test('a live recovery card names the previous transcript', { timeout: TEST_TIMEO
       assert.equal(card.attemptId, recovery.attemptId);
       assert.equal(card.previousTranscript, expected(), `recovery ${n - 1}`);
     }
+    await h.sa.stop();
+  } finally { registry._reset(); }
+});
+
+// --- Job modes end to end: scripted Semi-Automatic and Guided runs of the shipped feature workflow ---
+
+const checkpointPhases = (h, jobId) => h.events(jobId).filter((e) => e.type === 'needs-you' && e.reason === 'checkpoint').map((e) => e.detail.phase);
+
+async function continueAt(h, parked, phase, feedback = true) {
+  assert.deepEqual([parked.state, parked.reason, parked.detail.phase, parked.detail.feedback], ['needs-you', 'checkpoint', phase, feedback]);
+  await h.sa.answerCheckpoint(parked.jobId, { needsYouSeq: parked.needsYouSeq, action: 'continue' });
+  const next = await h.drive(parked.jobId);
+  assert.deepEqual(h.worker.errors, []);
+  return next;
+}
+
+test('semi-automatic: a live brainstorm that idles, then hands over, reaches ready-to-try with no stand-in attempt', { timeout: TEST_TIMEOUT_MS }, async () => {
+  try {
+    const messages = [];
+    const onMessage = (text, { card, publish }) => {
+      messages.push([card.phaseId, text]);
+      return text === HAND_OVER_TEXT ? publish({ questions: [] }) : HOLD;
+    };
+    const h = await harness({ handlers: handlersWith({ 'brainstorm:ask': () => IDLE }), onMessage });
+    const job = await createFeature(h, { mode: 'semi-automatic' });
+    await h.drive(job.jobId, launchedIn('brainstorm'));
+    const [{ attemptId }] = h.started(job.jobId, 'brainstorm');
+    // 30 minutes with the turn idle and no result, past limits.stallMinutes.
+    for (let i = 0; i < 5; i++) await tickOnce(h);
+    const waiting = h.store.get(job.jobId);
+    assert.equal(waiting.state, 'running');
+    assert.deepEqual(['liveChat', 'outcome'].map((k) => waiting.attempts.find((a) => a.attemptId === attemptId)[k]), [true, null]);
+    assert.deepEqual(messages, [], 'nothing was sent after the card');
+
+    assert.deepEqual(await h.sa.handOver(job.jobId, attemptId), { alreadyRequested: false });
+    const done = await h.drive(job.jobId);
+    assert.deepEqual(h.worker.errors, []);
+    assert.deepEqual([done.state, done.reason], ['needs-you', 'ready-to-try']);
+    assert.deepEqual(messages, [['brainstorm', HAND_OVER_TEXT]], 'the hand-over was the only message after the card');
+    assert.equal(done.attempts.some((a) => a.role === 'stand-in'), false);
+    assert.deepEqual(done.attempts.filter((a) => a.phase === 'brainstorm').map((a) => [a.attemptId, a.purpose, a.liveChat, a.outcome]), [[attemptId, 'ask', true, 'done']]);
+    assert.deepEqual(h.events(job.jobId).filter((e) => e.type === 'attempt-nudged'), []);
+    assert.deepEqual(h.events(job.jobId).filter((e) => e.type === 'attempt-handover').map((e) => e.attemptId), [attemptId]);
+    assert.deepEqual(h.started(job.jobId).filter((e) => e.live).map((e) => e.attemptId), [attemptId], 'only the creative phase ran live');
+    assert.deepEqual(brainstormLog(done), []);
+    assert.equal(checkpointPhases(h, job.jobId).length, 0);
+    await h.sa.stop();
+  } finally { registry._reset(); }
+});
+
+test('guided: stops at spec, plan and implement checkpoints, one feedback round on spec, then ready-to-try', { timeout: TEST_TIMEOUT_MS }, async () => {
+  try {
+    const { h, job, parked } = await guidedAtSpecCheckpoint();
+    await h.sa.answerCheckpoint(job.jobId, { needsYouSeq: parked.needsYouSeq, action: 'feedback', text: 'Name the config file.' });
+    let next = await h.drive(job.jobId);
+    assert.deepEqual(h.worker.errors, []);
+    assert.equal(next.detail.visit, 2);
+    next = await continueAt(h, next, 'spec-review');
+    next = await continueAt(h, next, 'plan-review');
+    const done = await continueAt(h, next, 'implement');
+    assert.deepEqual([done.state, done.reason], ['needs-you', 'ready-to-try']);
+    assert.deepEqual(checkpointPhases(h, job.jobId), ['spec-review', 'spec-review', 'plan-review', 'implement']);
+    assert.deepEqual(steps(h.started(job.jobId)), [
+      ['brainstorm', null, 'ask', 'brainstormer'],
+      ['spec', null, 'author', 'spec-writer'],
+      ['spec-review', null, 'review', 'spec-reviewer'],
+      ['spec', null, 'author', 'spec-writer'],
+      ['spec-review', null, 'review', 'spec-reviewer'],
+      ['plan', null, 'author', 'planner'],
+      ['plan-review', null, 'review', 'plan-reviewer'],
+      ['implement', 'T1', 'implement', 'implementer'],
+      ['implement', 'T1', 'task-review', 'task-reviewer'],
+      ['implement', 'T2', 'implement', 'implementer'],
+      ['implement', 'T2', 'task-review', 'task-reviewer'],
+      ['test', null, 'test', 'tester'],
+    ]);
+    const specs = h.started(job.jobId, 'spec');
+    assert.deepEqual(specs.map((e) => [e.checkpointRound, e.checkpointNote]), [[undefined, undefined], [1, 'Name the config file.']]);
+    const reviews = h.started(job.jobId, 'spec-review');
+    const reviewFiles = (attemptId) => Object.values(h.worker.cards().find((c) => c.attemptId === attemptId).outputs);
+    assert.ok(reviewFiles(reviews[0].attemptId).includes(`${ledgerOf(job)}/reviews/spec-review-r1.md`));
+    assert.ok(reviewFiles(reviews[1].attemptId).includes(`${ledgerOf(job)}/reviews/spec-review-c1-r1.md`));
+    const files = await ledgerFiles(done);
+    for (const rel of ['reviews/spec-review-r1.md', 'reviews/spec-review-c1-r1.md']) assert.ok(rel in files, rel);
+    await h.sa.stop();
+  } finally { registry._reset(); }
+});
+
+test('guided with a creative live failure goes stuck live-ended and Retry relaunches live', { timeout: TEST_TIMEOUT_MS }, async () => {
+  try {
+    const gaveUp = { status: 'failed', artifacts: [], summary: 'We agreed the idea cannot work as stated.', question: null };
+    const router = fakeRouter();
+    const h = await harness({ handlers: handlersWith({ 'brainstorm:ask': firstThen(gaveUp, ({ publish }) => publish({ questions: [] })) }), router });
+    const job = await createGuided(h);
+    const stuck = await h.drive(job.jobId);
+    assert.deepEqual(h.worker.errors, []);
+    assert.deepEqual([stuck.state, stuck.reason, stuck.detail.why, stuck.detail.phase, stuck.detail.summary], ['needs-you', 'stuck', 'live-ended', 'brainstorm', gaveUp.summary]);
+    const [first] = h.started(job.jobId, 'brainstorm');
+    assert.equal(first.live, true);
+    assert.deepEqual([endOf(h, job.jobId, first.attemptId).outcome, endOf(h, job.jobId, first.attemptId).reason], ['failed', 'failed']);
+    assert.equal(router.requests.length, 0, 'no router call');
+
+    await h.sa.retryJob(job.jobId, { needsYouSeq: stuck.needsYouSeq, note: 'Keep it to one endpoint.' });
+    const parked = await h.drive(job.jobId);
+    assert.deepEqual(h.worker.errors, []);
+    assert.deepEqual([parked.reason, parked.detail.phase], ['checkpoint', 'spec-review']);
+    const relaunch = h.started(job.jobId, 'brainstorm').at(-1);
+    assert.equal(h.started(job.jobId, 'brainstorm').length, 2);
+    assert.deepEqual([relaunch.live, relaunch.recovery, relaunch.previousAttemptId, relaunch.retryNote], [true, true, first.attemptId, 'Keep it to one endpoint.']);
+    const card = h.worker.cards().find((c) => c.attemptId === relaunch.attemptId);
+    assert.deepEqual([card.live, card.retryNote], [true, 'Keep it to one endpoint.']);
+    assert.equal(endOf(h, job.jobId, relaunch.attemptId).outcome, 'done');
+    assert.equal(router.requests.length, 0);
+    await h.sa.stop();
+  } finally { registry._reset(); }
+});
+
+test('guided feedback round: subplan checkpoint is continue-only, then implement runs the round\'s tasks', { timeout: TEST_TIMEOUT_MS }, async () => {
+  try {
+    const h = await harness({ handlers: handlersWith({ triage: triageSays(SUBPLAN), 'plan:feedback-plan': roundTasks([task('R1', { dependsOn: ['T1'] }), task('R2', { dependsOn: ['R1'] })]) }) });
+    const job = await createGuided(h);
+    const ready = await readyToTry(h, job);
+    await h.sa.giveFeedback(ready.jobId, { needsYouSeq: ready.needsYouSeq, text: 'Add a goodbye endpoint.' });
+    const planned = await h.drive(job.jobId);
+    assert.deepEqual(h.worker.errors, []);
+    assert.deepEqual([planned.state, planned.reason, planned.detail.phase, planned.detail.feedback], ['needs-you', 'checkpoint', 'plan-review', false]);
+    assert.deepEqual(roundSteps(h, job.jobId, 1), [
+      ['accept', null, 'triage', 'triage'],
+      ['plan', null, 'feedback-plan', 'planner'],
+      ['plan-review', null, 'review', 'plan-reviewer'],
+    ]);
+    await assert.rejects(
+      h.sa.answerCheckpoint(job.jobId, { needsYouSeq: planned.needsYouSeq, action: 'feedback', text: 'Split R1.' }),
+      { code: 'ERR_INVALID_REQUEST', message: 'superagent: this checkpoint takes no feedback' },
+    );
+
+    const built = await continueAt(h, planned, 'plan-review', false);
+    assert.deepEqual([built.reason, built.detail.phase, built.detail.feedback], ['checkpoint', 'implement', true]);
+    assert.deepEqual(built.tasks.map((t) => [t.id, t.origin]), [['T1', 'plan'], ['R1', 'feedback'], ['R2', 'feedback']]);
+    assert.deepEqual(roundSteps(h, job.jobId, 1).slice(3), [
+      ['implement', 'R1', 'implement', 'implementer'],
+      ['implement', 'R1', 'task-review', 'task-reviewer'],
+      ['implement', 'R2', 'implement', 'implementer'],
+      ['implement', 'R2', 'task-review', 'task-reviewer'],
+    ]);
+    assert.equal(h.started(job.jobId, 'implement').some((e) => e.task === 'T1'), false, 'the plan task is not run again');
+
+    const done = await continueAt(h, built, 'implement');
+    assert.deepEqual([done.state, done.reason], ['needs-you', 'ready-to-try']);
+    assert.deepEqual(roundSteps(h, job.jobId, 1).slice(7), [['test', null, 'test', 'tester']]);
+    assert.deepEqual(checkpointPhases(h, job.jobId), ['plan-review', 'implement']);
     await h.sa.stop();
   } finally { registry._reset(); }
 });
