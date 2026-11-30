@@ -285,7 +285,7 @@ test('GET /api/sessions/:id/attach-token returns the token for a pilot-owned ses
   }
 });
 
-test('attach-token reports watchOnly false for a pilot session', async () => {
+test('attach-token reports watchOnly and live false for a pilot session', async () => {
   registry._reset();
   const row = registry.createSession({ cwd: '/tmp', startSessionImpl: fakeStartSession });
   autopilot._runs.set('fake-pilot-attach-watch-only', {
@@ -294,7 +294,7 @@ test('attach-token reports watchOnly false for a pilot session', async () => {
   try {
     const res = await fetch(`${ORIGIN}/api/sessions/${row.id}/attach-token`);
     assert.equal(res.status, 200);
-    assert.deepEqual(await res.json(), { id: row.id, token: row.token, watchOnly: false });
+    assert.deepEqual(await res.json(), { id: row.id, token: row.token, watchOnly: false, live: false });
   } finally {
     autopilot._runs.delete('fake-pilot-attach-watch-only');
   }

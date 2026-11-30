@@ -34,7 +34,7 @@ import { registerNotificationRoutes } from './routes/notifications.js';
 import { registerSuperagentRoutes } from './routes/superagent.js';
 import { createSuperagentHost } from './superagent-host.js';
 import { wireSuperagent } from './superagent-wiring.js';
-import { handleClientMessage } from './ws-input.js';
+import { attachSocket } from './ws-input.js';
 
 const HOST = '127.0.0.1';
 const PORT = Number(process.env.PORT) || 4317;
@@ -62,21 +62,25 @@ const isPilotOwned = (sessionId) => autopilot.status().some((run) => run.session
 // listen callback is what takes the lock and starts the supervisor.
 const superagentHost = createSuperagentHost({ registry, port: PORT });
 // Either supervisor's sessions can be attached to from the bell; only the
-// superagent's are watch only (a pilot's keep their current behaviour).
+// superagent's are gated (a pilot's keep their current behaviour): watch only,
+// or live with an allowlist while the user chats in a live attempt.
 const isSupervisorOwned = (sessionId) => isPilotOwned(sessionId) || superagentHost.ownsSession(sessionId);
-const isWatchOnly = (sessionId) => superagentHost.ownsSession(sessionId);
+const sessionPolicy = (sessionId) => {
+  if (!superagentHost.ownsSession(sessionId)) return 'normal';
+  return superagentHost.isLiveChat(sessionId) ? 'live' : 'watch-only';
+};
 
 const router = createRouter();
 // ORDER MATTERS: registerSessionRoutes must come before
 // registerSessionActionRoutes, whose any('/api/sessions/:id/:action')
 // catch-all would otherwise swallow GET /api/sessions/:id/attach-token.
-registerSessionRoutes(router, { isSupervisorOwned, isWatchOnly });
+registerSessionRoutes(router, { isSupervisorOwned, sessionPolicy });
 registerHistoryRoutes(router);
 registerSystemRoutes(router);
 registerAutopilotRoutes(router, { store: autopilotStore, log: autopilotLog, supervisor: autopilot, registry });
 registerSuperagentRoutes(router, { host: superagentHost, registry, retrospective: { seedDefaults: seedSessionDefaults } });
 registerNotificationRoutes(router, { autopilot, host: superagentHost });
-registerSessionActionRoutes(router, { isWatchOnly });
+registerSessionActionRoutes(router, { sessionPolicy });
 
 const server = createServer((req, res) => {
   handleRequest(req, res).catch((err) => {
@@ -180,21 +184,7 @@ server.on('upgrade', (req, socket, head) => {
 });
 
 wss.on('connection', (ws, req, id, since) => {
-  registry.attachClient(id, ws, since);
-
-  ws.on('message', (raw) => {
-    let payload;
-    try {
-      payload = JSON.parse(raw.toString('utf8'));
-    } catch {
-      return;
-    }
-    handleClientMessage({ id, payload, ws, registry, isWatchOnly });
-  });
-
-  ws.on('close', () => {
-    registry.detachClient(id, ws);
-  });
+  attachSocket({ id, ws, since, registry, sessionPolicy });
 });
 
 export { server, PORT, HOST, seedSessionDefaults, shutdown, tracker, autopilot, cooldowns, superagentHost };

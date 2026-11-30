@@ -1496,7 +1496,7 @@ function showThinkingError(message) {
   thinkingErrorEl.hidden = false;
 }
 document.addEventListener('keydown', (event) => {
-  if (document.body.classList.contains('watch-only')) return; // both shortcuts POST to the session
+  if (isSupervisedWorker()) return; // both shortcuts POST to the session
   if (event.key === 'Tab' && event.shiftKey && sessionId) {
     event.preventDefault();
     cycleMode();
@@ -2439,6 +2439,17 @@ function connect(id, token, { reconnect = false } = {}) {
       // Normally already set from the summary at rejoin; this covers a tab
       // that reached a superagent worker some other way.
       setWatchOnly(true);
+      setLiveWorker(false);
+    } else if (payload.type === 'cockpit:capabilities') {
+      // Sent on every attach with both flags, and by the superagent runner
+      // with only `live` when an attempt goes live or ends. The runner's
+      // sessions are always supervisor-owned, so without `watchOnly` a
+      // session that is not live is watch only.
+      const live = payload.live === true;
+      setWatchOnly(typeof payload.watchOnly === 'boolean' ? payload.watchOnly : !live);
+      setLiveWorker(live);
+    } else if (payload.type === 'cockpit:live-refused') {
+      renderMessage(streamEl, { type: 'result', subtype: 'error', error: payload.error });
     } else if (payload.type === 'cockpit:error') {
       renderMessage(streamEl, { type: 'result', subtype: 'error', error: payload.error });
     }
@@ -2710,7 +2721,21 @@ function computePromptSuggestion() {
 function setWatchOnly(on) {
   document.body.classList.toggle('watch-only', on);
   document.getElementById('watchOnlyBanner').hidden = !on;
-  document.getElementById('gitGuardModeBtn').disabled = on;
+  document.getElementById('gitGuardModeBtn').disabled = isSupervisedWorker();
+}
+
+// A live superagent attempt takes the user's input, queue edits and approval
+// decisions, and nothing else (session-actions.js's LIVE_ACTIONS), so
+// body.live-worker hides the same refused controls as watch-only but leaves
+// the composer, the queue and the approval controls.
+function setLiveWorker(on) {
+  document.body.classList.toggle('live-worker', on);
+  document.getElementById('liveWorkerBanner').hidden = !on;
+  document.getElementById('gitGuardModeBtn').disabled = isSupervisedWorker();
+}
+
+function isSupervisedWorker() {
+  return document.body.classList.contains('watch-only') || document.body.classList.contains('live-worker');
 }
 
 // Reconnect-on-reload: if this browser tab already had a live
@@ -2728,6 +2753,7 @@ async function rejoinActiveSession() {
     }
     const summary = await res.json().catch(() => ({}));
     setWatchOnly(summary.watchOnly === true);
+    setLiveWorker(summary.live === true);
     connect(saved.id, saved.token);
     return true;
   } catch {

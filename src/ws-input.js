@@ -1,15 +1,45 @@
-// One parsed client frame on a session's websocket. Moved out of server.js's
-// ws.on('message') so the watch-only gate is testable without a socket.
+// One session websocket: the attach, then one parsed client frame at a time.
+// Moved out of server.js's wss 'connection' handler so the session policy
+// gate and the capability frame are testable without a socket.
 const WATCH_ONLY_TYPES = new Set(['input', 'queue-remove', 'queue-reorder', 'queue-send-now', 'delegate']);
 
-export function handleClientMessage({ id, payload, ws, registry, isWatchOnly, logImpl = console.error }) {
+// `sessionPolicy(id)` is read on every attach and every frame, never cached,
+// so one socket follows a worker from watch-only to live and back.
+export function attachSocket({ id, ws, since, registry, sessionPolicy }) {
+  if (registry.attachClient(id, ws, since)) {
+    const policy = sessionPolicy(id);
+    ws.send(JSON.stringify({ type: 'cockpit:capabilities', live: policy === 'live', watchOnly: policy === 'watch-only' }));
+  }
+
+  ws.on('message', (raw) => {
+    let payload;
+    try {
+      payload = JSON.parse(raw.toString('utf8'));
+    } catch {
+      return;
+    }
+    handleClientMessage({ id, payload, ws, registry, sessionPolicy });
+  });
+
+  ws.on('close', () => {
+    registry.detachClient(id, ws);
+  });
+}
+
+export function handleClientMessage({ id, payload, ws, registry, sessionPolicy, logImpl = console.error }) {
   // `JSON.parse('null')` succeeds, and a throw here would be uncaught (ws
   // emits 'message' without a try/catch) and take the whole process down.
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return;
   // A superagent worker is watched, never driven: anything that would reach
-  // its input queue is refused out loud rather than dropped.
-  if (isWatchOnly(id) && WATCH_ONLY_TYPES.has(payload.type)) {
+  // its input queue is refused out loud rather than dropped. A live one takes
+  // the user's input but still cannot reach another session.
+  const policy = sessionPolicy(id);
+  if (policy === 'watch-only' && WATCH_ONLY_TYPES.has(payload.type)) {
     ws.send(JSON.stringify({ type: 'cockpit:watch-only', error: 'superagent worker sessions are watch only' }));
+    return;
+  }
+  if (policy === 'live' && payload.type === 'delegate') {
+    ws.send(JSON.stringify({ type: 'cockpit:live-refused', error: 'live superagent sessions cannot delegate' }));
     return;
   }
   if (payload.type === 'input' && typeof payload.text === 'string' && payload.text.length > 0) {
