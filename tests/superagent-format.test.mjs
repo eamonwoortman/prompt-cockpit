@@ -6,6 +6,7 @@ installDomStub();
 const { renderMarkdown } = await import('../public/markdown.js');
 const { linkChipLabel, linkChip, formatUsd, formatMoney, formatTokens, formatDuration, stageColorIndex, statusLabel, workflowLabel, feedbackRoundLabel, readyInputLabel } =
   await import('../public/superagent-format.js');
+const { MODE_OPTIONS, pickAvailable, modeLabel } = await import('../public/superagent-mode-picker.js');
 
 test('linkChipLabel takes the host and the last path segment', () => {
   assert.deepEqual(
@@ -97,4 +98,28 @@ test('readyInputLabel names workflow keys and round keys readably', () => {
   assert.equal(readyInputLabel('feedback:2:test:testReport'), 'Test report (feedback 2)');
   assert.equal(readyInputLabel('feedback:3:out:diagnosis'), 'diagnosis (feedback 3)');
   assert.equal(readyInputLabel('feedback:1:bogus'), 'feedback:1:bogus');
+});
+
+test('pickAvailable falls back to automatic only for semi-automatic', () => {
+  assert.equal(pickAvailable('semi-automatic', false), 'automatic');
+  assert.equal(pickAvailable('semi-automatic', true), 'semi-automatic');
+  assert.equal(pickAvailable('guided', false), 'guided');
+  assert.equal(pickAvailable('automatic', false), 'automatic');
+  assert.equal(pickAvailable('guided', true), 'guided');
+});
+
+test('modeLabel shows unknown modes as text', () => {
+  assert.deepEqual(modeLabel('automatic'), { icon: '↯', name: 'Automatic' });
+  assert.deepEqual(modeLabel('semi-automatic'), { icon: '◈', name: 'Semi-Automatic' });
+  assert.deepEqual(modeLabel('guided'), { icon: '◎', name: 'Guided' });
+  assert.deepEqual(modeLabel('manual'), { icon: '', name: 'manual' });
+  assert.deepEqual(modeLabel(null), { icon: '', name: 'null' });
+});
+
+test('MODE_OPTIONS copy matches the spec', () => {
+  assert.deepEqual(MODE_OPTIONS, [
+    { value: 'automatic', icon: '↯', name: 'Automatic', text: 'Runs automatically. Asks only when blocked.' },
+    { value: 'semi-automatic', icon: '◈', name: 'Semi-Automatic', text: 'Asks during creative stages like brainstorming and ideation.' },
+    { value: 'guided', icon: '◎', name: 'Guided', text: 'Pauses after each stage for feedback.' },
+  ]);
 });
