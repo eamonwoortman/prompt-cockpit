@@ -1,6 +1,7 @@
 import { attemptCap, gatedOut, retriedAway, taskStatus } from './sequencer.js';
 import { PHASE_ATTEMPT_KINDS, TASK_ATTEMPT_KINDS, artifactPaths, reviewPaths } from './results.js';
 import { suggestBranch } from './branch-name.js';
+import { stageAt } from './modes.js';
 import { currentRound, feedbackEligibility, feedbackShape, parseRoundKey, roundKey, roundOf, roundOutputPaths, roundTestReportPaths, roundTriagePath } from './feedback.js';
 
 const CORRUPT_TITLE = 'corrupt event log';
@@ -470,6 +471,17 @@ export function jobDetail(job, { isLive = () => false, usageFor = () => null, tr
     feedbackRounds: feedbackRoundsView(job),
     canGiveFeedback: feedbackEligibility(job).ok,
     yourTurn: yourTurn(job),
-    lastUnchanged: (job.attempts ?? []).findLast((a) => a.endedAt != null && a.unchanged != null)?.unchanged ?? null,
+    lastUnchanged: lastUnchanged(job),
   };
+}
+
+// Only the pending checkpoint's own stage, in its current checkpoint round.
+function lastUnchanged(job) {
+  const pipeline = job.pipeline ?? [];
+  const index = job.checkpoint ? pipeline.findIndex((p) => p.phase === job.checkpoint.phase) : -1;
+  if (index < 0) return null;
+  const first = pipeline[stageAt(pipeline, index).phases[0]].phase;
+  const round = job.checkpointRounds?.[first] ?? 0;
+  const latest = (job.attempts ?? []).findLast((a) => a.phase === first && a.endedAt != null && (a.checkpointRound ?? 0) === round);
+  return latest?.unchanged ?? null;
 }

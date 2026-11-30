@@ -722,10 +722,28 @@ test('the summary carries the recorded mode', () => {
   assert.equal(jobSummary({ ...m2([]), mode: 'weird' }).mode, 'weird');
 });
 
-test('lastUnchanged is the latest unchanged text of an ended attempt', () => {
-  const job = m2([start('a1', 'spec'), { ...done('a1'), unchanged: 'nothing to change' }, start('a2', 'spec'), done('a2')]);
-  assert.equal(jobDetail(job, notLive).lastUnchanged, 'nothing to change');
+const atCheckpoint = (events, phase, checkpointRounds) => ({ ...m2(events), state: 'needs-you', reason: 'checkpoint', checkpoint: { phase, visit: 2, feedback: true }, checkpointRounds });
+const unchangedRevise = [start('a1', 'spec'), done('a1'), start('a2', 'spec', { checkpointRound: 1 }), { ...done('a2'), unchanged: 'nothing to change' }];
+
+test("lastUnchanged is the unchanged text of the checkpoint stage's latest revise in its current round", () => {
+  assert.equal(jobDetail(atCheckpoint(unchangedRevise, 'spec-review', { spec: 1, 'spec-review': 1 }), notLive).lastUnchanged, 'nothing to change');
   assert.equal(jobDetail(m2([]), notLive).lastUnchanged, null);
+});
+
+test("lastUnchanged: a later stage's checkpoint does not show an earlier stage's reason", () => {
+  const job = atCheckpoint([...unchangedRevise, start('a3', 'plan'), done('a3')], 'plan-review', { spec: 1, 'spec-review': 1 });
+  assert.equal(jobDetail(job, notLive).lastUnchanged, null);
+});
+
+test('lastUnchanged: a later revise of the same stage that changed something clears it', () => {
+  const job = atCheckpoint([...unchangedRevise, start('a3', 'spec', { checkpointRound: 2 }), done('a3')], 'spec-review', { spec: 2, 'spec-review': 2 });
+  assert.equal(jobDetail(job, notLive).lastUnchanged, null);
+});
+
+test('lastUnchanged is null with no checkpoint set', () => {
+  const job = { ...m2(unchangedRevise), checkpointRounds: { spec: 1, 'spec-review': 1 } };
+  assert.equal(job.checkpoint ?? null, null);
+  assert.equal(jobDetail(job, notLive).lastUnchanged, null);
 });
 
 test('notifications include your-turn and checkpoint entries with action-aware copy', () => {
