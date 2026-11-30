@@ -98,22 +98,22 @@ export function extractResultJson(text) {
   return value !== null && typeof value === 'object' && !Array.isArray(value) ? value : null;
 }
 
-// { state: 'missing' }, { state: 'invalid' } or { state: 'valid', reason }.
+// { state: 'missing' }, { state: 'invalid', error } or { state: 'valid', reason }.
 async function readLiveRequest(dir) {
   let text;
   try {
     text = await readFile(path.join(dir, LIVE_REQUEST_FILE), 'utf8');
   } catch (err) {
-    return { state: err.code === 'ENOENT' ? 'missing' : 'invalid' };
+    return err.code === 'ENOENT' ? { state: 'missing' } : { state: 'invalid', error: `it could not be read (${err.code ?? err.message})` };
   }
   let value;
   try {
     value = JSON.parse(text.charCodeAt(0) === 0xfeff ? text.slice(1) : text);
   } catch {
-    return { state: 'invalid' };
+    return { state: 'invalid', error: 'not valid JSON' };
   }
   const reason = typeof value?.reason === 'string' ? value.reason.trim() : '';
-  return reason.length >= 1 && reason.length <= LIVE_REASON_MAX_CHARS ? { state: 'valid', reason } : { state: 'invalid' };
+  return reason.length >= 1 && reason.length <= LIVE_REASON_MAX_CHARS ? { state: 'valid', reason } : { state: 'invalid', error: `reason must be 1-${LIVE_REASON_MAX_CHARS} characters` };
 }
 
 export function createRunner({
@@ -352,7 +352,7 @@ export function createRunner({
     });
   }
 
-  async function nudge(live, rejected = null) {
+  async function nudge(live, rejected = null, liveRequestError = null) {
     const kind = rejected ? 'invalid-result' : live.lastResultSubtype === 'error_max_turns' ? 'turn-cap' : 'result';
     live.nudge = kind;
     try {
@@ -365,7 +365,7 @@ export function createRunner({
       live.promptSeq = row.eventLog.nextSeq - 1;
       live.sawResult = false;
       try {
-        await registry.sendInput(row.id, nudgeText(kind, { dir: live.dir, readOnly: live.readOnly, ledger: store.get(live.jobId)?.artifactRoot === 'ledger', error: rejected?.detail ?? null }));
+        await registry.sendInput(row.id, nudgeText(kind, { dir: live.dir, readOnly: live.readOnly, ledger: store.get(live.jobId)?.artifactRoot === 'ledger', error: rejected?.detail ?? null, liveRequestError }));
       } catch (err) {
         // Row gone: the removal path owns the attempt. Row still there: the
         // stall deadline ends it.
@@ -416,14 +416,16 @@ export function createRunner({
       const { payload, error } = classifyLive(verdict);
       return payload ? finish(live, payload) : tellLive(live, error != null ? liveInvalidText(error, live.dir) : null);
     }
+    let liveRequestError = null;
     if (live.liveOnRequest) {
       const request = await readLiveRequest(live.dir);
+      if (request.state === 'invalid') liveRequestError = request.error;
       if (verdict.read.state === 'missing' && request.state === 'valid') return promote(live, request.reason);
       if (verdict.read.state !== 'missing' && request.state !== 'missing') log(`attempt ${live.attemptId} wrote ${RESULT_FILE} and ${LIVE_REQUEST_FILE}; the result wins`);
     }
     if (verdict.payload) return finish(live, verdict.payload);
     if (verdict.invalid) return live.nudge === null ? nudge(live, verdict.invalid) : finish(live, verdict.invalid);
-    if (live.nudge === null) return nudge(live);
+    if (live.nudge === null) return nudge(live, null, liveRequestError);
     if (live.sawMaxTurns) return finish(live, failed('turn-cap', 'turn limit reached'));
     if (verdict.read.state === 'unparseable') return finish(live, failed('invalid-result', verdict.read.error));
     return finish(live, failed('no-result', `no ${RESULT_FILE} after a nudge`));

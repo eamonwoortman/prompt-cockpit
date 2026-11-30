@@ -680,7 +680,7 @@ test('a checkpoint needs-you is typed, keyed by seq and lists its actions', () =
   const view = jobDetail(job, notLive).needsYou;
   assert.equal(view.type, 'checkpoint');
   assert.equal(view.key, `superagent:${job.jobId}:9`);
-  assert.deepEqual(view.checkpoint, { phase: 'spec', visit: 1, feedback: true, artifacts: ['spec'] });
+  assert.deepEqual(view.checkpoint, { phase: 'spec', stage: 'spec', visit: 1, feedback: true, artifacts: ['spec'] });
   assert.deepEqual(view.actions, { continue: true, feedback: true });
   assert.equal(view.answerable, false);
   assert.equal(view.retryable, false);
@@ -696,6 +696,21 @@ test('the timeline marks the checkpoint phase waiting', () => {
   assert.equal(status.spec, 'waiting');
   assert.equal(status['spec-review'], 'todo');
   assert.equal(Object.values(status).filter((s) => s === 'waiting').length, 1);
+});
+
+test('a job stopped while a checkpoint is set shows no waiting chip', () => {
+  const job = { ...withCheckpoint(), state: 'stopped', reason: 'stopped' };
+  const chips = jobDetail(job, notLive).phases;
+  assert.equal(chips.filter((p) => p.status === 'waiting').length, 0);
+});
+
+test('a review-phase checkpoint names its stage by the first phase, in the view and the copy', () => {
+  const job = { ...withCheckpoint(true), detail: { phase: 'spec-review', visit: 1, feedback: true, artifacts: [] }, checkpoint: { phase: 'spec-review', visit: 1, feedback: true } };
+  const view = jobDetail(job, notLive).needsYou;
+  assert.equal(view.checkpoint.stage, 'spec');
+  assert.equal(view.checkpoint.phase, 'spec-review');
+  assert.equal(view.text, '"Add hello" finished spec: continue or send feedback');
+  assert.equal(superagentNotifications([job])[0].message, view.text);
 });
 
 const liveStart = (over = {}) => start('a1', 'spec', { live: true, ...over });
