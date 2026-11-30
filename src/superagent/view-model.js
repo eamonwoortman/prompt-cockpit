@@ -11,7 +11,7 @@ function statusOf(job) {
   return 'running';
 }
 
-const NEEDS_YOU_TYPES = new Set(['question', 'ready-to-try', 'stuck']);
+const NEEDS_YOU_TYPES = new Set(['question', 'ready-to-try', 'stuck', 'checkpoint']);
 
 // Plan 7 Decision 5: a folder-changed pause is shown as stuck.
 export function needsYouType(job) {
@@ -32,6 +32,7 @@ export function jobSummary(job) {
     phaseId: job.phaseId ?? null,
     status: statusOf(job),
     needsYou,
+    mode: job.mode ?? 'automatic',
     workflow: workflowView(job),
     createdAt: job.createdAt ?? null,
   };
@@ -42,11 +43,33 @@ export function needsYouQuestionText(job) {
   return String(d.question ?? d.text ?? '');
 }
 
+// Shared by the bell and the pane.
+export const yourTurnText = (job, requestReason = null) => `"${job.title}": your turn in ${job.phaseId ?? ''}${requestReason ? ` (${requestReason})` : ''}`;
+export const checkpointText = (job) => `"${job.title}" finished ${job.checkpoint?.phase ?? job.detail?.phase ?? ''}: ${job.checkpoint?.feedback === false ? 'continue when ready' : 'continue or send feedback'}`;
+
+export function yourTurn(job) {
+  const a = (job.attempts ?? []).findLast((x) => x.liveChat && x.endedAt == null && x.outcome == null && x.sessionId != null);
+  if (!a) return null;
+  const requestReason = a.liveRequest ?? null;
+  return {
+    key: `superagent:${job.jobId}:live:${a.attemptId}`,
+    attemptId: a.attemptId,
+    phase: a.phase,
+    sessionId: a.sessionId,
+    reason: requestReason ? 'requested' : 'creative',
+    requestReason,
+    handedOver: a.handedOver === true,
+    text: yourTurnText({ ...job, phaseId: a.phase }, requestReason),
+  };
+}
+
 function phaseChips(job) {
   const index = job.phaseIndex ?? 0;
+  const waitingAt = job.checkpoint?.phase ?? null;
   return (job.pipeline ?? []).map((p, i) => {
     let status = 'todo';
-    if (job.state === 'done' || i < index) status = 'done';
+    if (waitingAt !== null) status = p.phase === waitingAt ? 'waiting' : i < index ? 'done' : 'todo';
+    else if (job.state === 'done' || i < index) status = 'done';
     else if (i === index && job.state === 'running') status = 'running';
     else if (i === index && job.state === 'needs-you') status = 'waiting';
     return { phase: p.phase, kind: p.kind, status };
@@ -261,6 +284,8 @@ function needsYouView(job) {
   let text = null;
   if (job.reason === 'question') text = needsYouQuestionText(job);
   else if (job.reason === 'folder-changed') text = String(d?.text ?? '');
+  const checkpoint = job.reason === 'checkpoint';
+  if (checkpoint) text = checkpointText(job);
   return {
     type: job.reason === 'folder-changed' ? 'stuck' : job.reason,
     reason: job.reason,
@@ -270,6 +295,7 @@ function needsYouView(job) {
     detail: d,
     answerable: job.reason === 'question' && d?.kind !== 'budget',
     retryable: job.reason === 'stuck',
+    ...(checkpoint ? { checkpoint: { phase: d?.phase ?? null, visit: d?.visit ?? null, feedback: d?.feedback !== false, artifacts: d?.artifacts ?? [] }, actions: { continue: true, feedback: d?.feedback !== false } } : {}),
   };
 }
 
@@ -382,7 +408,7 @@ const usageShape = (usage) => (usage && usage.state !== 'unknown'
 export function jobDetail(job, { isLive = () => false, usageFor = () => null, transcriptFor = () => null, artifactStates = null } = {}) {
   const summary = jobSummary(job);
   if (isCorrupt(job)) {
-    return { ...summary, idea: null, branch: null, repos: [], readyInputs: [], phases: [], tasks: null, attempts: [], artifacts: [], spend: spendView(job, []), router: routerView(job), needsYou: null, feedbackRounds: [], canGiveFeedback: false };
+    return { ...summary, idea: null, branch: null, repos: [], readyInputs: [], phases: [], tasks: null, attempts: [], artifacts: [], spend: spendView(job, []), router: routerView(job), needsYou: null, feedbackRounds: [], canGiveFeedback: false, yourTurn: null, lastUnchanged: null };
   }
   const limits = job.limits ?? {};
   const writers = artifactWriters(job);
@@ -414,6 +440,7 @@ export function jobDetail(job, { isLive = () => false, usageFor = () => null, tr
       outcome: a.outcome ?? null,
       pausedBeforeLaunch: gatedOut(a),
       retried: retriedAway(a),
+      liveChat: a.liveChat === true,
       live: a.outcome == null && a.sessionId != null && isLive(a.sessionId) === true,
       sessionId: a.sessionId ?? null,
       startedAt: a.startedAt ?? null,
@@ -442,5 +469,7 @@ export function jobDetail(job, { isLive = () => false, usageFor = () => null, tr
     needsYou: needsYouView(job),
     feedbackRounds: feedbackRoundsView(job),
     canGiveFeedback: feedbackEligibility(job).ok,
+    yourTurn: yourTurn(job),
+    lastUnchanged: (job.attempts ?? []).findLast((a) => a.endedAt != null && a.unchanged != null)?.unchanged ?? null,
   };
 }

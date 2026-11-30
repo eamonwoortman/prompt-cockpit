@@ -671,3 +671,73 @@ test('review artifacts from two checkpoint rounds are separate chips and snapsho
   assert.deepEqual(names, ['review:spec-review:1', 'review:spec-review:c1:1'].map(encodeURIComponent).sort());
   assert.equal(await fs.readFile(path.join(snapshotDir, encodeURIComponent('review:spec-review:c1:1')), 'utf8'), '# after feedback\n');
 });
+
+const withCheckpoint = (feedback = true, over = {}) => ({ ...m2([start('a1', 'spec'), done('a1')], over), state: 'needs-you', reason: 'checkpoint', needsYouSeq: 9, detail: { phase: 'spec', visit: 1, feedback, artifacts: ['spec'] }, checkpoint: { phase: 'spec', visit: 1, feedback } });
+
+test('a checkpoint needs-you is typed, keyed by seq and lists its actions', () => {
+  const job = withCheckpoint();
+  assert.equal(jobSummary(job).needsYou, 'checkpoint');
+  const view = jobDetail(job, notLive).needsYou;
+  assert.equal(view.type, 'checkpoint');
+  assert.equal(view.key, `superagent:${job.jobId}:9`);
+  assert.deepEqual(view.checkpoint, { phase: 'spec', visit: 1, feedback: true, artifacts: ['spec'] });
+  assert.deepEqual(view.actions, { continue: true, feedback: true });
+  assert.equal(view.answerable, false);
+  assert.equal(view.retryable, false);
+  assert.equal(view.text, '"Add hello" finished spec: continue or send feedback');
+  const plain = jobDetail(withCheckpoint(false), notLive).needsYou;
+  assert.deepEqual(plain.actions, { continue: true, feedback: false });
+  assert.equal(plain.text, '"Add hello" finished spec: continue when ready');
+});
+
+test('the timeline marks the checkpoint phase waiting', () => {
+  const job = withCheckpoint();
+  const status = Object.fromEntries(jobDetail(job, notLive).phases.map((p) => [p.phase, p.status]));
+  assert.equal(status.spec, 'waiting');
+  assert.equal(status['spec-review'], 'todo');
+  assert.equal(Object.values(status).filter((s) => s === 'waiting').length, 1);
+});
+
+const liveStart = (over = {}) => start('a1', 'spec', { live: true, ...over });
+
+test('your turn appears only once the live attempt has a session', () => {
+  const before = m2([liveStart()]);
+  assert.equal(jobDetail(before, notLive).yourTurn, null);
+  const job = m2([liveStart(), { type: 'attempt-session', attemptId: 'a1', sessionId: 's1' }]);
+  const turn = jobDetail(job, notLive).yourTurn;
+  assert.deepEqual(turn, { key: `superagent:${job.jobId}:live:a1`, attemptId: 'a1', phase: 'spec', sessionId: 's1', reason: 'creative', requestReason: null, handedOver: false, text: '"Add hello": your turn in spec' });
+  assert.equal(jobDetail(job, notLive).attempts[0].liveChat, true);
+  const ended = m2([liveStart(), { type: 'attempt-session', attemptId: 'a1', sessionId: 's1' }, done('a1')]);
+  assert.equal(jobDetail(ended, notLive).yourTurn, null);
+  const requested = m2([start('a1', 'spec'), { type: 'attempt-session', attemptId: 'a1', sessionId: 's1' }, { type: 'attempt-live', attemptId: 'a1', reason: 'need a call' }]);
+  const asked = jobDetail(requested, notLive).yourTurn;
+  assert.equal(asked.reason, 'requested');
+  assert.equal(asked.requestReason, 'need a call');
+  assert.equal(asked.text, '"Add hello": your turn in spec (need a call)');
+});
+
+test('the summary carries the recorded mode', () => {
+  assert.equal(jobSummary(m2([])).mode, 'automatic');
+  assert.equal(jobSummary({ ...m2([]), mode: 'guided' }).mode, 'guided');
+  assert.equal(jobSummary({ ...m2([]), mode: 'weird' }).mode, 'weird');
+});
+
+test('lastUnchanged is the latest unchanged text of an ended attempt', () => {
+  const job = m2([start('a1', 'spec'), { ...done('a1'), unchanged: 'nothing to change' }, start('a2', 'spec'), done('a2')]);
+  assert.equal(jobDetail(job, notLive).lastUnchanged, 'nothing to change');
+  assert.equal(jobDetail(m2([]), notLive).lastUnchanged, null);
+});
+
+test('notifications include your-turn and checkpoint entries with action-aware copy', () => {
+  const live = m2([liveStart(), { type: 'attempt-session', attemptId: 'a1', sessionId: 's1' }], { jobId: 'j1', slug: 'j1' });
+  const noSession = m2([liveStart()], { jobId: 'j2', slug: 'j2' });
+  const cp = { ...withCheckpoint(true, { jobId: 'j3', slug: 'j3' }) };
+  const cpPlain = { ...withCheckpoint(false, { jobId: 'j4', slug: 'j4' }) };
+  const entries = superagentNotifications([live, noSession, cp, cpPlain]);
+  assert.deepEqual(entries.map((e) => [e.jobId, e.type, e.key, e.message]), [
+    ['j3', 'checkpoint', 'superagent:j3:9', '"Add hello" finished spec: continue or send feedback'],
+    ['j4', 'checkpoint', 'superagent:j4:9', '"Add hello" finished spec: continue when ready'],
+    ['j1', 'your-turn', 'superagent:j1:live:a1', '"Add hello": your turn in spec'],
+  ]);
+  assert.equal(entries[0].kind, 'superagent');
+});
