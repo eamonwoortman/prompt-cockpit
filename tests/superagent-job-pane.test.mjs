@@ -657,3 +657,52 @@ test('the header has a Rename button that hands the job to onRename, in every st
   root.querySelector('.sa-jp-head').querySelector('.sa-rename').click();
   assert.deepEqual(renamed, [['job-1', 'Investigate this ADO issue'], ['job-1', 'Investigate this ADO issue']]);
 });
+
+test('the header shows the mode badge after the status badge, an unknown mode as its text', () => {
+  const { root, pane } = mount();
+  pane.render(detail({ mode: 'guided' }));
+  let badges = root.querySelector('.sa-jp-head').querySelectorAll('.sa-badge');
+  assert.equal(badges[0].textContent, 'needs you');
+  assert.equal(badges[1].textContent, '◎ Guided');
+  assert.ok(badges[1].classList.contains('sa-mode-badge'));
+  pane.render(detail({ mode: 'manual' }));
+  badges = root.querySelector('.sa-jp-head').querySelectorAll('.sa-mode-badge');
+  assert.equal(badges[0].textContent, 'manual');
+});
+
+test('the Your turn card names the phase and why, opens the session and hands over once', async () => {
+  const opened = [];
+  const handed = [];
+  let answer = false;
+  const { root, pane } = mount({
+    onOpenSession: (turn) => opened.push(turn.sessionId),
+    onHandOver: async (jobId, turn) => { handed.push([jobId, turn.attemptId]); return answer; },
+  });
+  const turn = { key: 'superagent:job-1:live:a9', attemptId: 'a9', phase: 'concept', sessionId: 's9', reason: 'creative', requestReason: null, handedOver: false, text: 'x' };
+  pane.render(detail({ status: 'running', reason: null, yourTurn: turn }));
+  const card = () => root.querySelector('.sa-your-turn');
+  const buttons = () => card().querySelectorAll('button');
+  assert.equal(card().querySelector('.sa-your-turn-phase').textContent, 'concept');
+  assert.match(card().querySelector('.sa-note').textContent, /creative stage/);
+  buttons()[0].click();
+  assert.deepEqual(opened, ['s9']);
+
+  buttons()[1].click();
+  assert.equal(buttons()[1].textContent, 'Sending…');
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(buttons()[1].textContent, 'Hand over');
+  assert.equal(buttons()[1].disabled, false);
+
+  answer = true;
+  buttons()[1].click();
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(buttons()[1].textContent, 'Hand-over sent');
+  assert.equal(buttons()[1].disabled, true);
+  assert.deepEqual(handed, [['job-1', 'a9'], ['job-1', 'a9']]);
+
+  pane.render(detail({ status: 'running', reason: null, yourTurn: { ...turn, attemptId: 'a10', reason: 'requested', requestReason: 'Cannot reproduce', handedOver: true } }));
+  assert.equal(card().querySelector('.sa-note').textContent, 'The worker asked for you: Cannot reproduce');
+  assert.equal(buttons()[1].textContent, 'Hand-over sent');
+  pane.render(detail({ status: 'running', reason: null, yourTurn: null }));
+  assert.equal(card(), null);
+});

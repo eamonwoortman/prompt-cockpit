@@ -15,11 +15,12 @@ import { initOperatorGate } from '/operator-auth.js';
 import { initDirBrowser } from '/dir-browser.js';
 import { initNotificationsPanel, requestBrowserNotifications, SUPERAGENT_TAB, SUPERAGENT_SELECT_MESSAGE } from '/notifications-panel.js';
 import { initHistoryPane } from '/history-pane.js';
-import { ARTIFACT_STATE, artifactErrorText, artifactFileName, artifactMimeType, createJobPane, renderArtifactBody, renderRouterLog } from '/superagent-job-pane.js';
+import { ARTIFACT_STATE, artifactErrorText, artifactFileName, artifactMimeType, createJobPane, modeBadge, renderArtifactBody, renderRouterLog } from '/superagent-job-pane.js';
 import { createHandoff } from '/superagent-handoff.js';
 import { readyInputLabel, statusLabel, workflowLabel } from '/superagent-format.js';
 import { initPaneResizers } from '/superagent-panes.js';
 import { browseStartPath, editFolders, settingsSummary } from '/superagent-settings.js';
+import { createModePicker } from '/superagent-mode-picker.js';
 
 const POLL_MS = 5_000;
 const ANSWER_MAX_CHARS = 4000;
@@ -146,25 +147,28 @@ export function initSuperagentView() {
     onSelect: () => {},
   });
 
-  // --- Left: New job form (built once, so a poll never wipes a draft) ---
+  // --- Left: jobs, and the New job dialog (its form is built once, so
+  // closing the dialog or a poll never wipes a draft) ---
+
+  const newJobModal = document.getElementById('superagentNewJobModal');
+  const form = document.getElementById('superagentNewJobForm');
+  const formBody = document.getElementById('superagentNewJobBody');
+  const picker = createModePicker({ name: 'superagentMode' });
 
   left.append(el('h2', 'sa-heading', 'Jobs'));
   const newJobBtn = left.appendChild(button('+ New job', 'btn-primary', () => {
-    form.hidden = !form.hidden;
-    if (!form.hidden) {
-      ideaInput.focus();
-      loadWorkflows();
-    }
+    newJobModal.showModal();
+    picker.measure();
+    ideaInput.focus();
+    loadWorkflows();
   }));
   newJobBtn.title = 'Create a new superagent job';
   const settingsBtn = left.appendChild(button('Settings', '', () => openSettings()));
   settingsBtn.title = 'Where Superagent looks for your own workflows and prompts';
 
-  const form = left.appendChild(el('form', 'sa-form'));
-  form.hidden = true;
   const ideaInput = el('textarea');
   ideaInput.required = true;
-  ideaInput.rows = 4;
+  ideaInput.rows = 8;
   ideaInput.placeholder = 'What should be built?';
   const titleInput = el('input');
   titleInput.type = 'text';
@@ -177,8 +181,8 @@ export function initSuperagentView() {
   const extraFolders = [];
   const formError = el('div', 'sa-error');
   formError.hidden = true;
-  const createBtn = el('button', 'btn btn-primary', 'Create job');
-  createBtn.type = 'submit';
+  const createBtn = document.getElementById('superagentNewJobCreate');
+  document.getElementById('superagentNewJobCancel').addEventListener('click', () => newJobModal.close());
 
   const field = (label, ...controls) => {
     const row = el('label', 'sa-field');
@@ -261,11 +265,13 @@ export function initSuperagentView() {
     workflowSelect.required = false;
     workflowHint.textContent = '';
     workflowNotes.textContent = '';
+    picker.setSemiAllowed(true);
   }
 
   function describeWorkflow(entries) {
     const chosen = entries.find((w) => w.id === workflowSelect.value);
     workflowHint.textContent = chosen?.description ?? '';
+    picker.setSemiAllowed(!chosen?.valid || (chosen.modes ?? []).includes('semi-automatic'));
   }
 
   function renderWorkflows(listing, previous) {
@@ -351,25 +357,26 @@ export function initSuperagentView() {
     workflowTicket++;
     workflowChoice = '';
     showWorkflowPlaceholder('Choose a primary folder first', 'idle');
+    picker.setValue('automatic');
   }
 
-  const actions = el('div', 'sa-actions');
-  actions.append(createBtn, button('Cancel', '', () => { form.hidden = true; }));
-  form.append(
+  // A <div>, not field()'s <label>: the picker holds labels of its own.
+  const modeField = el('div', 'sa-field');
+  modeField.append(el('span', 'sa-field-label', 'Mode'), picker.element);
+  formBody.append(
+    modeField,
     field('Idea', ideaInput),
     field('Title', titleInput),
     field('Primary folder', primaryRow),
     primaryInPlace.box,
-    commitTestsLabel,
-    field('Workflow', workflowSelect),
-    workflowHint,
-    workflowNotes,
     el('div', 'sa-field-label', 'Additional folders'),
     extraList,
     addFolderBtn,
-    el('div', 'sa-mode', 'Mode: Automatic'),
+    field('Workflow', workflowSelect),
+    workflowHint,
+    workflowNotes,
+    commitTestsLabel,
     formError,
-    actions,
   );
 
   form.addEventListener('submit', async (event) => {
@@ -390,12 +397,13 @@ export function initSuperagentView() {
       additionalRepos: extraFolders.map((f) => f.path),
       inPlace: [...(primaryInPlace.input.checked ? [primaryRepo] : []), ...extraFolders.filter((f) => f.inPlace).map((f) => f.path)],
       workflow: workflowSelect.value,
+      mode: picker.value(),
       ...(commitTestsInput.checked && { commitTests: true }),
     };
     try {
       const job = await postJson('/api/superagent/jobs', payload);
       resetForm();
-      form.hidden = true;
+      newJobModal.close();
       select(job.jobId);
     } catch (err) {
       formError.textContent = errorText(err);
@@ -420,6 +428,7 @@ export function initSuperagentView() {
       row.append(el('span', 'sa-job-title', job.title));
       const meta = el('span', 'sa-job-meta');
       meta.append(el('span', `sa-badge status-${job.status}`, statusLabel(job)));
+      if (job.mode != null) meta.append(modeBadge(job.mode));
       if (job.workflow) meta.append(el('span', 'sa-job-workflow', workflowLabel(job.workflow)));
       if (job.phaseId) meta.append(el('span', 'sa-job-phase', job.phaseId));
       row.append(meta);
@@ -440,8 +449,25 @@ export function initSuperagentView() {
     onInspect: (attempt) => inspect(attempt),
     onRetrospective: (selector) => retrospective(selector),
     onRename: (job) => openRename(job),
+    onOpenSession: (turn) => window.open(`/?attach=${encodeURIComponent(turn.sessionId)}`, '_blank'),
+    onHandOver: (jobId, turn) => handOver(jobId, turn),
     stopButton: () => stopButton(middleError),
   });
+
+  // Not act(): the answer is the pane's "Hand-over sent", and the job is the
+  // one the card was on, whatever is selected by the time it lands.
+  async function handOver(jobId, turn) {
+    showError(middleError, null);
+    try {
+      await postJson(`/api/superagent/jobs/${encodeURIComponent(jobId)}/attempts/${encodeURIComponent(turn.attemptId)}/hand-over`);
+      return true;
+    } catch (err) {
+      showError(middleError, err);
+      return false;
+    } finally {
+      refresh();
+    }
+  }
 
   // --- Rename (a dialog: the middle pane is rebuilt on every poll) ---
 
@@ -584,9 +610,9 @@ export function initSuperagentView() {
     try {
       renderSettings(settingsSummary(await postJson('/api/superagent/settings', { userFolders })));
       // The New job picker lists the folders' workflows: refetch now when
-      // the form is open with a primary folder, else on its next open.
+      // the dialog is open with a primary folder, else on its next open.
       workflowFor = null;
-      if (!form.hidden && primaryInput.value.trim()) loadWorkflows();
+      if (newJobModal.open && primaryInput.value.trim()) loadWorkflows();
       return true;
     } catch (err) {
       showError(settingsError, err);
@@ -945,6 +971,48 @@ export function initSuperagentView() {
         give.title = 'Send this back to the team: it is routed as a fix, a sub-plan or a separate job, then the job returns here.';
         box.append(feedback);
         row.append(give);
+      }
+      row.append(stopButton(rightError));
+      box.append(row);
+    } else if (needsYou.type === 'checkpoint') {
+      const { phase, artifacts = [] } = needsYou.checkpoint ?? {};
+      box.append(el('h3', 'sa-subheading', 'Checkpoint'), el('div', 'sa-reason', `Stage done: ${phase ?? '—'}`));
+      if (artifacts.length) {
+        const chips = box.appendChild(el('div', 'sa-artifacts'));
+        for (const key of artifacts) {
+          const chip = chips.appendChild(el('button', 'sa-artifact-chip', detail.artifacts.find((a) => a.key === key)?.label ?? key));
+          chip.type = 'button';
+          chip.addEventListener('click', () => openArtifact(detail.jobId, key));
+        }
+      }
+      if (detail.lastUnchanged) box.append(el('div', 'sa-note', 'The last revise changed nothing:'), preBlock(detail.lastUnchanged));
+      const row = el('div', 'sa-actions');
+      const send = (action, text) => act('checkpoint', rightError, { needsYouSeq: needsYou.seq, action, text });
+      const next = button('Continue', 'btn-primary', async () => {
+        next.disabled = true;
+        if (!(await send('continue'))) next.disabled = false;
+      });
+      next.title = 'Go on to the next stage';
+      row.append(next);
+      if (needsYou.actions?.feedback) {
+        const input = el('textarea', 'sa-answer');
+        input.maxLength = ANSWER_MAX_CHARS;
+        input.rows = 4;
+        input.placeholder = 'What should change in this stage?';
+        input.value = answerDrafts.get(needsYou.key) ?? '';
+        const feedback = button('Send feedback', null, async () => {
+          feedback.disabled = true;
+          if (await send('feedback', input.value)) answerDrafts.delete(needsYou.key);
+          else feedback.disabled = !input.value.trim();
+        });
+        feedback.title = 'Run this stage again with your note';
+        feedback.disabled = !input.value.trim();
+        input.addEventListener('input', () => {
+          answerDrafts.set(needsYou.key, input.value);
+          feedback.disabled = !input.value.trim();
+        });
+        box.append(input);
+        row.append(feedback);
       }
       row.append(stopButton(rightError));
       box.append(row);
