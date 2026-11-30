@@ -20,7 +20,7 @@ import { getProvider } from '../provider-registry.js';
 // The only non-GET actions a live superagent worker takes: the rest would
 // fork a session in the worker's folder (rewind), force the turn state the
 // runner judges completion by (force-idle) or change its settings. An
-// interrupted live turn ends with no result, which the runner ignores.
+// interrupted live turn ends without a result.json, which the runner ignores.
 const LIVE_ACTIONS = new Set(['approval-decision', 'interrupt']);
 
 // `sessionPolicy(sessionId) => 'live' | 'watch-only' | 'normal'` is supplied
@@ -40,8 +40,8 @@ export function registerSessionActionRoutes(router, { sessionPolicy = () => 'nor
     // Any method but GET on a superagent worker is refused unless the session
     // is live and the action allowlisted, so an action added here later is
     // covered without being listed.
+    const policy = sessionPolicy(id);
     if (req.method !== 'GET') {
-      const policy = sessionPolicy(id);
       if (policy === 'watch-only' || (policy === 'live' && !LIVE_ACTIONS.has(action))) {
         return respondJson(res, 403, WATCH_ONLY_REFUSAL);
       }
@@ -397,7 +397,7 @@ export function registerSessionActionRoutes(router, { sessionPolicy = () => 'nor
       const body = await readJsonBody(req);
       // A live superagent session's approvals are allow-once: it must not
       // grant the worker a standing permission or write into its folder.
-      if (sessionPolicy(id) === 'live') delete body.alwaysAllow;
+      if (policy === 'live') delete body.alwaysAllow;
       // `alwaysAllow` (the permission "always allow this tool" toggle)
       // rides along on the same decision object session.js's resolveApproval
       // already receives - stripped back off before it's ever handed to the

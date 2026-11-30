@@ -56,9 +56,8 @@ function recordingStartSession(calls, decisions = []) {
 
 const policyOf = (policies) => (id) => policies[id] ?? 'normal';
 
-async function serve(t, { policies, supervisorOwned = new Set() }) {
+async function serve(t, { policies, supervisorOwned = new Set(), sessionPolicy = policyOf(policies) }) {
   const router = createRouter();
-  const sessionPolicy = policyOf(policies);
   registerSessionRoutes(router, { isSupervisorOwned: (id) => supervisorOwned.has(id), sessionPolicy });
   registerSessionActionRoutes(router, { sessionPolicy });
   const server = createServer((req, res) => {
@@ -306,6 +305,17 @@ test('a live approval is allow-once: alwaysAllow is ignored and nothing is persi
   }
   assert.equal(decisions.length, 3);
   for (const d of decisions) assert.equal(d.alwaysAllow, undefined);
+  assert.deepEqual(await readdir(cwd), [], 'no settings file was written');
+});
+
+test('the allow-once strip uses the policy the gate saw', async (t) => {
+  registry._reset();
+  const { row, cwd, decisions } = await makeRow(t);
+  let calls = 0;
+  const api = await serve(t, { policies: {}, sessionPolicy: () => (++calls === 1 ? 'live' : 'normal') });
+  const res = await api(`/api/sessions/${row.id}/approval-decision`, { method: 'POST', token: row.token, body: { requestId: 'r1', decision: 'allow', alwaysAllow: 'project' } });
+  assert.equal(res.status, 200);
+  assert.equal(decisions[0].alwaysAllow, undefined);
   assert.deepEqual(await readdir(cwd), [], 'no settings file was written');
 });
 
