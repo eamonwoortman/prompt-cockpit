@@ -115,6 +115,8 @@ body.view-superagent #superagentView {
 .sa-path { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .sa-folder-item { display: flex; flex-direction: column; gap: 4px; }
 .sa-check { display: flex; gap: 6px; align-items: center; font-size: 12px; cursor: pointer; }
+.sa-start-from { display: flex; gap: 6px; }
+.sa-start-from select { flex: 1; min-width: 0; }
 .sa-note { font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
 .sa-marker {
   padding: 0 6px;
