@@ -19,7 +19,7 @@ import { ARTIFACT_STATE, artifactErrorText, artifactFileName, artifactMimeType, 
 import { createHandoff } from '/superagent-handoff.js';
 import { readyInputLabel, statusLabel, workflowLabel } from '/superagent-format.js';
 import { initPaneResizers } from '/superagent-panes.js';
-import { browseStartPath, editFolders, settingsSummary } from '/superagent-settings.js';
+import { browseStartPath, editFolders, settingsSummary, templateFormValues, templatePayload } from '/superagent-settings.js';
 import { createModePicker } from '/superagent-mode-picker.js';
 import { historyLabel, historyPreset, resolvePreset, templatePreset } from '/superagent-new-job.js';
 
@@ -671,6 +671,7 @@ export function initSuperagentView() {
   document.getElementById('superagentSettingsClose').addEventListener('click', () => settingsModal.close());
   // null until a load succeeds: no edit is posted from an empty or stale list.
   let settingsLoaded = null;
+  let settingsRaw = null;
   let settingsBusy = false;
   // Which rows and inner lists are open, kept across re-renders by folder path.
   const openFolders = new Set();
@@ -684,7 +685,7 @@ export function initSuperagentView() {
     for (const b of settingsBody.querySelectorAll('button')) b.disabled = locked || b.dataset.locked === 'true';
   }
 
-  function itemList(title, items, emptyText, key) {
+  function itemList(title, items, emptyText, key, actions) {
     const box = el('details', 'sa-folder-items');
     box.open = openFolders.has(key);
     box.addEventListener('toggle', () => (box.open ? openFolders.add(key) : openFolders.delete(key)));
@@ -698,6 +699,7 @@ export function initSuperagentView() {
       const li = list.appendChild(el('li', `sa-item sa-item-${item.status}`));
       li.append(el('span', 'sa-item-label', item.label), el('span', 'sa-item-status', ` ${item.status}`));
       if (item.detail) li.append(el('span', null, ` - ${item.detail}`));
+      if (actions) li.append(actions(item));
     }
     return box;
   }
@@ -712,6 +714,28 @@ export function initSuperagentView() {
     b.dataset.locked = String(!enabled);
     b.disabled = !enabled || settingsBusy;
     return b;
+  }
+
+  function settingsTemplates(row, rowIndex, key) {
+    const folderValue = row.fixed ? null : row.resolved;
+    const box = itemList('Templates', row.templates, 'No .md files in its templates/ folder.', `${key}\ntemplates`, (item) => {
+      const tools = el('span', 'sa-item-tools');
+      tools.append(
+        rowButton('Edit', 'Edit this template', item.editable, () => openTemplateEditor(row, rowIndex, item)),
+        rowButton('Delete', 'Delete this template file', Boolean(item.id), () => deleteTemplate(row, folderValue, item)),
+      );
+      return tools;
+    });
+    if (row.canWriteTemplates) {
+      box.append(rowButton('New template', 'Create a template in this folder', true, () => openTemplateEditor(row, rowIndex, null)));
+      box.lastChild.classList.add('sa-template-new');
+    }
+    return box;
+  }
+
+  function applySettings(raw) {
+    settingsRaw = raw;
+    renderSettings(settingsSummary(raw));
   }
 
   function renderSettings(summary) {
@@ -735,13 +759,14 @@ export function initSuperagentView() {
       }
       if (row.resolved && row.title !== row.resolved && !row.title.startsWith(row.resolved)) folder.append(el('div', 'sa-note', `Resolved path: ${row.resolved}`));
       folder.append(itemList('Workflows', row.workflows, 'No .json files in its workflows/ folder.', `${key}\nworkflows`));
+      folder.append(settingsTemplates(row, i, key));
       if (!row.fixed) folder.append(itemList('Prompts', row.prompts, 'No .md files in its prompts/ folder.', `${key}\nprompts`));
       if (row.note) folder.append(el('div', 'sa-error', row.note));
     }
   }
 
   async function loadSettings() {
-    renderSettings(settingsSummary(await getJson('/api/superagent/settings')));
+    applySettings(await getJson('/api/superagent/settings'));
   }
 
   async function openSettings() {
@@ -760,12 +785,86 @@ export function initSuperagentView() {
     }
   }
 
+  // --- Template editor (opened over Settings) ---
+
+  const templateModal = document.getElementById('superagentTemplateModal');
+  const templateError = document.getElementById('superagentTemplateError');
+  const templateFields = {
+    name: document.getElementById('superagentTemplateName'),
+    idea: document.getElementById('superagentTemplateIdea'),
+    title: document.getElementById('superagentTemplateJobTitle'),
+    workflow: document.getElementById('superagentTemplateWorkflow'),
+    mode: document.getElementById('superagentTemplateMode'),
+    inPlace: document.getElementById('superagentTemplateInPlace'),
+    commitTests: document.getElementById('superagentTemplateCommitTests'),
+  };
+  const templateSave = document.getElementById('superagentTemplateSave');
+  let templateTarget = null;
+  document.getElementById('superagentTemplateCancel').addEventListener('click', () => templateModal.close());
+
+  function openTemplateEditor(row, rowIndex, item) {
+    const raw = item ? settingsRaw?.folders?.[rowIndex]?.templates?.find((t) => t.id === item.id && t.file === item.file) : null;
+    templateTarget = { folder: row.fixed ? null : row.resolved, id: item ? item.id : null };
+    document.getElementById('superagentTemplateTitle').textContent = item ? `Edit template: ${item.label}` : 'New template';
+    const values = templateFormValues(raw);
+    const ids = settingsRaw?.workflowIds ?? [];
+    const select = templateFields.workflow;
+    select.textContent = '';
+    const choices = [{ id: '', name: '(not set)' }, ...ids];
+    if (values.workflow && !ids.some((w) => w.id === values.workflow)) choices.push({ id: values.workflow, name: `${values.workflow} (not installed here)` });
+    for (const w of choices) {
+      const option = el('option', null, w.id && w.name !== w.id ? `${w.name} (${w.id})` : w.name);
+      option.value = w.id;
+      select.append(option);
+    }
+    for (const [key, input] of Object.entries(templateFields)) input.value = values[key];
+    showError(templateError, null);
+    templateSave.disabled = false;
+    templateModal.showModal();
+  }
+
+  document.getElementById('superagentTemplateForm').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    if (!templateTarget || templateSave.disabled) return;
+    const values = Object.fromEntries(Object.entries(templateFields).map(([key, input]) => [key, input.value]));
+    const template = templatePayload(values);
+    const { folder, id } = templateTarget;
+    showError(templateError, null);
+    templateSave.disabled = true;
+    try {
+      const result = await postJson(`/api/superagent/templates/${id ? 'update' : 'create'}`, id ? { folder, id, template } : { folder, template });
+      applySettings(result.settings);
+      if (newJobModal.open) loadJobTemplates();
+      templateModal.close();
+    } catch (err) {
+      showError(templateError, err);
+    } finally {
+      templateSave.disabled = false;
+    }
+  });
+
+  async function deleteTemplate(row, folder, item) {
+    if (settingsBusy) return;
+    if (!confirm(`Delete the template "${item.label}"? Its file ${row.templatesDir}/${item.file} is removed.`)) return;
+    showError(settingsError, null);
+    setSettingsBusy(true);
+    try {
+      const result = await postJson('/api/superagent/templates/delete', { folder, id: item.id });
+      applySettings(result.settings);
+      if (newJobModal.open) loadJobTemplates();
+    } catch (err) {
+      showError(settingsError, err);
+    } finally {
+      setSettingsBusy(false);
+    }
+  }
+
   async function saveSettings(userFolders) {
     if (settingsBusy || userFolders === null) return false;
     showError(settingsError, null);
     setSettingsBusy(true);
     try {
-      renderSettings(settingsSummary(await postJson('/api/superagent/settings', { userFolders })));
+      applySettings(await postJson('/api/superagent/settings', { userFolders }));
       // The New job picker lists the folders' workflows: refetch now when
       // the dialog is open with a primary folder, else on its next open.
       workflowFor = null;

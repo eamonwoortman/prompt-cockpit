@@ -450,3 +450,6 @@ body.view-superagent #superagentView {
 .sa-folder-head::before { content: '▸'; color: var(--muted); width: 10px; flex-shrink: 0; }
 .sa-folder[open] > .sa-folder-head::before { content: '▾'; }
 .sa-folder-btn:disabled { opacity: 0.35; cursor: default; }
+.sa-item-tools { display: inline-flex; gap: 4px; margin-left: 8px; }
+.sa-item-tools .sa-folder-btn { font-size: 11px; line-height: 16px; }
+.sa-template-new { margin: 4px 0 4px 12px; }
