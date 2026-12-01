@@ -29,13 +29,13 @@ const BAD_REQUEST = new Set([
   'ERR_INVALID_CONFIG', 'ERR_NO_TEMPLATE', 'ERR_PATH_TOO_LONG', 'ERR_PHASE_KIND_UNSUPPORTED', 'ERR_MODE_UNSUPPORTED',
   'ERR_UNKNOWN_WORKFLOW', 'ERR_INVALID_WORKFLOW', 'ERR_INVALID_REQUEST', 'ERR_INVALID_BRANCH',
   'ERR_FOLDER_DIRTY', 'ERR_FOLDER_BUSY_GIT', 'ERR_FOLDER_ON_JOB_BRANCH', 'ERR_FOLDER_CHANGED',
-  'ERR_FEEDBACK_UNSUPPORTED', 'ERR_INVALID_FOLDER',
+  'ERR_FEEDBACK_UNSUPPORTED', 'ERR_INVALID_FOLDER', 'ERR_INVALID_TEMPLATE',
 ]);
 
 function statusFor(err) {
   if (err?.code === 'ERR_SUPERAGENT_UNAVAILABLE') return err.status;
-  if (err?.code === 'ERR_UNKNOWN_JOB' || err?.code === 'ERR_UNKNOWN_ATTEMPT' || err?.code === 'ERR_UNKNOWN_SELECTION' || err?.code === 'ERR_ARTIFACT_MISSING' || err?.code === 'ERR_TRANSCRIPT_MISSING') return 404;
-  if (err?.code === 'ERR_INVALID_STATE' || err?.code === 'ERR_FOLDER_IN_USE' || err?.code === 'ERR_TRANSCRIPT_AMBIGUOUS' || err?.code === 'ERR_NAME_TAKEN') return 409;
+  if (err?.code === 'ERR_UNKNOWN_JOB' || err?.code === 'ERR_UNKNOWN_ATTEMPT' || err?.code === 'ERR_UNKNOWN_SELECTION' || err?.code === 'ERR_ARTIFACT_MISSING' || err?.code === 'ERR_TRANSCRIPT_MISSING' || err?.code === 'ERR_UNKNOWN_TEMPLATE') return 404;
+  if (err?.code === 'ERR_INVALID_STATE' || err?.code === 'ERR_FOLDER_IN_USE' || err?.code === 'ERR_TRANSCRIPT_AMBIGUOUS' || err?.code === 'ERR_NAME_TAKEN' || err?.code === 'ERR_TEMPLATE_EXISTS') return 409;
   if (err?.code === 'ERR_ARTIFACT_GONE') return 410;
   if (BAD_REQUEST.has(err?.code)) return 400;
   return 500;
@@ -89,6 +89,16 @@ async function settled(read) {
   } catch {
     return null;
   }
+}
+
+// Template write bodies carry exactly the keys of their action.
+function templateBodyProblem(body, keys) {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return 'the body must be an object';
+  if (Object.keys(body).sort().join(',') !== [...keys].sort().join(',')) return `the body must be exactly { ${keys.join(', ')} }`;
+  if (body.folder !== null && typeof body.folder !== 'string') return 'folder must be a path or null';
+  if (keys.includes('id') && typeof body.id !== 'string') return 'id must be text';
+  if (keys.includes('template') && (!body.template || typeof body.template !== 'object' || Array.isArray(body.template))) return 'template must be an object';
+  return null;
 }
 
 // The body is exactly { attemptId }, { phase } or { phase, task }, all strings.
@@ -268,6 +278,42 @@ export function registerSuperagentRoutes(router, { host, registry, readArtifactI
       return respondError(res, err);
     }
   });
+
+  router.get('/api/superagent/history', async (req, res) => {
+    try {
+      return respondJson(res, 200, await host.admit((supervisor) => supervisor.promptHistory()));
+    } catch (err) {
+      return respondError(res, err);
+    }
+  });
+
+  router.get('/api/superagent/templates', async (req, res, url) => {
+    const primary = url.searchParams.get('primary');
+    if (primary !== null && !isValidCwd(primary)) return respondJson(res, 400, { error: `not a directory: ${primary}`, code: 'ERR_INVALID_REQUEST' });
+    try {
+      return respondJson(res, 200, await host.admit((supervisor) => supervisor.listJobTemplates(primary)));
+    } catch (err) {
+      return respondError(res, err);
+    }
+  });
+
+  const templateActions = {
+    create: { keys: ['folder', 'template'], run: (s, b) => s.createJobTemplate({ folder: b.folder, template: b.template }) },
+    update: { keys: ['folder', 'id', 'template'], run: (s, b) => s.updateJobTemplate({ folder: b.folder, id: b.id, template: b.template }) },
+    delete: { keys: ['folder', 'id'], run: (s, b) => s.deleteJobTemplate({ folder: b.folder, id: b.id }) },
+  };
+  for (const [action, { keys, run }] of Object.entries(templateActions)) {
+    router.post(`/api/superagent/templates/${action}`, async (req, res) => {
+      const body = await readJsonBody(req);
+      const problem = templateBodyProblem(body, keys);
+      if (problem) return respondJson(res, 400, { error: problem, code: 'ERR_INVALID_REQUEST' });
+      try {
+        return respondJson(res, 200, await host.admit((supervisor) => run(supervisor, body)));
+      } catch (err) {
+        return respondError(res, err);
+      }
+    });
+  }
 
   router.post('/api/superagent/settings', async (req, res) => {
     const body = await readJsonBody(req);
