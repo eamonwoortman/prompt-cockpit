@@ -38,9 +38,13 @@ export async function readJsonChecked(filePath, fallback = {}) {
 }
 
 export async function writeJsonAtomic(filePath, value) {
+  await writeTextAtomic(filePath, JSON.stringify(value, null, 2) + '\n');
+}
+
+// Writes exactly `payload` atomically (tmp + rename), replacing any existing file.
+export async function writeTextAtomic(filePath, payload) {
   await mkdir(path.dirname(filePath), { recursive: true });
   const tmp = `${filePath}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
-  const payload = JSON.stringify(value, null, 2) + '\n';
   try {
     await writeFile(tmp, payload, 'utf-8');
     try {
