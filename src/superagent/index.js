@@ -44,7 +44,7 @@
 // absolute deadline as the in-flight tick. The queue also snapshots each
 // attempt's artifacts into <jobDir>/artifacts (artifacts.js).
 import { createHash, randomUUID } from 'node:crypto';
-import { access, mkdir, readFile, readdir, stat, writeFile } from 'node:fs/promises';
+import { access, mkdir, readFile, readdir, stat, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { createAccounting } from './accounting.js';
 import { artifactStates as readArtifactStates, snapshotDirFor } from './artifacts.js';
@@ -54,7 +54,8 @@ import { currentRound, feedbackEligibility, feedbackShape, roundOf, roundOutputP
 import { MODES, stageAt, workflowModes } from './modes.js';
 import { checkGate, checkInPlace, folderChangedEvent, normaliseTop, provisionInPlace, readPendingChanges, refuseJobBranch } from './inplace.js';
 import { historyEntries } from './history.js';
-import { loadTemplates } from './job-templates.js';
+import { findTemplateFile, isTemplateId, loadTemplates, refuseLinks, serializeTemplate, templateIdFromName, validateTemplate } from './job-templates.js';
+import { writeTextAtomic } from '../json-store.js';
 import { hasTemplate } from './prompts.js';
 import { RESULT_FILE, artifactPaths, attemptDir, ledgerArtifactRoot, parseTasks, primaryRepo } from './results.js';
 import { allowedActions, buildRouterRequest } from './router.js';
@@ -895,6 +896,53 @@ export function createSuperagent({
     return run;
   }
 
+  // Template writes share settingsChain, so the folder list they resolve cannot change under them.
+  async function templateTarget(folder) {
+    if (folder === null) return templatesGlobalDir;
+    const fold = (p) => (platform === 'win32' ? p.toLowerCase() : p);
+    const match = typeof folder === 'string' ? config.userFolders().entries.find((e) => !e.error && fold(e.resolved) === fold(folder)) : null;
+    if (!match) throw fail('ERR_INVALID_REQUEST', `not one of the template folders: ${folder}`);
+    if (!(await isDirectory(match.resolved))) throw fail('ERR_INVALID_REQUEST', `${match.resolved} does not exist`);
+    return path.join(match.resolved, 'templates');
+  }
+
+  async function writeTemplate(op, folder, id, template) {
+    const dir = await templateTarget(folder);
+    let checked = null;
+    if (op !== 'delete') {
+      const result = validateTemplate(template);
+      if (!result.template) throw fail('ERR_INVALID_TEMPLATE', result.errors.map((e) => e.message).join('; '));
+      checked = result.template;
+    }
+    let file;
+    if (op === 'create') {
+      id = templateIdFromName(checked.name);
+      if (await findTemplateFile(dir, id)) throw fail('ERR_TEMPLATE_EXISTS', `a template with the id "${id}" already exists in this folder`);
+      file = `${id}.md`;
+    } else {
+      file = typeof id === 'string' && isTemplateId(id) ? await findTemplateFile(dir, id) : null;
+      if (!file) throw fail('ERR_UNKNOWN_TEMPLATE', `no template "${id}" in this folder`);
+      id = file.slice(0, -3);
+    }
+    await refuseLinks(dir, file);
+    if (op === 'delete') {
+      await unlink(path.join(dir, file));
+    } else {
+      await mkdir(dir, { recursive: true });
+      await writeTextAtomic(path.join(dir, file), serializeTemplate(checked));
+    }
+    return { id, settings: await settings() };
+  }
+
+  function queueTemplateWrite(op, folder, id, template) {
+    const run = settingsChain.then(() => writeTemplate(op, folder, id, template));
+    settingsChain = run.catch(() => {});
+    return run;
+  }
+  const createJobTemplate = ({ folder, template }) => queueTemplateWrite('create', folder, null, template);
+  const updateJobTemplate = ({ folder, id, template }) => queueTemplateWrite('update', folder, id, template);
+  const deleteJobTemplate = ({ folder, id }) => queueTemplateWrite('delete', folder, id);
+
   async function applyUserFolders(list) {
     if (list === null) {
       await config.setUserFolders(null);
@@ -1531,5 +1579,5 @@ export function createSuperagent({
     return listOrphanWorktrees({ git, repos, knownBranches });
   }
 
-  return { start, stop, dispose, ownsSession: runner.ownsSession, isLiveChat: runner.isLiveChat, tick, drain, createJob, listWorkflows, settings, setUserFolders, promptHistory, listJobTemplates, accept, giveFeedback, answerQuestion, answerCheckpoint, handOver, retryJob, renameJob, stopJob, listJobs, getJob, orphanWorktrees, usageForJob, transcriptFor, artifactStates, jobDir: store.jobDir };
+  return { start, stop, dispose, ownsSession: runner.ownsSession, isLiveChat: runner.isLiveChat, tick, drain, createJob, listWorkflows, settings, setUserFolders, promptHistory, listJobTemplates, createJobTemplate, updateJobTemplate, deleteJobTemplate, accept, giveFeedback, answerQuestion, answerCheckpoint, handOver, retryJob, renameJob, stopJob, listJobs, getJob, orphanWorktrees, usageForJob, transcriptFor, artifactStates, jobDir: store.jobDir };
 }
