@@ -54,6 +54,7 @@ import { currentRound, feedbackEligibility, feedbackShape, roundOf, roundOutputP
 import { MODES, stageAt, workflowModes } from './modes.js';
 import { checkGate, checkInPlace, folderChangedEvent, normaliseTop, provisionInPlace, readPendingChanges, refuseJobBranch } from './inplace.js';
 import { historyEntries } from './history.js';
+import { loadTemplates } from './job-templates.js';
 import { hasTemplate } from './prompts.js';
 import { RESULT_FILE, artifactPaths, attemptDir, ledgerArtifactRoot, parseTasks, primaryRepo } from './results.js';
 import { allowedActions, buildRouterRequest } from './router.js';
@@ -207,6 +208,7 @@ export function createSuperagent({
   router = null,
   workflowDirs = { builtin: workflowsDir(), global: path.join(defaultSuperagentRoot(), 'workflows') },
   transcripts = createTranscriptIndex(),
+  templatesGlobalDir = path.join(path.dirname(workflowDirs.global), 'templates'),
 }) {
   const runner = createRunner({ registry, store, git, now, idImpl, logImpl, beforeSession: inPlaceGate });
   const accounting = createAccounting({ store, transcripts, isLive: (sessionId) => sessionId != null && registry.get(sessionId) != null, now, logImpl });
@@ -841,6 +843,16 @@ export function createSuperagent({
     return { prompts, note };
   }
 
+  function loadTemplateList(projectDir, entries) {
+    return loadTemplates({ globalDir: templatesGlobalDir, userFolders: entries, projectDir, platform });
+  }
+
+  // Winning templates only, for the New job picker.
+  async function listJobTemplates(primaryPath) {
+    const { templates } = await loadTemplateList(primaryPath == null ? null : path.resolve(primaryPath), config.userFolders().entries);
+    return { templates: templates.map(({ id, name, source, folder, valid, errors, template }) => ({ id, name, source, folder, valid, errors, template })) };
+  }
+
   async function settings() {
     const r = config.userFolders();
     const { workflows, shadowed } = await loadWorkflowList(null, config.raw(), r.entries);
@@ -850,19 +862,29 @@ export function createSuperagent({
       ...shadowed.filter((w) => w.source === source && w.folder === folder).map((w) => workflowItem(w, shadowOf(w))),
     ];
     const userPromptsDirs = validFolders(r.entries).map((f) => path.join(f, 'prompts'));
+    const tpl = await loadTemplateList(null, r.entries);
+    const templateShadowOf = (t) => t.shadowedBy.folder ?? (t.shadowedBy.source === 'global' ? templatesGlobalDir : t.shadowedBy.source);
+    const templateItem = ({ id, file, name, valid, errors, template }, shadowedBy = null) => ({
+      id, file: path.basename(file), name, status: shadowedBy ? 'shadowed' : valid ? 'used' : 'invalid', shadowedBy, errors, template,
+    });
+    const templatesFor = (source, folder) => [
+      ...tpl.templates.filter((t) => t.source === source && t.folder === folder).map((t) => templateItem(t)),
+      ...tpl.shadowed.filter((t) => t.source === source && t.folder === folder).map((t) => templateItem(t, templateShadowOf(t))),
+    ];
     const folders = [];
     for (const entry of r.entries) {
       const base = { index: entry.index, configured: entry.raw, resolved: entry.resolved, error: entry.error, fixed: false };
       if (entry.error) {
-        folders.push({ ...base, exists: false, workflows: [], prompts: [], note: null });
+        folders.push({ ...base, exists: false, workflows: [], prompts: [], templates: [], templatesDir: null, note: null });
         continue;
       }
       const { prompts, note } = await promptItems(entry.resolved, userPromptsDirs);
-      folders.push({ ...base, exists: await isDirectory(entry.resolved), workflows: itemsFor('user', entry.resolved), prompts, note });
+      folders.push({ ...base, exists: await isDirectory(entry.resolved), workflows: itemsFor('user', entry.resolved), prompts, templates: templatesFor('user', entry.resolved), templatesDir: path.join(entry.resolved, 'templates'), note });
     }
     const globalWorkflows = itemsFor('global', null);
-    folders.push({ index: null, configured: null, resolved: workflowDirs.global, error: null, fixed: true, exists: await isDirectory(workflowDirs.global), workflows: globalWorkflows, prompts: [], note: null });
-    return { isDefault: r.isDefault, default: r.default, error: r.error, folders };
+    folders.push({ index: null, configured: null, resolved: workflowDirs.global, error: null, fixed: true, exists: await isDirectory(workflowDirs.global), workflows: globalWorkflows, prompts: [], templates: templatesFor('global', null), templatesDir: templatesGlobalDir, note: null });
+    const workflowIds = workflows.filter((w) => w.valid).map((w) => ({ id: w.id, name: w.name }));
+    return { isDefault: r.isDefault, default: r.default, error: r.error, folders, workflowIds };
   }
 
   // One chain, so a POST's plan, folder creation and write finish before the next one plans.
@@ -884,7 +906,7 @@ export function createSuperagent({
       let current = entry.resolved;
       try {
         await mkdir(current, { recursive: true });
-        for (const sub of ['workflows', 'prompts']) {
+        for (const sub of ['workflows', 'prompts', 'templates']) {
           current = path.join(entry.resolved, sub);
           await mkdir(current, { recursive: true });
         }
@@ -1509,5 +1531,5 @@ export function createSuperagent({
     return listOrphanWorktrees({ git, repos, knownBranches });
   }
 
-  return { start, stop, dispose, ownsSession: runner.ownsSession, isLiveChat: runner.isLiveChat, tick, drain, createJob, listWorkflows, settings, setUserFolders, promptHistory, accept, giveFeedback, answerQuestion, answerCheckpoint, handOver, retryJob, renameJob, stopJob, listJobs, getJob, orphanWorktrees, usageForJob, transcriptFor, artifactStates, jobDir: store.jobDir };
+  return { start, stop, dispose, ownsSession: runner.ownsSession, isLiveChat: runner.isLiveChat, tick, drain, createJob, listWorkflows, settings, setUserFolders, promptHistory, listJobTemplates, accept, giveFeedback, answerQuestion, answerCheckpoint, handOver, retryJob, renameJob, stopJob, listJobs, getJob, orphanWorktrees, usageForJob, transcriptFor, artifactStates, jobDir: store.jobDir };
 }
