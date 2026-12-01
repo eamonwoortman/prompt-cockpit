@@ -21,6 +21,7 @@ import { readyInputLabel, statusLabel, workflowLabel } from '/superagent-format.
 import { initPaneResizers } from '/superagent-panes.js';
 import { browseStartPath, editFolders, settingsSummary } from '/superagent-settings.js';
 import { createModePicker } from '/superagent-mode-picker.js';
+import { historyLabel, historyPreset, resolvePreset, templatePreset } from '/superagent-new-job.js';
 
 const POLL_MS = 5_000;
 const ANSWER_MAX_CHARS = 4000;
@@ -161,6 +162,7 @@ export function initSuperagentView() {
     picker.measure();
     ideaInput.focus();
     loadWorkflows();
+    loadHistory();
   }));
   newJobBtn.title = 'Create a new superagent job';
   const settingsBtn = left.appendChild(button('Settings', '', () => openSettings()));
@@ -219,6 +221,10 @@ export function initSuperagentView() {
   commitTestsInput.type = 'checkbox';
   commitTestsLabel.append(commitTestsInput, el('span', null, 'Commit tests'));
   primaryInput.addEventListener('change', () => loadWorkflows());
+  // Once a pick or the user set Commit tests, the payload names it, so an Off
+  // reaches the server instead of falling back to the config default.
+  let commitTestsSet = false;
+  commitTestsInput.addEventListener('change', () => { commitTestsSet = true; });
 
   function renderExtraFolders() {
     extraList.textContent = '';
@@ -250,6 +256,10 @@ export function initSuperagentView() {
   let workflowTicket = 0;
   let workflowStatus = 'idle';
   let workflowChoice = '';
+  let workflowEntries = [];
+  // The { workflow, mode } half of a Recent or Template pick, applied by the
+  // next workflow list that is ready (or failed) for the folder.
+  let pendingPreset = null;
 
   function placeholderOption(text) {
     const option = el('option', null, text);
@@ -263,6 +273,7 @@ export function initSuperagentView() {
     workflowSelect.append(placeholderOption(text));
     workflowSelect.disabled = true;
     workflowSelect.required = false;
+    workflowEntries = [];
     workflowHint.textContent = '';
     workflowNotes.textContent = '';
     picker.setSemiAllowed(true);
@@ -308,10 +319,26 @@ export function initSuperagentView() {
       for (const w of invalid) list.append(el('li', null, `Invalid: ${w.name} (${w.source}) - ${firstError(w)}`));
     }
     describeWorkflow(entries);
+    workflowEntries = entries;
     workflowSelect.onchange = () => {
       workflowChoice = workflowSelect.value;
       describeWorkflow(entries);
     };
+    applyPendingPreset(entries, false);
+  }
+
+  function applyPendingPreset(entries, failed) {
+    const pending = pendingPreset;
+    if (!pending) return;
+    pendingPreset = null;
+    const result = resolvePreset(pending, entries, workflowSelect.value, { failed });
+    if (result.workflow) {
+      workflowSelect.value = result.workflow;
+      workflowChoice = result.workflow;
+      describeWorkflow(entries);
+    }
+    if (result.mode) picker.setValue(result.mode);
+    for (const note of result.notes) pickNotes.append(el('div', 'sa-note', note));
   }
 
   async function loadWorkflows() {
@@ -319,6 +346,7 @@ export function initSuperagentView() {
     if (primary === workflowFor) return;
     workflowFor = primary;
     const ticket = ++workflowTicket;
+    loadJobTemplates();
     if (!primary) {
       showWorkflowPlaceholder('Choose a primary folder first', 'idle');
       return;
@@ -332,6 +360,7 @@ export function initSuperagentView() {
       workflowFor = null;
       showWorkflowPlaceholder('No workflows listed', 'failed');
       workflowNotes.append(el('div', 'sa-error', errorText(err)));
+      applyPendingPreset([], true);
     }
   }
   showWorkflowPlaceholder('Choose a primary folder first', 'idle');
@@ -348,6 +377,127 @@ export function initSuperagentView() {
     return workflowSelect.value ? null : 'Choose a workflow.';
   }
 
+  // --- Start from: Recent ideas (past jobs) and Templates ---
+
+  const recentSelect = el('select');
+  const templateSelect = el('select');
+  const pickNotes = el('div');
+  let historyList = [];
+  let templateList = [];
+  let templateTicket = 0;
+
+  function fillSelect(select, placeholder, options, emptyText, emptyTitle) {
+    select.textContent = '';
+    select.append(placeholderOption(placeholder));
+    if (!options.length) {
+      const none = el('option', null, emptyText);
+      none.value = '';
+      none.disabled = true;
+      if (emptyTitle) none.title = emptyTitle;
+      select.append(none);
+    }
+    for (const o of options) {
+      const option = el('option', null, o.label);
+      option.value = String(o.value);
+      option.title = o.title ?? '';
+      option.disabled = Boolean(o.disabled);
+      select.append(option);
+    }
+    select.value = '';
+  }
+
+  async function loadHistory() {
+    try {
+      historyList = (await getJson('/api/superagent/history')).entries ?? [];
+      fillSelect(recentSelect, 'Recent ideas…', historyList.map((entry, value) => {
+        const { label, tooltip } = historyLabel(entry);
+        return { value, label, title: tooltip };
+      }), 'No recent jobs');
+    } catch (err) {
+      historyList = [];
+      fillSelect(recentSelect, 'Recent ideas…', [], 'Recent ideas could not be loaded');
+      pickNotes.textContent = '';
+      pickNotes.append(el('div', 'sa-error', errorText(err)));
+    }
+  }
+
+  async function loadJobTemplates() {
+    const ticket = ++templateTicket;
+    const primary = primaryInput.value.trim();
+    try {
+      const listing = await getJson(`/api/superagent/templates${primary ? `?primary=${encodeURIComponent(primary)}` : ''}`);
+      if (ticket !== templateTicket) return;
+      templateList = listing.templates ?? [];
+      fillSelect(templateSelect, 'Template…', templateList.map((t, value) => ({
+        value,
+        label: `${t.name} (${t.source})`,
+        title: t.valid ? '' : firstError(t),
+        disabled: !t.valid || !t.template,
+      })), 'No templates', 'Templates are made in Settings.');
+    } catch (err) {
+      if (ticket !== templateTicket) return;
+      templateList = [];
+      fillSelect(templateSelect, 'Template…', [], 'Templates could not be loaded');
+      templateSelect.options[1].title = errorText(err);
+    }
+  }
+
+  const FIRST_PLACEHOLDER = /\{\{[A-Za-z0-9_-]+\}\}/;
+
+  function applyPreset(preset) {
+    const f = preset.fields;
+    pickNotes.textContent = '';
+    if (f.idea !== undefined) ideaInput.value = f.idea;
+    if (f.title !== undefined) titleInput.value = f.title;
+    if (f.primary !== undefined) primaryInput.value = f.primary;
+    if (f.primaryInPlace !== undefined) {
+      primaryInPlace.input.checked = f.primaryInPlace;
+      primaryInPlace.sync();
+    }
+    if (f.additional) {
+      extraFolders.length = 0;
+      extraFolders.push(...f.additional.map((a) => ({ path: a.path, inPlace: a.inPlace })));
+      renderExtraFolders();
+    }
+    if (f.commitTests !== undefined) {
+      commitTestsInput.checked = f.commitTests;
+      commitTestsSet = true;
+    }
+    pendingPreset = preset.pending;
+    for (const note of preset.notes) pickNotes.append(el('div', 'sa-note', note));
+    if (f.primary !== undefined) loadWorkflows();
+    if (workflowStatus === 'ready' && workflowFor === primaryInput.value.trim()) applyPendingPreset(workflowEntries, false);
+    if (preset.selectFirstPlaceholder) {
+      const match = FIRST_PLACEHOLDER.exec(ideaInput.value);
+      if (match) {
+        ideaInput.focus();
+        ideaInput.setSelectionRange(match.index, match.index + match[0].length);
+      }
+    }
+  }
+
+  function startFrom(what, build) {
+    if (ideaInput.value.trim() && !confirm(`Replace the idea and the fields this ${what} sets?`)) return;
+    applyPreset(build());
+  }
+
+  recentSelect.addEventListener('change', () => {
+    const entry = recentSelect.value === '' ? null : historyList[Number(recentSelect.value)];
+    recentSelect.value = '';
+    if (entry) startFrom('recent job', () => historyPreset(entry));
+  });
+  templateSelect.addEventListener('change', () => {
+    const t = templateSelect.value === '' ? null : templateList[Number(templateSelect.value)];
+    templateSelect.value = '';
+    if (t?.template) startFrom('template', () => templatePreset(t.template));
+  });
+  const startFromRow = el('div', 'sa-start-from');
+  startFromRow.append(recentSelect, templateSelect);
+  fillSelect(recentSelect, 'Recent ideas…', [], 'No recent jobs');
+  fillSelect(templateSelect, 'Template…', [], 'No templates', 'Templates are made in Settings.');
+  const startFromField = el('div', 'sa-field');
+  startFromField.append(el('span', 'sa-field-label', 'Start from'), startFromRow, pickNotes);
+
   function resetForm() {
     form.reset();
     primaryInPlace.sync();
@@ -358,6 +508,11 @@ export function initSuperagentView() {
     workflowChoice = '';
     showWorkflowPlaceholder('Choose a primary folder first', 'idle');
     picker.setValue('automatic');
+    pendingPreset = null;
+    commitTestsSet = false;
+    recentSelect.value = '';
+    templateSelect.value = '';
+    pickNotes.textContent = '';
   }
 
   // A <div>, not field()'s <label>: the picker holds labels of its own.
@@ -365,6 +520,7 @@ export function initSuperagentView() {
   modeField.append(el('span', 'sa-field-label', 'Mode'), picker.element);
   formBody.append(
     modeField,
+    startFromField,
     field('Idea', ideaInput),
     field('Title', titleInput),
     field('Primary folder', primaryRow),
@@ -398,12 +554,13 @@ export function initSuperagentView() {
       inPlace: [...(primaryInPlace.input.checked ? [primaryRepo] : []), ...extraFolders.filter((f) => f.inPlace).map((f) => f.path)],
       workflow: workflowSelect.value,
       mode: picker.value(),
-      ...(commitTestsInput.checked && { commitTests: true }),
+      ...(commitTestsSet ? { commitTests: commitTestsInput.checked } : commitTestsInput.checked && { commitTests: true }),
     };
     try {
       const job = await postJson('/api/superagent/jobs', payload);
       resetForm();
       newJobModal.close();
+      loadHistory();
       select(job.jobId);
     } catch (err) {
       formError.textContent = errorText(err);
@@ -613,6 +770,7 @@ export function initSuperagentView() {
       // the dialog is open with a primary folder, else on its next open.
       workflowFor = null;
       if (newJobModal.open && primaryInput.value.trim()) loadWorkflows();
+      if (newJobModal.open) loadJobTemplates();
       return true;
     } catch (err) {
       showError(settingsError, err);
