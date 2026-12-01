@@ -53,6 +53,7 @@ import { FIXTURES, STAND_IN_ROLE, defaultSuperagentRoot, resolveEngineModel, tem
 import { currentRound, feedbackEligibility, feedbackShape, roundOf, roundOutputPaths } from './feedback.js';
 import { MODES, stageAt, workflowModes } from './modes.js';
 import { checkGate, checkInPlace, folderChangedEvent, normaliseTop, provisionInPlace, readPendingChanges, refuseJobBranch } from './inplace.js';
+import { historyEntries } from './history.js';
 import { hasTemplate } from './prompts.js';
 import { RESULT_FILE, artifactPaths, attemptDir, ledgerArtifactRoot, parseTasks, primaryRepo } from './results.js';
 import { allowedActions, buildRouterRequest } from './router.js';
@@ -1454,6 +1455,23 @@ export function createSuperagent({
     return [...jobs, ...corrupt.values()].map((j) => structuredClone(j));
   }
 
+  // Recent ideas with the folders each job used; additional folders config adds on every create are dropped.
+  async function promptHistory() {
+    const fold = (p) => (platform === 'win32' ? path.resolve(p).toLowerCase() : path.resolve(p));
+    const entries = historyEntries(listJobs());
+    const out = [];
+    for (const entry of entries) {
+      const added = entry.primary.path ? new Set(config.resolve(path.resolve(entry.primary.path)).additionalRepos.map(fold)) : new Set();
+      const withExists = async (f) => ({ ...f, exists: f.path ? await isDirectory(f.path) : false });
+      out.push({
+        ...entry,
+        primary: await withExists(entry.primary),
+        additional: await Promise.all(entry.additional.filter((f) => !f.path || !added.has(fold(f.path))).map(withExists)),
+      });
+    }
+    return { entries: out };
+  }
+
   // A corrupt job has no attempts to account.
   function jobForRead(jobId) {
     if (corrupt.has(jobId)) return { jobId, attempts: [] };
@@ -1491,5 +1509,5 @@ export function createSuperagent({
     return listOrphanWorktrees({ git, repos, knownBranches });
   }
 
-  return { start, stop, dispose, ownsSession: runner.ownsSession, isLiveChat: runner.isLiveChat, tick, drain, createJob, listWorkflows, settings, setUserFolders, accept, giveFeedback, answerQuestion, answerCheckpoint, handOver, retryJob, renameJob, stopJob, listJobs, getJob, orphanWorktrees, usageForJob, transcriptFor, artifactStates, jobDir: store.jobDir };
+  return { start, stop, dispose, ownsSession: runner.ownsSession, isLiveChat: runner.isLiveChat, tick, drain, createJob, listWorkflows, settings, setUserFolders, promptHistory, accept, giveFeedback, answerQuestion, answerCheckpoint, handOver, retryJob, renameJob, stopJob, listJobs, getJob, orphanWorktrees, usageForJob, transcriptFor, artifactStates, jobDir: store.jobDir };
 }
