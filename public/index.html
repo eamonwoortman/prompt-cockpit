@@ -269,7 +269,7 @@
       <header class="modal-header"><strong id="superagentSettingsTitle">Superagent settings</strong></header>
       <div class="modal-body sa-form">
         <span class="sa-field-label">Workflows and prompts folders</span>
-        <div class="sa-note">Workflows go in <code>workflows/</code> and role prompts in <code>prompts/</code> inside each folder. The first folder wins when two folders have the same workflow or prompt. Project overrides in <code>&lt;project&gt;/.superpowers/superagent/</code> beat every folder listed here. Jobs already created keep the folders they started with.</div>
+        <div class="sa-note">Workflows go in <code>workflows/</code>, role prompts in <code>prompts/</code> and job templates in <code>templates/</code> inside each folder. The first folder wins when two folders have the same workflow or prompt. Project overrides in <code>&lt;project&gt;/.superpowers/superagent/</code> beat every folder listed here. Jobs already created keep the folders they started with.</div>
         <div id="superagentSettingsBody" class="sa-folders"></div>
         <div class="sa-folder-add">
           <input type="text" id="superagentSettingsAddInput" placeholder="Add a folder: an absolute path or ~/…" autocomplete="off" aria-label="Folder to add">
@@ -280,6 +280,47 @@
       </div>
       <footer>
         <button type="button" id="superagentSettingsClose" class="btn" title="Close the settings">Close</button>
+      </footer>
+    </form>
+  </dialog>
+
+  <dialog id="superagentTemplateModal" class="modal" aria-labelledby="superagentTemplateTitle">
+    <form class="modal-box" id="superagentTemplateForm">
+      <header class="modal-header"><strong id="superagentTemplateTitle">New template</strong></header>
+      <div class="modal-body sa-form">
+        <label class="sa-field-label" for="superagentTemplateName">Name</label>
+        <input type="text" id="superagentTemplateName" maxlength="100" required autocomplete="off">
+        <label class="sa-field-label" for="superagentTemplateIdea">Idea</label>
+        <textarea id="superagentTemplateIdea" rows="6" required></textarea>
+        <label class="sa-field-label" for="superagentTemplateJobTitle">Title</label>
+        <input type="text" id="superagentTemplateJobTitle" maxlength="200" autocomplete="off">
+        <label class="sa-field-label" for="superagentTemplateWorkflow">Workflow</label>
+        <select id="superagentTemplateWorkflow"></select>
+        <label class="sa-field-label" for="superagentTemplateMode">Mode</label>
+        <select id="superagentTemplateMode">
+          <option value="">(not set)</option>
+          <option value="automatic">Automatic</option>
+          <option value="semi-automatic">Semi-Automatic</option>
+          <option value="guided">Guided</option>
+        </select>
+        <label class="sa-field-label" for="superagentTemplateInPlace">In place</label>
+        <select id="superagentTemplateInPlace">
+          <option value="">(not set)</option>
+          <option value="true">On</option>
+          <option value="false">Off</option>
+        </select>
+        <label class="sa-field-label" for="superagentTemplateCommitTests">Commit tests</label>
+        <select id="superagentTemplateCommitTests">
+          <option value="">(not set)</option>
+          <option value="true">On</option>
+          <option value="false">Off</option>
+        </select>
+        <div class="sa-note">{{name}} and {{name:default}} are filled in when the template is picked. In place applies to the primary folder only.</div>
+        <div id="superagentTemplateError" class="sa-error" hidden></div>
+      </div>
+      <footer>
+        <button type="button" id="superagentTemplateCancel" class="btn" title="Close without saving">Cancel</button>
+        <button type="submit" id="superagentTemplateSave" class="btn btn-primary" title="Save the template">Save</button>
       </footer>
     </form>
   </dialog>
