@@ -1,6 +1,8 @@
 // Job templates: named presets for the New job dialog, one Markdown file each.
 // "Job templates", not "templates": workflows.js already uses templatesDir(),
 // hasTemplate and ERR_NO_TEMPLATE for role prompts.
+import fs from 'node:fs/promises';
+import path from 'node:path';
 import { PHASE_ID } from './config.js';
 import { MODES } from './modes.js';
 
@@ -170,4 +172,113 @@ export function serializeTemplate(template) {
   const needsBlock = front.length > 0 || idea.split('\n', 1)[0].replace(/\r$/, '') === '---';
   const head = needsBlock ? `---\n${front.length ? front.join('\n') + '\n' : ''}---\n` : '';
   return `${head}${idea}\n`;
+}
+
+const missingDir = (err) => err.code === 'ENOENT' || err.code === 'ENOTDIR';
+
+export async function templateFiles(dir, fsImpl = fs) {
+  let dirents;
+  try {
+    dirents = await fsImpl.readdir(dir, { withFileTypes: true });
+  } catch (err) {
+    if (missingDir(err)) return [];
+    throw err;
+  }
+  return dirents.filter((d) => d.isFile() && d.name.endsWith('.md')).map((d) => d.name).sort();
+}
+
+export async function findTemplateFile(dir, id, fsImpl = fs) {
+  const wanted = `${id}.md`.toLowerCase();
+  const names = await templateFiles(dir, fsImpl);
+  return names.find((n) => n.toLowerCase() === wanted) ?? null;
+}
+
+const lstatOrNull = async (p, fsImpl) => {
+  try {
+    return await fsImpl.lstat(p);
+  } catch (err) {
+    if (missingDir(err)) return null;
+    throw err;
+  }
+};
+
+export async function refuseLinks(dir, file, fsImpl = fs) {
+  const target = path.join(dir, file);
+  for (const p of [dir, target]) {
+    if ((await lstatOrNull(p, fsImpl))?.isSymbolicLink()) {
+      const err = new Error(`${p} is a link; templates are not written through links`);
+      err.code = 'ERR_INVALID_REQUEST';
+      throw err;
+    }
+  }
+}
+
+async function readLayer(layer, fsImpl) {
+  if (layer.entry?.error) return [];
+  if (!layer.dir) return [];
+  let names;
+  try {
+    names = await templateFiles(layer.dir, fsImpl);
+  } catch (err) {
+    return [{ file: layer.dir, id: null, name: layer.dir, template: null, errors: [{ path: '', message: `the templates folder could not be read: ${err.message}` }] }];
+  }
+  const out = [];
+  for (const fileName of names) {
+    const file = path.join(layer.dir, fileName);
+    const base = fileName.slice(0, -3);
+    const id = isTemplateId(base) ? base : null;
+    let parsed;
+    try {
+      parsed = parseTemplate(await fsImpl.readFile(file, 'utf8'));
+    } catch (err) {
+      parsed = { template: null, errors: [{ path: '', message: `could not be read: ${err.message}` }] };
+    }
+    const errors = id === null ? [{ path: 'id', message: `"${base}" is not a usable template id` }, ...parsed.errors] : parsed.errors;
+    const template = parsed.template && id !== null ? { ...parsed.template, name: parsed.template.name ?? id } : parsed.template;
+    out.push({ file, id, name: template?.name ?? id ?? fileName, template, errors });
+  }
+  return out;
+}
+
+export async function loadTemplates({ globalDir, userFolders = [], projectDir = null, fsImpl = fs, platform = process.platform } = {}) {
+  void platform;
+  const layers = [
+    { source: 'project', folder: null, dir: projectDir && path.join(projectDir, '.superpowers', 'superagent', 'templates'), where: 'the project templates' },
+    ...userFolders.map((entry) => ({
+      source: 'user', entry, folder: entry.error ? null : entry.resolved,
+      dir: entry.error ? null : path.join(entry.resolved, 'templates'),
+      where: `the templates of ${entry.resolved}`,
+    })),
+    { source: 'global', folder: null, dir: globalDir, where: 'the global templates' },
+  ];
+  const all = [];
+  for (let rank = 0; rank < layers.length; rank++) {
+    const layer = layers[rank];
+    for (const raw of await readLayer(layer, fsImpl)) {
+      all.push({ rank, layer, e: { id: raw.id, name: raw.name, source: layer.source, folder: layer.folder, file: raw.file, valid: raw.errors.length === 0, errors: raw.errors, template: raw.template } });
+    }
+  }
+
+  const key = (e) => e.id.toLowerCase();
+  const winner = new Map();
+  const count = new Map();
+  for (const { e, rank } of all) {
+    if (e.id === null) continue;
+    if (!winner.has(key(e)) || winner.get(key(e)).rank > rank) winner.set(key(e), { rank, source: e.source, folder: e.folder });
+    const k = `${rank}\n${key(e)}`;
+    count.set(k, (count.get(k) ?? 0) + 1);
+  }
+  for (const { e, rank, layer } of all) {
+    if (e.id === null || count.get(`${rank}\n${key(e)}`) <= 1) continue;
+    e.errors = [{ path: 'id', message: `duplicate id "${e.id}" in ${layer.where}` }, ...e.errors];
+    e.valid = false;
+  }
+  const templates = [];
+  const shadowed = [];
+  for (const { e, rank } of all) {
+    const won = e.id === null ? null : winner.get(key(e));
+    if (won && won.rank !== rank) shadowed.push({ ...e, shadowedBy: { source: won.source, folder: won.folder } });
+    else templates.push(e);
+  }
+  return { templates, shadowed };
 }
