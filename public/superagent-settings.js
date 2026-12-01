@@ -19,8 +19,17 @@ function promptDetail(p) {
   return `Used for the ${p.role} role`;
 }
 
+function templateDetail(t) {
+  if (t.status === 'shadowed') return `Shadowed by ${t.shadowedBy}`;
+  if (t.status === 'invalid') return firstError(t);
+  const idea = String(t.template?.idea ?? '').replace(/\s+/g, ' ').trim();
+  return idea.length > 80 ? `${idea.slice(0, 80)}...` : idea;
+}
+
+const globalRoot = (resolved) => String(resolved ?? '').replace(/[\\/]+[^\\/]*[\\/]*$/, '');
+
 function rowTitle(folder, isDefault) {
-  if (folder.fixed) return `${folder.resolved} (global, workflows only)`;
+  if (folder.fixed) return `${globalRoot(folder.resolved)} (global)`;
   const text = typeof folder.configured === 'string' ? folder.configured : JSON.stringify(folder.configured ?? folder.resolved);
   return isDefault ? `${folder.resolved} (default)` : text;
 }
@@ -50,7 +59,10 @@ export function settingsSummary(settings) {
       fixed: Boolean(folder.fixed),
       status,
       statusText,
-      note: folder.note ?? null,
+      note: folder.fixed ? [`Workflows: ${folder.resolved}`, folder.templatesDir ? `Templates: ${folder.templatesDir}` : null].filter(Boolean).join('\n') : folder.note ?? null,
+      templatesDir: folder.templatesDir ?? null,
+      canWriteTemplates: folder.fixed ? Boolean(folder.templatesDir) : !folder.error && Boolean(folder.exists) && Boolean(folder.templatesDir),
+      templates: (folder.templates ?? []).map((t) => ({ id: t.id, file: t.file, label: t.name ?? t.file ?? '(unnamed)', status: t.status, detail: templateDetail(t), editable: t.template != null })),
       canRemove: postable || (!folder.fixed && folder.index !== null),
       workflows: (folder.workflows ?? []).map((w) => ({ label: w.name ?? w.id ?? '(unnamed)', status: w.status, detail: workflowDetail(w) })),
       prompts: (folder.prompts ?? []).map((p) => ({ label: p.file, status: p.status, detail: promptDetail(p) })),
@@ -94,4 +106,37 @@ export function editFolders(summary, { add, move, delta, remove } = {}) {
 export function browseStartPath(summary) {
   const usable = (summary?.rows ?? []).filter((r) => !r.fixed && r.resolved && r.status !== 'error');
   return usable.at(-1)?.resolved ?? summary?.defaultPath ?? '';
+}
+
+const TRI = { true: true, false: false };
+
+export function templateFormValues(item) {
+  const t = item?.template ?? {};
+  const tri = (v) => (typeof v === 'boolean' ? String(v) : '');
+  return {
+    name: t.name ?? '',
+    idea: t.idea ?? '',
+    title: t.title ?? '',
+    workflow: t.workflow ?? '',
+    mode: t.mode ?? '',
+    inPlace: tri(t.inPlace),
+    commitTests: tri(t.commitTests),
+  };
+}
+
+export function templatePayload(values) {
+  const v = values ?? {};
+  const out = {};
+  const name = String(v.name ?? '').trim();
+  const idea = String(v.idea ?? '').replace(/\s+$/, '');
+  if (name) out.name = name;
+  if (idea.trim()) out.idea = idea;
+  for (const key of ['title', 'workflow', 'mode']) {
+    const text = String(v[key] ?? '').trim();
+    if (text) out[key] = text;
+  }
+  for (const key of ['inPlace', 'commitTests']) {
+    if (v[key] in TRI) out[key] = TRI[v[key]];
+  }
+  return out;
 }
