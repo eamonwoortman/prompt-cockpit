@@ -13,6 +13,7 @@ import { RESULT_FILE, artifactPaths, attemptDir } from '../src/superagent/result
 import { createWorktree, defaultGit, slugify } from '../src/superagent/worktree.js';
 import { createSuperagent, TICK_MS } from '../src/superagent/index.js';
 import { workflowsDir } from '../src/superagent/workflows.js';
+import { jobDetail } from '../src/superagent/view-model.js';
 
 const quiet = () => {};
 const gitIn = (cwd, ...args) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
@@ -1689,6 +1690,145 @@ test('accept after a crash between the git rename and its event appends branch-r
     assert.deepEqual([renamed.type, renamed.from, renamed.to, done.type], ['branch-renamed', job.branch, 'bugfix/1-x', 'job-accepted']);
     for (const origin of origins) assert.ok(branchExists(origin, 'bugfix/1-x'));
     await h.sa.stop();
+  } finally { registry._reset(); }
+});
+
+// A commit on the job branch in every worktree, and, with `remote`, a bare
+// upstream for each origin's parent branch.
+async function withWork({ h, job, origins }, { remote = true } = {}) {
+  const parent = gitIn(origins[0], 'symbolic-ref', '--short', 'HEAD');
+  const remotes = [];
+  for (const [i, repo] of job.repos.entries()) {
+    await fs.writeFile(path.join(repo.worktree, `work-${repo.id}.txt`), 'work\n');
+    gitIn(repo.worktree, 'add', `work-${repo.id}.txt`);
+    gitIn(repo.worktree, 'commit', '-q', '-m', `work in ${repo.id}`);
+    if (!remote) continue;
+    const bare = path.join(path.dirname(origins[i]), `${path.basename(origins[i])}-remote.git`);
+    gitIn(path.dirname(origins[i]), 'init', '-q', '--bare', bare);
+    gitIn(origins[i], 'remote', 'add', 'origin', bare);
+    gitIn(origins[i], 'push', '-q', '-u', 'origin', parent);
+    remotes.push(bare);
+  }
+  return { parent, remotes };
+}
+
+test('provisioning records each origin branch as the parent; ready-to-try offers the merge', async () => {
+  try {
+    const { h, job, origins } = await readyTwoRepoJob();
+    const parent = gitIn(origins[0], 'symbolic-ref', '--short', 'HEAD');
+    assert.deepEqual(h.events(job.jobId).filter((e) => e.type === 'worktree-created').map((e) => e.parentBranch), [parent, parent]);
+    assert.deepEqual(job.repos.map((r) => r.parentBranch), [parent, parent]);
+    assert.deepEqual(jobDetail(h.sa.getJob(job.jobId)).mergeOffer, { available: true, default: false, repos: [{ repo: 'primary', parent }, { repo: 'lib', parent }], note: null });
+    await h.sa.stop();
+  } finally { registry._reset(); }
+});
+
+test('accept with merge merges into every parent, pushes, then removes the worktrees and the branch', async () => {
+  try {
+    const ready = await readyTwoRepoJob();
+    const { h, job, origins } = ready;
+    const { parent, remotes } = await withWork(ready);
+    const ledger = path.join(job.repos[0].worktree, '.superpowers', 'superagent', job.jobId);
+    await fs.mkdir(ledger, { recursive: true });
+    await fs.writeFile(path.join(ledger, 'note.md'), 'kept\n');
+    const accepted = await h.sa.accept(job.jobId, { needsYouSeq: job.needsYouSeq, branch: 'feature/x', merge: true });
+    assert.equal(accepted.state, 'done');
+    const [renamed, done, pushed] = h.events(job.jobId).slice(-3);
+    assert.deepEqual([renamed.type, done.type, pushed.type], ['branch-renamed', 'job-accepted', 'job-pushed']);
+    assert.deepEqual(done.merged.map((m) => [m.repo, m.parent, m.how]), [['primary', parent, 'fast-forward'], ['lib', parent, 'fast-forward']]);
+    assert.deepEqual(pushed.repos.map((r) => [r.repo, r.pushed, r.worktreeRemoved, r.branchDeleted]), [['primary', true, true, true], ['lib', true, true, true]]);
+    for (const [i, origin] of origins.entries()) {
+      const tip = gitIn(origin, 'rev-parse', `refs/heads/${parent}`);
+      assert.equal(gitIn(origin, 'log', '-1', '--format=%s', tip), `work in ${job.repos[i].id}`);
+      assert.equal(gitIn(remotes[i], 'rev-parse', `refs/heads/${parent}`), tip);
+      assert.equal(branchExists(origin, 'feature/x'), false);
+      assert.equal(existsSync(job.repos[i].worktree), false);
+    }
+    assert.equal(existsSync(path.join(h.worktreesRoot, job.slug)), false);
+    assert.equal(readFileSync(path.join(h.jobsRoot, job.jobId, 'ledger', 'note.md'), 'utf8'), 'kept\n', 'the ledger was archived before the worktree went');
+    const detail = jobDetail(h.sa.getJob(job.jobId));
+    assert.deepEqual(detail.merge.repos.map((r) => [r.repo, r.pushed, r.error]), [['primary', true, null], ['lib', true, null]]);
+    assert.equal(detail.mergeOffer, null);
+    await h.sa.stop();
+  } finally { registry._reset(); }
+});
+
+test('a failed push keeps the job accepted, the merge, the worktrees and the branch', async () => {
+  try {
+    const ready = await readyTwoRepoJob();
+    const { h, job, origins } = ready;
+    const { parent } = await withWork(ready, { remote: false });
+    const accepted = await h.sa.accept(job.jobId, { needsYouSeq: job.needsYouSeq, merge: true });
+    assert.equal(accepted.state, 'done');
+    const pushed = h.events(job.jobId).at(-1);
+    assert.equal(pushed.type, 'job-pushed');
+    for (const r of pushed.repos) {
+      assert.deepEqual([r.pushed, r.worktreeRemoved, r.branchDeleted], [false, false, false]);
+      assert.match(r.error, /has no upstream branch/);
+    }
+    for (const [i, origin] of origins.entries()) {
+      assert.equal(gitIn(origin, 'log', '-1', '--format=%s', parent), `work in ${job.repos[i].id}`);
+      assert.ok(branchExists(origin, job.branch));
+      assert.ok(existsSync(job.repos[i].worktree));
+    }
+    await h.sa.stop();
+  } finally { registry._reset(); }
+});
+
+test('accept with merge refuses a conflict, undoes the repos already merged and stays ready to try', async () => {
+  try {
+    const ready = await readyTwoRepoJob();
+    const { h, job, origins } = ready;
+    const { parent } = await withWork(ready, { remote: false });
+    await fs.writeFile(path.join(origins[1], 'work-lib.txt'), 'theirs\n');
+    gitIn(origins[1], 'add', 'work-lib.txt');
+    gitIn(origins[1], 'commit', '-q', '-m', 'theirs');
+    const before = origins.map((o) => gitIn(o, 'rev-parse', `refs/heads/${parent}`));
+    const lines = lineCount(h, job.jobId);
+    await assert.rejects(h.sa.accept(job.jobId, { needsYouSeq: job.needsYouSeq, merge: true }), (err) => {
+      assert.equal(err.code, 'ERR_MERGE_CONFLICT');
+      assert.match(err.message, /in lib conflicts.*the repos already merged were undone$/);
+      return true;
+    });
+    assert.equal(lineCount(h, job.jobId), lines);
+    assert.deepEqual(origins.map((o) => gitIn(o, 'rev-parse', `refs/heads/${parent}`)), before);
+    assert.deepEqual(origins.map((o) => gitIn(o, 'status', '--porcelain')), ['', '']);
+    assert.equal(h.sa.getJob(job.jobId).reason, 'ready-to-try');
+    await h.sa.stop();
+  } finally { registry._reset(); }
+});
+
+test('accept with merge is refused when a repo recorded no parent, and a bad merge value is refused', async () => {
+  try {
+    const { h, job } = await readyTwoRepoJob();
+    const lines = lineCount(h, job.jobId);
+    await assert.rejects(h.sa.accept(job.jobId, { needsYouSeq: job.needsYouSeq, merge: 'yes' }), { code: 'ERR_INVALID_REQUEST' });
+    const old = path.join(h.jobsRoot, job.jobId, 'events.jsonl');
+    const text = readFileSync(old, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l));
+    await fs.writeFile(old, text.map((e) => JSON.stringify(e.type === 'worktree-created' && e.repo === 'lib' ? { ...e, parentBranch: undefined } : e)).join('\n') + '\n');
+    const h2 = await h.restart();
+    const reloaded = await h2.store.load(job.jobId);
+    assert.match(jobDetail(h2.sa.getJob(job.jobId)).mergeOffer.note, /no parent branch was recorded for lib/);
+    await assert.rejects(h2.sa.accept(job.jobId, { needsYouSeq: reloaded.needsYouSeq, merge: true }), { code: 'ERR_MERGE_UNAVAILABLE' });
+    assert.equal(lineCount(h2, job.jobId), lines);
+    const accepted = await h2.sa.accept(job.jobId, { needsYouSeq: reloaded.needsYouSeq });
+    assert.equal(accepted.state, 'done');
+    await h2.sa.stop();
+  } finally { registry._reset(); }
+});
+
+test('mergeOnAccept is recorded per workflow from config, Feature on by default', async () => {
+  try {
+    const h = await harness({ configJson: (repo) => ({ projects: { [repo]: { pipeline: MILESTONE_1_PIPELINE } } }) });
+    const feature = await h.sa.createJob({ title: 'F', idea: 'f', primaryRepo: h.repo, workflow: 'feature' });
+    assert.equal(h.events(feature.jobId)[0].mergeOnAccept, true);
+    const fixture = await create(h);
+    assert.equal(h.events(fixture.jobId)[0].mergeOnAccept, false);
+    await h.sa.stop();
+    const off = await harness({ configJson: { defaults: { mergeOnAccept: { Feature: false } } } });
+    const featureOff = await off.sa.createJob({ title: 'F', idea: 'f', primaryRepo: off.repo, workflow: 'feature' });
+    assert.equal(off.events(featureOff.jobId)[0].mergeOnAccept, false);
+    await off.sa.stop();
   } finally { registry._reset(); }
 });
 

@@ -574,7 +574,12 @@ test('old event logs derive unchanged: feature job through plan, a retried revie
     ev.phaseCompleted('plan-review', 1),
     { type: 'needs-you', reason: 'ready-to-try', detail: { phase: 'accept' } },
   ]);
-  const { feedbackRound, feedbackRounds, userFolders, checkpoint, checkpointRounds, checkpointNotes, checkpointResponses, ...job } = deriveJob(log);
+  const { feedbackRound, feedbackRounds, userFolders, checkpoint, checkpointRounds, checkpointNotes, checkpointResponses, mergeOnAccept, merge, ...job } = deriveJob(log);
+  assert.deepEqual([mergeOnAccept, merge], [false, null]);
+  job.repos = job.repos.map(({ parentBranch, ...rest }) => {
+    assert.equal(parentBranch, null);
+    return rest;
+  });
   assert.equal(feedbackRound, 0);
   assert.deepEqual(feedbackRounds, []);
   assert.deepEqual(userFolders, []);

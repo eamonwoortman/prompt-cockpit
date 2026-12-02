@@ -307,6 +307,13 @@ export function createAccounting({
     return pumping ?? Promise.resolve();
   }
 
+  // True once every finished attempt's artifacts are snapshotted, so the
+  // job's workspace may go. In memory only: enqueue the job and wait for idle() first.
+  function snapshotsSettled(job) {
+    const writers = writersOf(job);
+    return (job?.attempts ?? []).every((a) => !a.outcome || gatedOut(a) || ownKeys(writers, a).length === 0 || snapshotted.has(attemptKey(job.jobId, a.attemptId)));
+  }
+
   function start() {
     stopped = false;
   }
@@ -376,5 +383,5 @@ export function createAccounting({
     return transcripts.find(job, attempt);
   }
 
-  return { enqueue, idle, start, stop, usageForJob, transcriptFor };
+  return { enqueue, idle, snapshotsSettled, start, stop, usageForJob, transcriptFor };
 }

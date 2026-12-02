@@ -548,9 +548,20 @@ export function createJobPane({ root, onOpenArtifact = () => {}, onInspect = () 
       const item = list.appendChild(el('li', null, `${r.id}: ${detail.finalBranch ?? detail.branch ?? '—'}`));
       if (r.inPlace) item.append(' ', el('span', 'sa-marker', 'in place'));
       item.append(' ', el('span', 'sa-muted', r.origin));
-      if (r.inPlace && FINISHED.has(detail.status)) item.append(el('div', 'sa-note', IN_PLACE_FINISHED));
+      const merged = detail.merge?.repos.find((m) => m.repo === r.id);
+      if (merged) for (const line of mergeLines(merged)) item.append(el('div', 'sa-note', line));
+      else if (r.inPlace && FINISHED.has(detail.status)) item.append(el('div', 'sa-note', IN_PLACE_FINISHED));
     }
     return box;
+  }
+
+  function mergeLines(m) {
+    const how = { 'fast-forward': 'fast-forward', merge: 'merge commit', 'up-to-date': 'it already had every commit' }[m.how] ?? m.how;
+    const lines = [`Merged into ${m.parent} (${how}).`];
+    if (m.pushed === null) lines.push('Pushing…');
+    else if (m.pushed) lines.push(`Pushed ${m.parent}.${m.branchDeleted ? ' Job branch deleted.' : ''}${m.worktreeRemoved ? ' Worktree removed.' : ''}`);
+    else lines.push(`Not pushed: ${m.error}`);
+    return [...lines, ...(m.notes ?? [])];
   }
 
   function build(detail) {

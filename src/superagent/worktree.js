@@ -37,7 +37,7 @@ export function slugify(title, jobId, maxBase = 40) {
 // 'close'): Node releases the pid at exit, and a kill after that could hit a
 // process that reused it. An abort after exit is not an abort of this run.
 export function createGit({ execFileImpl = execFile, killTree = killProcessTree } = {}) {
-  return function git(args, { cwd, signal } = {}) {
+  return function git(args, { cwd, signal, env } = {}) {
     if (signal?.aborted) return Promise.resolve({ code: 1, stdout: '', stderr: 'superagent: git was not started: aborted', aborted: true });
     return new Promise((resolve) => {
       let aborted = false;
@@ -46,7 +46,7 @@ export function createGit({ execFileImpl = execFile, killTree = killProcessTree 
         if (child.exitCode != null || child.signalCode != null) return;
         if (!killTree(child.pid)) child.kill?.('SIGKILL');
       };
-      const child = execFileImpl('git', ['-c', 'core.fsmonitor=false', ...args], { cwd, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024, windowsHide: true }, (err, stdout, stderr) => {
+      const child = execFileImpl('git', ['-c', 'core.fsmonitor=false', ...args], { cwd, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024, windowsHide: true, ...(env && { env: { ...process.env, ...env } }) }, (err, stdout, stderr) => {
         signal?.removeEventListener('abort', onAbort);
         let code = 0;
         if (err) code = typeof err.code === 'number' ? err.code : 1;
@@ -107,7 +107,7 @@ async function isDirectory(p) {
 const FALLBACK_IDENTITY = { 'user.name': 'Superagent', 'user.email': 'superagent@localhost' };
 
 // Only the identity git is missing, so the user's own name and email win.
-async function identityArgs({ git, cwd }) {
+export async function identityArgs({ git, cwd }) {
   const args = [];
   for (const [key, value] of Object.entries(FALLBACK_IDENTITY)) {
     const set = await git(['config', '--get', key], { cwd });
@@ -188,7 +188,8 @@ export async function createWorktree({ git = defaultGit, origin, worktree, branc
       settingsCopy = 'copied';
     }
   }
-  return { worktree, branch, baseSha, settingsCopy };
+  const current = await git(['symbolic-ref', '--quiet', '--short', 'HEAD'], { cwd: origin });
+  return { worktree, branch, baseSha, settingsCopy, parentBranch: current.code === 0 ? current.stdout.trim() : null };
 }
 
 const fold = (p) => (process.platform === 'win32' ? p.toLowerCase() : p);

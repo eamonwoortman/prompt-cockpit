@@ -200,6 +200,7 @@ export function defaultConfig() {
       '**/*.test.*', '**/*.spec.*', '**/*_test.*', '**/*Test.cs', '**/*Tests.cs',
     ],
     branchTemplates: { troubleshooting: 'bugfix/{ticket}-{description}', feature: 'feature/{description}' },
+    mergeOnAccept: { feature: true },
     additionalRepos: [],
   };
 }
@@ -387,6 +388,13 @@ function checkScalars(d, errors) {
       if (!isNonEmptyString(value)) errors.push({ path: keyPath('branchTemplates', key), message: `${keyPath('branchTemplates', key)} must be a non-empty string` });
     }
   }
+  if (!isPlainObject(d.mergeOnAccept)) {
+    errors.push({ path: 'mergeOnAccept', message: 'mergeOnAccept must be an object' });
+  } else {
+    for (const [key, value] of Object.entries(d.mergeOnAccept)) {
+      if (typeof value !== 'boolean') errors.push({ path: keyPath('mergeOnAccept', key), message: `${keyPath('mergeOnAccept', key)} must be a boolean` });
+    }
+  }
   if (!isPlainObject(d.limits)) {
     errors.push({ path: 'limits', message: 'limits must be an object' });
     return;
@@ -458,9 +466,14 @@ export function findProjectEntry(fileConfig, projectPath) {
 }
 
 // Workflow ids compare case-insensitively, so a later layer's `Feature` must replace an earlier `feature`.
+const PER_WORKFLOW_KEYS = ['branchTemplates', 'mergeOnAccept'];
 function lowerTemplateKeys(layer) {
-  if (!isPlainObject(layer) || !isPlainObject(layer.branchTemplates)) return layer;
-  return { ...layer, branchTemplates: Object.fromEntries(Object.entries(layer.branchTemplates).map(([k, v]) => [k.toLowerCase(), v])) };
+  if (!isPlainObject(layer)) return layer;
+  const out = { ...layer };
+  for (const key of PER_WORKFLOW_KEYS) {
+    if (isPlainObject(layer[key])) out[key] = Object.fromEntries(Object.entries(layer[key]).map(([k, v]) => [k.toLowerCase(), v]));
+  }
+  return out;
 }
 
 // `base` is the layer under config.json; a workflow's role models are merged into it first.

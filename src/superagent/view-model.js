@@ -1,6 +1,7 @@
 import { attemptCap, gatedOut, retriedAway, taskStatus } from './sequencer.js';
 import { PHASE_ATTEMPT_KINDS, TASK_ATTEMPT_KINDS, artifactPaths, reviewPaths } from './results.js';
 import { suggestBranch } from './branch-name.js';
+import { mergeOffer } from './merge.js';
 import { stageAt } from './modes.js';
 import { currentRound, feedbackEligibility, feedbackShape, parseRoundKey, roundKey, roundOf, roundOutputPaths, roundTestReportPaths, roundTriagePath } from './feedback.js';
 
@@ -429,6 +430,8 @@ export function jobDetail(job, { isLive = () => false, usageFor = () => null, tr
     branch: job.branch ?? null,
     finalBranch: job.finalBranch ?? null,
     branchSuggestion: job.reason === 'ready-to-try' ? suggestBranch(job) : null,
+    mergeOffer: job.state === 'needs-you' && job.reason === 'ready-to-try' ? mergeOffer(job) : null,
+    merge: job.merge ? structuredClone(job.merge) : null,
     repos: (job.repos ?? []).map((r) => ({ id: r.id, origin: r.origin, worktree: r.worktree ?? null, inPlace: r.inPlace === true })),
     readyInputs: readyInputs(job),
     phases: phaseChips(job),

@@ -103,6 +103,7 @@ export function initSuperagentView() {
   // Draft answers by needs-you key, so switching jobs and back keeps them.
   const answerDrafts = new Map();
   const branchDrafts = new Map();
+  const mergeDrafts = new Map();
 
   document.title = 'Superagent - Prompt Cockpit';
   document.getElementById('favicon')?.setAttribute('href', '/superagent-favicon.svg');
@@ -1204,14 +1205,30 @@ export function initSuperagentView() {
       branchInput.addEventListener('input', () => branchDrafts.set(needsYou.key, branchInput.value));
       branchLabel.append(el('span', 'sa-field-label', 'Branch'), branchInput);
       box.append(branchLabel);
+      const offer = detail.mergeOffer;
+      let mergeInput = null;
+      if (offer?.available) {
+        const mergeKey = `merge|${needsYou.key}`;
+        const parents = [...new Set(offer.repos.map((r) => r.parent))].join(', ');
+        const mergeLabel = el('label', 'sa-check');
+        mergeInput = el('input');
+        mergeInput.type = 'checkbox';
+        mergeInput.checked = mergeDrafts.get(mergeKey) ?? offer.default;
+        mergeInput.addEventListener('change', () => mergeDrafts.set(mergeKey, mergeInput.checked));
+        mergeLabel.append(mergeInput, el('span', null, `Merge into ${parents} and push`));
+        mergeLabel.title = 'Merge the branch into the branch the job started from, push that branch, then remove the job branch and worktree. A failed push keeps them.';
+        box.append(mergeLabel);
+      } else if (offer?.note) {
+        box.append(el('div', 'sa-note', offer.note));
+      }
       const row = el('div', 'sa-actions');
       const accept = button('Accept', 'btn-primary', async () => {
         accept.disabled = true;
         const branch = branchInput.value.trim();
-        const payload = branch ? { needsYouSeq: needsYou.seq, branch } : { needsYouSeq: needsYou.seq };
+        const payload = { needsYouSeq: needsYou.seq, ...(branch && { branch }), ...(mergeInput && { merge: mergeInput.checked }) };
         if (!(await act('accept', rightError, payload))) accept.disabled = false;
       });
-      accept.title = 'Mark the job done and rename the branch. Nothing is merged or pushed.';
+      accept.title = mergeInput ? 'Mark the job done and rename the branch; merge and push when the box above is ticked.' : 'Mark the job done and rename the branch. Nothing is merged or pushed.';
       row.append(accept);
       if (detail.canGiveFeedback) {
         const feedbackKey = `feedback|${needsYou.key}`;

@@ -456,7 +456,9 @@ test('a clean folder is switched in place', async () => {
   try {
     const h = await harness();
     const rootIgnore = readFileSync(path.join(h.repo, '.gitignore'), 'utf8');
+    const parentBranch = currentBranch(h.repo);
     const job = await create(h, { inPlace: [h.repo] });
+    assert.equal(job.repos[0].parentBranch, parentBranch);
     assert.equal(job.state, 'running');
     const [repo] = job.repos;
     assert.equal(norm(repo.worktree), norm(h.repo));

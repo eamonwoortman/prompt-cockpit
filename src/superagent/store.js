@@ -24,7 +24,7 @@ import { checkpointAfter, stageAt } from './modes.js';
 import { ledgerArtifactRoot } from './results.js';
 import { LEDGER_LEGACY_ARTIFACTS, LEGACY_ARTIFACTS, substituteArtifacts } from './workflows.js';
 
-export const EVENT_TYPES = ['job-created', 'worktree-created', 'job-provisioned', 'job-failed', 'attempt-started', 'attempt-session', 'attempt-nudged', 'attempt-ended', 'needs-you', 'job-accepted', 'job-stopped', 'precompact', 'tasks-loaded', 'test-routed', 'phase-completed', 'router-decided', 'question-answered', 'folder-restored', 'job-retried', 'job-renamed', 'branch-renamed', 'feedback-given', 'feedback-routed', 'tasks-appended', 'attempt-live', 'attempt-handover', 'checkpoint-continued', 'checkpoint-feedback'];
+export const EVENT_TYPES = ['job-created', 'worktree-created', 'job-provisioned', 'job-failed', 'attempt-started', 'attempt-session', 'attempt-nudged', 'attempt-ended', 'needs-you', 'job-accepted', 'job-stopped', 'precompact', 'tasks-loaded', 'test-routed', 'phase-completed', 'router-decided', 'question-answered', 'folder-restored', 'job-retried', 'job-renamed', 'branch-renamed', 'feedback-given', 'feedback-routed', 'tasks-appended', 'attempt-live', 'attempt-handover', 'checkpoint-continued', 'checkpoint-feedback', 'job-pushed'];
 
 const NEWLINE = 0x0a;
 
@@ -71,6 +71,7 @@ export function deriveJob(events) {
       worktree: null,
       baseSha: null,
       settingsCopy: null,
+      parentBranch: null,
     })),
     workflow: legacy ? null : structuredClone(first.workflow),
     artifactRoot: first.artifactRoot === 'ledger' ? 'ledger' : null,
@@ -86,7 +87,9 @@ export function deriveJob(events) {
     commitTests: first.commitTests ?? true,
     testPaths: structuredClone(first.testPaths ?? []),
     branchTemplate: first.branchTemplate ?? null,
+    mergeOnAccept: first.mergeOnAccept === true,
     finalBranch: null,
+    merge: null,
     state: 'provisioning',
     reason: null,
     detail: null,
@@ -133,7 +136,7 @@ export function deriveJob(events) {
         throw new Error(`superagent: a second job-created at seq ${ev.seq}`);
       case 'worktree-created': {
         const repo = job.repos.find((r) => r.id === ev.repo);
-        if (repo) Object.assign(repo, { worktree: ev.worktree ?? null, baseSha: ev.baseSha ?? null, settingsCopy: ev.settingsCopy ?? null });
+        if (repo) Object.assign(repo, { worktree: ev.worktree ?? null, baseSha: ev.baseSha ?? null, settingsCopy: ev.settingsCopy ?? null, parentBranch: typeof ev.parentBranch === 'string' && ev.parentBranch ? ev.parentBranch : null });
         break;
       }
       case 'job-provisioned': setState('running'); break;
@@ -197,7 +200,17 @@ export function deriveJob(events) {
         setState('running');
         break;
       }
-      case 'job-accepted': setState('done'); break;
+      case 'job-accepted':
+        setState('done');
+        if (Array.isArray(ev.merged)) job.merge = { repos: ev.merged.map((m) => ({ ...structuredClone(m), pushed: null, error: null, worktreeRemoved: false, branchDeleted: false, notes: [] })) };
+        break;
+      // The push and cleanup after a merging accept, one result per merged repo.
+      case 'job-pushed':
+        for (const r of Array.isArray(ev.repos) ? ev.repos : []) {
+          const m = job.merge?.repos.find((x) => x.repo === r.repo);
+          if (m) Object.assign(m, { pushed: r.pushed === true, error: r.error ?? null, worktreeRemoved: r.worktreeRemoved === true, branchDeleted: r.branchDeleted === true, notes: Array.isArray(r.notes) ? [...r.notes] : [] });
+        }
+        break;
       case 'job-stopped': setState('stopped'); break;
       case 'attempt-started': {
         const pending = job.retries.findLast((r) => r.phase === ev.phase && r.task === (ev.task ?? null) && r.feedbackRound === (ev.feedbackRound ?? 0) && r.consumedBy === null);
