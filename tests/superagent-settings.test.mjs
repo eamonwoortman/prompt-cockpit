@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { settingsSummary, moveFolder, removeFolder, addFolder, editFolders, browseStartPath } from '../public/superagent-settings.js';
+import { templateFormValues, templatePayload, settingsSummary, moveFolder, removeFolder, addFolder, editFolders, browseStartPath } from '../public/superagent-settings.js';
 
 const row = (over) => ({ index: 0, configured: '/a', resolved: '/a', error: null, exists: true, fixed: false, workflows: [], prompts: [], note: null, ...over });
 const globalRow = (over) => row({ index: null, configured: null, resolved: '/home/x/.prompt-cockpit/superagent/workflows', fixed: true, ...over });
@@ -15,7 +15,8 @@ test('settingsSummary keeps stored strings and drops non-strings from the list',
 test('the global row is fixed', () => {
   const g = settingsSummary(settings([row({}), globalRow()])).rows.at(-1);
   assert.deepEqual([g.fixed, g.canUp, g.canDown, g.canRemove], [true, false, false, false]);
-  assert.ok(g.title.endsWith('(global, workflows only)'));
+  assert.equal(g.title, '/home/x/.prompt-cockpit/superagent (global)');
+  assert.equal(g.note, 'Workflows: /home/x/.prompt-cockpit/superagent/workflows');
 });
 
 test('first row cannot move up, last user row cannot move down', () => {
@@ -103,4 +104,34 @@ test('browsing starts in the last usable folder, else the default folder', () =>
   assert.equal(browseStartPath(s), '/b');
   assert.equal(browseStartPath(settingsSummary(settings([globalRow()]))), '/home/x/.prompt-cockpit');
   assert.equal(browseStartPath(null), '');
+});
+
+test('template rows, templatesDir and canWriteTemplates', () => {
+  const tpl = (over) => ({ id: 'a', file: 'a.md', name: 'A', status: 'used', shadowedBy: null, errors: [], template: { name: 'A', idea: 'do   a\nthing' }, ...over });
+  const s = settingsSummary(settings([
+    row({ templatesDir: '/a/templates', templates: [tpl({}), tpl({ id: 'b', status: 'shadowed', shadowedBy: '/z' }), tpl({ id: 'c', name: 'c.md', status: 'invalid', errors: [{ path: null, message: 'bad' }], template: null })] }),
+    row({ index: 1, configured: '/m', resolved: '/m', exists: false, templatesDir: '/m/templates' }),
+    row({ index: 2, configured: 7, resolved: null, error: 'bad', exists: false, templatesDir: null, templates: [] }),
+    globalRow({ templatesDir: '/home/x/.prompt-cockpit/superagent/templates' }),
+  ]));
+  assert.deepEqual(s.rows[0].templates.map((t) => [t.label, t.status, t.detail, t.editable]), [['A', 'used', 'do a thing', true], ['A', 'shadowed', 'Shadowed by /z', true], ['c.md', 'invalid', 'bad', false]]);
+  assert.deepEqual(s.rows.map((r) => [r.templatesDir, r.canWriteTemplates]), [['/a/templates', true], ['/m/templates', false], [null, false], ['/home/x/.prompt-cockpit/superagent/templates', true]]);
+  assert.equal(s.rows[3].note, 'Workflows: /home/x/.prompt-cockpit/superagent/workflows\nTemplates: /home/x/.prompt-cockpit/superagent/templates');
+});
+
+test('the global title strips either separator', () => {
+  const g = settingsSummary(settings([globalRow({ resolved: 'C:\\Users\\x\\superagent\\workflows' })])).rows[0];
+  assert.equal(g.title, 'C:\\Users\\x\\superagent (global)');
+});
+
+test('templateFormValues and templatePayload round trip, unset fields omitted', () => {
+  const t = { name: 'N', idea: 'idea  ', title: 'T', workflow: 'feature', mode: 'guided', inPlace: false, commitTests: true };
+  const v = templateFormValues({ template: t });
+  assert.deepEqual(v, { name: 'N', idea: 'idea  ', title: 'T', workflow: 'feature', mode: 'guided', inPlace: 'false', commitTests: 'true' });
+  assert.deepEqual(templatePayload(v), { name: 'N', idea: 'idea', title: 'T', workflow: 'feature', mode: 'guided', inPlace: false, commitTests: true });
+  const bare = templateFormValues({ template: { name: 'N', idea: 'x' } });
+  assert.deepEqual(bare, { name: 'N', idea: 'x', title: '', workflow: '', mode: '', inPlace: '', commitTests: '' });
+  assert.deepEqual(templatePayload(bare), { name: 'N', idea: 'x' });
+  assert.deepEqual(templatePayload({ name: ' N ', idea: '  lead\n\n', title: ' T ' }), { name: 'N', idea: '  lead', title: 'T' });
+  assert.deepEqual(templateFormValues(null), templateFormValues({ template: {} }));
 });

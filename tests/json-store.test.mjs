@@ -8,7 +8,7 @@ import assert from 'node:assert/strict';
 import { mkdtemp, writeFile, readFile, rm, readdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { readJson, readJsonChecked, writeJsonAtomic, updateJson, replaceJson } from '../src/json-store.js';
+import { readJson, readJsonChecked, writeJsonAtomic, writeTextAtomic, updateJson, replaceJson } from '../src/json-store.js';
 
 async function makeTmpDir() {
   return mkdtemp(path.join(tmpdir(), 'cockpit-json-store-'));
@@ -184,6 +184,22 @@ test('replaceJson and updateJson share one queue per path, so writes stay ordere
     assert.deepEqual(order, ['a', 'b', 'c'], 'in call order, not whichever rename won');
     // 'c' saw 'b's write, which only holds if the reads are serialized too.
     assert.deepEqual(await readJson(dest, []), ['b', 'c']);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('writeTextAtomic writes exactly the given text, replaces an existing file and leaves no tmp sibling', async () => {
+  const dir = await makeTmpDir();
+  try {
+    const dest = path.join(dir, 'nested', 'note.md');
+    await writeTextAtomic(dest, 'no trailing newline');
+    assert.equal(await readFile(dest, 'utf-8'), 'no trailing newline');
+    await writeTextAtomic(dest, 'second\r\n');
+    assert.equal(await readFile(dest, 'utf-8'), 'second\r\n');
+    assert.deepEqual(await readdir(path.dirname(dest)), ['note.md']);
+    await writeJsonAtomic(dest, { a: 1 });
+    assert.equal(await readFile(dest, 'utf-8'), '{\n  "a": 1\n}\n');
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
