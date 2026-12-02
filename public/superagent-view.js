@@ -162,6 +162,7 @@ export function initSuperagentView() {
     picker.measure();
     ideaInput.focus();
     loadWorkflows();
+    loadJobTemplates();
     loadHistory();
   }));
   newJobBtn.title = 'Create a new superagent job';
