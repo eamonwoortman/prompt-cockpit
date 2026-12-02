@@ -53,7 +53,7 @@ import { FIXTURES, STAND_IN_ROLE, defaultSuperagentRoot, resolveEngineModel, tem
 import { currentRound, feedbackEligibility, feedbackShape, roundOf, roundOutputPaths } from './feedback.js';
 import { MODES, stageAt, workflowModes } from './modes.js';
 import { checkGate, checkInPlace, folderChangedEvent, normaliseTop, provisionInPlace, readPendingChanges, refuseJobBranch } from './inplace.js';
-import { historyEntries } from './history.js';
+import { historyEntries, recentFolders } from './history.js';
 import { PUSH_TIMEOUT_MS, mergeOffer, mergeRepo, pushParent, removeJobBranch, undoMerge } from './merge.js';
 import { findTemplateFile, isTemplateId, loadTemplates, refuseLinks, serializeTemplate, templateIdFromName, validateTemplate } from './job-templates.js';
 import { writeTextAtomic } from '../json-store.js';
@@ -1589,10 +1589,11 @@ export function createSuperagent({
     return [...jobs, ...corrupt.values()].map((j) => structuredClone(j));
   }
 
-  // Recent ideas with the folders each job used; additional folders config adds on every create are dropped.
+  // Recent ideas with the folders each job used (additional folders config adds on every create are dropped), plus the recent primary folders.
   async function promptHistory() {
     const fold = (p) => (platform === 'win32' ? path.resolve(p).toLowerCase() : path.resolve(p));
-    const entries = historyEntries(listJobs());
+    const jobs = listJobs();
+    const entries = historyEntries(jobs);
     const out = [];
     for (const entry of entries) {
       const added = entry.primary.path ? new Set(config.resolve(path.resolve(entry.primary.path)).additionalRepos.map(fold)) : new Set();
@@ -1603,7 +1604,8 @@ export function createSuperagent({
         additional: await Promise.all(entry.additional.filter((f) => !f.path || !added.has(fold(f.path))).map(withExists)),
       });
     }
-    return { entries: out };
+    const folders = await Promise.all(recentFolders(jobs, { fold }).map(async (f) => ({ ...f, exists: await isDirectory(f.path) })));
+    return { entries: out, folders };
   }
 
   // A corrupt job has no attempts to account.
