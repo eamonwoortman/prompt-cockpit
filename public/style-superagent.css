@@ -112,6 +112,32 @@ body.view-superagent #superagentView {
 .sa-folder-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
 .sa-folder-row { display: flex; gap: 6px; align-items: center; }
 .sa-folder-row input { flex: 1; min-width: 0; }
+.sa-recent-anchor { position: relative; }
+.sa-recent-btn { display: inline-flex; align-items: center; justify-content: center; padding: 6px 8px; }
+.sa-recent-btn svg { width: 16px; height: 16px; }
+.sa-recent-list {
+  position: absolute;
+  top: 100%;
+  left: 0;
+  right: 0;
+  z-index: 20;
+  max-height: 240px;
+  overflow-y: auto;
+  margin: 2px 0 0;
+  padding: 4px 0;
+  list-style: none;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+.sa-recent-list[hidden] { display: none; }
+.sa-recent-list li { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; padding: 4px 10px; cursor: pointer; }
+.sa-recent-list li:hover,
+.sa-recent-list li.sa-recent-active { background: rgba(120, 160, 255, 0.18); color: var(--text); }
+.sa-recent-list li.sa-recent-gone,
+.sa-recent-list li.sa-recent-empty { color: var(--muted); cursor: default; }
+.sa-recent-list li.sa-recent-gone:hover,
+.sa-recent-list li.sa-recent-empty:hover { background: none; }
 .sa-path { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .sa-folder-item { display: flex; flex-direction: column; gap: 4px; }
 .sa-check { display: flex; gap: 6px; align-items: center; font-size: 12px; cursor: pointer; }

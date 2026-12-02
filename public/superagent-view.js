@@ -21,7 +21,7 @@ import { readyInputLabel, statusLabel, workflowLabel } from '/superagent-format.
 import { initPaneResizers } from '/superagent-panes.js';
 import { browseStartPath, editFolders, settingsSummary, templateFormValues, templatePayload } from '/superagent-settings.js';
 import { createModePicker } from '/superagent-mode-picker.js';
-import { historyLabel, historyPreset, resolvePreset, templatePreset } from '/superagent-new-job.js';
+import { historyLabel, historyPreset, nextRecentIndex, opensRecentList, primaryBrowseStart, resolvePreset, templatePreset } from '/superagent-new-job.js';
 
 const POLL_MS = 5_000;
 const ANSWER_MAX_CHARS = 4000;
@@ -212,11 +212,168 @@ export function initSuperagentView() {
     return { box, input, sync };
   }
 
+  // Recent folders: a history button and an ArrowUp list on the Primary
+  // folder. `historyTicket` drops a stale /history response.
+  let recentFolders = [];
+  let recentStatus = 'idle';
+  let recentOpen = false;
+  let recentIndex = -1;
+  let historyTicket = 0;
+  const RECENT_ID = 'superagentRecentFolders';
+
+  primaryInput.setAttribute('role', 'combobox');
+  primaryInput.setAttribute('aria-autocomplete', 'none');
+  primaryInput.setAttribute('aria-controls', RECENT_ID);
+  primaryInput.setAttribute('aria-expanded', 'false');
+
+  const recentBtn = button('', 'sa-recent-btn', () => toggleRecent());
+  recentBtn.innerHTML = '<svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 3-6.7"/><path d="M3 4v5h5"/><path d="M12 7v5l3 2"/></svg>';
+  recentBtn.setAttribute('aria-label', 'Recent folders');
+  recentBtn.title = 'Recent folders';
+  recentBtn.setAttribute('aria-haspopup', 'listbox');
+  recentBtn.setAttribute('aria-controls', RECENT_ID);
+  recentBtn.setAttribute('aria-expanded', 'false');
+  recentBtn.addEventListener('mousedown', (e) => e.preventDefault());
+
+  const recentList = el('ul', 'sa-recent-list');
+  recentList.id = RECENT_ID;
+  recentList.setAttribute('role', 'listbox');
+  recentList.setAttribute('aria-label', 'Recent folders');
+  recentList.hidden = true;
+  recentList.addEventListener('mousedown', (e) => e.preventDefault());
+  recentList.addEventListener('click', (e) => {
+    const li = e.target.closest?.('li[data-index]');
+    if (!li) return;
+    const i = Number(li.dataset.index);
+    if (recentFolders[i]?.exists === true) pickRecent(i);
+  });
+
+  function renderRecent() {
+    recentList.textContent = '';
+    if (recentFolders.length === 0) {
+      const text = recentStatus === 'loading' ? 'Loading recent folders…'
+        : recentStatus === 'failed' ? 'Recent folders could not be loaded'
+          : 'No recent folders';
+      const li = el('li', 'sa-recent-empty', text);
+      li.setAttribute('role', 'option');
+      li.setAttribute('aria-disabled', 'true');
+      recentList.append(li);
+    } else {
+      recentFolders.forEach((folder, i) => {
+        const li = el('li', folder.exists ? null : 'sa-recent-gone', folder.path);
+        li.id = `superagentRecentFolder-${i}`;
+        li.dataset.index = String(i);
+        li.setAttribute('role', 'option');
+        li.title = folder.exists ? folder.path : `${folder.path} no longer exists`;
+        if (!folder.exists) li.setAttribute('aria-disabled', 'true');
+        recentList.append(li);
+      });
+    }
+    highlight(recentIndex);
+  }
+
+  function highlight(i) {
+    recentIndex = i;
+    let active = null;
+    for (const li of recentList.querySelectorAll('li[data-index]')) {
+      const on = Number(li.dataset.index) === i;
+      li.classList.toggle('sa-recent-active', on);
+      li.setAttribute('aria-selected', on ? 'true' : 'false');
+      if (on) active = li;
+    }
+    if (active) {
+      primaryInput.setAttribute('aria-activedescendant', active.id);
+      active.scrollIntoView({ block: 'nearest' });
+    } else {
+      primaryInput.removeAttribute('aria-activedescendant');
+    }
+  }
+
+  function openRecent() {
+    renderRecent();
+    highlight(nextRecentIndex(recentFolders, -1, 1));
+    recentList.hidden = false;
+    recentOpen = true;
+    primaryInput.setAttribute('aria-expanded', 'true');
+    recentBtn.setAttribute('aria-expanded', 'true');
+    recentList.scrollIntoView({ block: 'nearest' });
+  }
+
+  function closeRecent() {
+    recentList.hidden = true;
+    recentOpen = false;
+    primaryInput.setAttribute('aria-expanded', 'false');
+    recentBtn.setAttribute('aria-expanded', 'false');
+    primaryInput.removeAttribute('aria-activedescendant');
+    recentIndex = -1;
+  }
+
+  function toggleRecent() {
+    if (recentOpen) {
+      closeRecent();
+    } else {
+      openRecent();
+      primaryInput.focus();
+    }
+  }
+
+  function pickRecent(i) {
+    primaryInput.value = recentFolders[i].path;
+    closeRecent();
+    primaryInput.focus();
+    const end = primaryInput.value.length;
+    primaryInput.setSelectionRange(end, end);
+    loadWorkflows();
+  }
+
+  primaryInput.addEventListener('keydown', (e) => {
+    if (!recentOpen) {
+      if (opensRecentList({
+        key: e.key,
+        value: primaryInput.value,
+        selectionStart: primaryInput.selectionStart,
+        selectionEnd: primaryInput.selectionEnd,
+        altKey: e.altKey,
+        ctrlKey: e.ctrlKey,
+        metaKey: e.metaKey,
+        shiftKey: e.shiftKey,
+      })) {
+        e.preventDefault();
+        openRecent();
+      }
+      return;
+    }
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault();
+      highlight(nextRecentIndex(recentFolders, recentIndex, e.key === 'ArrowDown' ? 1 : -1));
+    } else if (e.key === 'Enter') {
+      e.preventDefault();
+      if (recentIndex >= 0) pickRecent(recentIndex);
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      closeRecent();
+    }
+  });
+  primaryInput.addEventListener('blur', () => closeRecent());
+  newJobModal.addEventListener('cancel', (e) => {
+    if (recentOpen) {
+      e.preventDefault();
+      closeRecent();
+    }
+  });
+  newJobModal.addEventListener('close', () => closeRecent());
+  newJobModal.addEventListener('pointerdown', (e) => {
+    if (recentOpen && !recentList.contains(e.target) && !recentBtn.contains(e.target) && e.target !== primaryInput) closeRecent();
+  });
+
   const primaryRow = el('div', 'sa-folder-row');
-  primaryRow.append(primaryInput, button('Browse', '', () => dirBrowser.open(primaryInput.value.trim(), (p) => {
+  primaryRow.append(primaryInput, recentBtn, button('Browse', '', () => dirBrowser.open(primaryBrowseStart(recentFolders, primaryInput.value.trim()), (p) => {
     primaryInput.value = p;
     loadWorkflows();
   })));
+  const primaryAnchor = el('div', 'sa-recent-anchor');
+  primaryAnchor.append(field('Primary folder', primaryRow), recentList);
   const primaryInPlace = inPlaceToggle(false);
   const commitTestsLabel = el('label', 'sa-check');
   const commitTestsInput = el('input');
@@ -409,13 +566,30 @@ export function initSuperagentView() {
   }
 
   async function loadHistory() {
+    const ticket = ++historyTicket;
+    recentStatus = 'loading';
+    if (recentOpen) renderRecent();
+    const settled = () => {
+      if (!recentOpen) return;
+      renderRecent();
+      highlight(nextRecentIndex(recentFolders, -1, 1));
+    };
     try {
-      historyList = (await getJson('/api/superagent/history')).entries ?? [];
+      const data = await getJson('/api/superagent/history');
+      if (ticket !== historyTicket) return;
+      recentFolders = data.folders ?? [];
+      recentStatus = 'ready';
+      historyList = data.entries ?? [];
+      settled();
       fillSelect(recentSelect, 'Recent ideas…', historyList.map((entry, value) => {
         const { label, tooltip } = historyLabel(entry);
         return { value, label, title: tooltip };
       }), 'No recent jobs');
     } catch (err) {
+      if (ticket !== historyTicket) return;
+      recentFolders = [];
+      recentStatus = 'failed';
+      settled();
       historyList = [];
       fillSelect(recentSelect, 'Recent ideas…', [], 'Recent ideas could not be loaded');
       pickNotes.textContent = '';
@@ -502,6 +676,7 @@ export function initSuperagentView() {
 
   function resetForm() {
     form.reset();
+    closeRecent();
     primaryInPlace.sync();
     extraFolders.length = 0;
     renderExtraFolders();
@@ -525,7 +700,7 @@ export function initSuperagentView() {
     startFromField,
     field('Idea', ideaInput),
     field('Title', titleInput),
-    field('Primary folder', primaryRow),
+    primaryAnchor,
     primaryInPlace.box,
     el('div', 'sa-field-label', 'Additional folders'),
     extraList,
