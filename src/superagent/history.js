@@ -28,6 +28,24 @@ function compare(a, b) {
   return String(a.jobId).localeCompare(String(b.jobId));
 }
 
+export const RECENT_FOLDERS_LIMIT = 10;
+
+export function recentFolders(jobs, { limit = RECENT_FOLDERS_LIMIT, fold = (p) => p } = {}) {
+  const rows = (jobs ?? [])
+    .filter((j) => Array.isArray(j?.repos) && typeof j.repos[0]?.origin === 'string' && j.repos[0].origin !== '')
+    .map((j) => ({ jobId: j.jobId, createdAt: typeof j.createdAt === 'number' ? j.createdAt : null, path: j.repos[0].origin }))
+    .sort(compare);
+  const seen = new Set();
+  const out = [];
+  for (const r of rows) {
+    const key = fold(r.path);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ path: r.path, createdAt: r.createdAt });
+  }
+  return out.slice(0, limit);
+}
+
 export function historyEntries(jobs, { limit = HISTORY_LIMIT } = {}) {
   const entries = (jobs ?? [])
     .filter((j) => j && typeof j.idea === 'string' && j.idea.trim() !== '')
