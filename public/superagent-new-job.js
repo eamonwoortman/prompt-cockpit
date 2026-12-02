@@ -103,3 +103,19 @@ export function resolvePreset(pending, entries, currentWorkflowId, { failed = fa
   }
   return { workflow, mode, notes };
 }
+
+export function primaryBrowseStart(folders, typed) {
+  return folders?.[0]?.exists === true ? folders[0].path : typed;
+}
+
+export function nextRecentIndex(folders, current, delta) {
+  for (let i = current + delta; i >= 0 && i < folders.length; i += delta) {
+    if (folders[i]?.exists === true) return i;
+  }
+  return current;
+}
+
+export function opensRecentList({ key, value, selectionStart, selectionEnd, altKey, ctrlKey, metaKey, shiftKey }) {
+  return key === 'ArrowUp' && !altKey && !ctrlKey && !metaKey && !shiftKey
+    && (value === '' || (selectionStart === 0 && selectionEnd === 0));
+}
