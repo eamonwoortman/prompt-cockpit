@@ -1020,3 +1020,60 @@ test('POST settings maps ERR_INVALID_FOLDER to 400', async (t) => {
   const res = await api('/api/superagent/settings', { method: 'POST', body: { userFolders: ['/x'] } });
   assert.deepEqual([res.status, res.body.code], [400, 'ERR_INVALID_FOLDER']);
 });
+
+test('GET history answers the supervisor entries', async (t) => {
+  const api = await serve(t, { host: fakeHost({ supervisor: { promptHistory: async () => ({ entries: [{ idea: 'x' }] }) } }) });
+  assert.deepEqual(await api('/api/superagent/history'), { status: 200, body: { entries: [{ idea: 'x' }] } });
+  const off = await serve(t, { host: fakeHost({ refusal: { status: 503, state: 'initialising' } }) });
+  assert.equal((await off('/api/superagent/history')).status, 503);
+});
+
+test('GET templates passes primary through and refuses a non-directory', async (t) => {
+  const calls = [];
+  const dir = await tempDir('routes-tpl-'); t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const api = await serve(t, { host: fakeHost({ supervisor: { listJobTemplates: async (p) => { calls.push(p); return { templates: [] }; } } }) });
+  assert.deepEqual(await api('/api/superagent/templates'), { status: 200, body: { templates: [] } });
+  assert.equal((await api(`/api/superagent/templates?primary=${encodeURIComponent(dir)}`)).status, 200);
+  const bad = await api('/api/superagent/templates?primary=/no/such/folder-xyz');
+  assert.deepEqual([bad.status, bad.body.code, bad.body.error], [400, 'ERR_INVALID_REQUEST', 'not a directory: /no/such/folder-xyz']);
+  assert.deepEqual(calls, [null, dir]);
+});
+
+test('POST template create, update and delete pass their fields and answer the result', async (t) => {
+  const calls = [];
+  const record = (name) => async (arg) => { calls.push([name, arg]); return { id: 'a', settings: {} }; };
+  const api = await serve(t, { host: fakeHost({ supervisor: { createJobTemplate: record('create'), updateJobTemplate: record('update'), deleteJobTemplate: record('delete') } }) });
+  const tpl = { name: 'A', idea: 'x' };
+  assert.equal((await api('/api/superagent/templates/create', { method: 'POST', body: { folder: null, template: tpl } })).status, 200);
+  assert.equal((await api('/api/superagent/templates/update', { method: 'POST', body: { folder: '/f', id: 'a', template: tpl } })).status, 200);
+  const del = await api('/api/superagent/templates/delete', { method: 'POST', body: { folder: '/f', id: 'a' } });
+  assert.deepEqual([del.status, del.body], [200, { id: 'a', settings: {} }]);
+  assert.deepEqual(calls, [['create', { folder: null, template: tpl }], ['update', { folder: '/f', id: 'a', template: tpl }], ['delete', { folder: '/f', id: 'a' }]]);
+});
+
+test('POST template routes refuse bad bodies before the supervisor', async (t) => {
+  const api = await serve(t, { host: fakeHost({ supervisor: new Proxy({}, { get: () => () => assert.fail('must not be called') }) }) });
+  const tpl = { name: 'A' };
+  const cases = {
+    create: [{}, { folder: null }, { template: tpl }, { folder: null, template: tpl, x: 1 }, { folder: 3, template: tpl }, { folder: null, template: 'x' }, { folder: null, template: [] }, { folder: null, template: null }, [], { folder: null, template: tpl, id: 'a' }],
+    update: [{ folder: null, template: tpl }, { folder: null, id: 3, template: tpl }, { folder: 3, id: 'a', template: tpl }, { folder: null, id: 'a', template: 'x' }, { folder: null, id: 'a', template: tpl, x: 1 }],
+    delete: [{ folder: null }, { id: 'a' }, { folder: 3, id: 'a' }, { folder: null, id: 3 }, { folder: null, id: 'a', template: tpl }],
+  };
+  for (const [action, bodies] of Object.entries(cases)) {
+    for (const body of bodies) {
+      const res = await api(`/api/superagent/templates/${action}`, { method: 'POST', body });
+      assert.deepEqual([res.status, res.body.code], [400, 'ERR_INVALID_REQUEST'], `${action} ${JSON.stringify(body)}`);
+    }
+  }
+});
+
+test('template errors map to 400, 404 and 409', async (t) => {
+  const fail = (code) => async () => { throw Object.assign(new Error(code), { code }); };
+  for (const [code, status] of [['ERR_INVALID_TEMPLATE', 400], ['ERR_UNKNOWN_TEMPLATE', 404], ['ERR_TEMPLATE_EXISTS', 409]]) {
+    const api = await serve(t, { host: fakeHost({ supervisor: { createJobTemplate: fail(code), listJobTemplates: fail(code), promptHistory: fail(code) } }) });
+    const res = await api('/api/superagent/templates/create', { method: 'POST', body: { folder: null, template: {} } });
+    assert.deepEqual([res.status, res.body.code], [status, code]);
+    assert.equal((await api('/api/superagent/templates')).status, status);
+    assert.equal((await api('/api/superagent/history')).status, status);
+  }
+});

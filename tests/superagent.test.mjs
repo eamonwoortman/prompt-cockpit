@@ -2205,3 +2205,190 @@ test('a prompt that differs only by case is shadowed on win32', { skip: process.
   assert.equal(rowItem(r1, 'prompts', 'Tester.md').status, 'used');
   assert.deepEqual([rowItem(r2, 'prompts', 'tester.md').status, rowItem(r2, 'prompts', 'tester.md').shadowedBy], ['shadowed', u1]);
 });
+
+test('promptHistory marks a missing folder and drops a folder config adds today', async () => {
+  const root = await tempDir('sa-hist-');
+  const cfgLib = path.join(root, 'cfg-lib');
+  const extra = path.join(root, 'extra');
+  await initRepo(cfgLib);
+  await initRepo(extra);
+  const h = await harness({ configJson: { defaults: { additionalRepos: [cfgLib] } } });
+  const job = await create(h, { additionalRepos: [extra] });
+  assert.deepEqual(job.repos.map((r) => r.origin).slice(1), [cfgLib, extra].map((p) => path.resolve(p)));
+  await fs.rm(extra, { recursive: true, force: true });
+  const { entries } = await h.sa.promptHistory();
+  assert.equal(entries.length, 1);
+  assert.equal(entries[0].jobId, job.jobId);
+  assert.deepEqual(entries[0].primary, { path: path.resolve(h.repo), inPlace: false, exists: true });
+  assert.deepEqual(entries[0].additional, [{ path: path.resolve(extra), inPlace: false, exists: false }]);
+  await h.sa.stop();
+});
+
+test('promptHistory is empty without jobs', async () => {
+  const h = await harness();
+  assert.deepEqual(await h.sa.promptHistory(), { entries: [] });
+});
+
+const tplFile = (name, extra = '') => `---\nname: ${JSON.stringify(name)}\n${extra}---\nDo ${name}\n`;
+
+test('listJobTemplates lists winners with and without a project', async () => {
+  const h = await harness();
+  const u1 = path.join(h.root, 'u1');
+  await fs.writeFile(h.configFile, JSON.stringify({ userFolders: [u1] }));
+  const globalTemplates = path.join(h.root, 'templates');
+  await writeText(path.join(globalTemplates, 'a.md'), tplFile('Global A'));
+  await writeText(path.join(globalTemplates, 'b.md'), tplFile('Global B'));
+  await writeText(path.join(u1, 'templates', 'a.md'), tplFile('User A'));
+  await writeText(path.join(h.repo, '.superpowers', 'superagent', 'templates', 'b.md'), tplFile('Project B'));
+  const { sa } = await h.restart();
+  const without = (await sa.listJobTemplates(null)).templates;
+  assert.deepEqual(without.map((t) => [t.id, t.name, t.source, t.valid]), [['a', 'User A', 'user', true], ['b', 'Global B', 'global', true]]);
+  assert.equal(without[0].folder, u1);
+  assert.equal('file' in without[0], false);
+  const withProject = (await sa.listJobTemplates(h.repo)).templates;
+  assert.deepEqual(withProject.map((t) => [t.id, t.source]).sort(), [['a', 'user'], ['b', 'project']]);
+});
+
+test('settings lists templates per row with statuses and workflowIds', async () => {
+  const h = await harness();
+  const u1 = path.join(h.root, 'u1');
+  const u2 = path.join(h.root, 'u2');
+  await fs.writeFile(h.configFile, JSON.stringify({ userFolders: [u1, u2, 'relative'] }));
+  const globalTemplates = path.join(h.root, 'templates');
+  await writeText(path.join(u1, 'templates', 'x.md'), tplFile('X1'));
+  await writeText(path.join(u2, 'templates', 'x.md'), tplFile('X2'));
+  await writeText(path.join(u2, 'templates', 'bad.md'), '---\nbogus: 1\n---\nx\n');
+  await writeText(path.join(globalTemplates, 'x.md'), tplFile('XG'));
+  await writeText(path.join(globalTemplates, 'g.md'), tplFile('G'));
+  await writeFeatureCopy(path.join(u1, 'workflows', 'wf1.json'), 'wf1');
+  const { sa } = await h.restart();
+  const s = await sa.settings();
+  const [r1, r2, bad, global] = s.folders;
+  const tpl = (row, id) => row.templates.find((t) => t.id === id);
+  assert.equal(r1.templatesDir, path.join(u1, 'templates'));
+  assert.deepEqual([tpl(r1, 'x').status, tpl(r1, 'x').shadowedBy, tpl(r1, 'x').name], ['used', null, 'X1']);
+  assert.deepEqual([tpl(r2, 'x').status, tpl(r2, 'x').shadowedBy], ['shadowed', u1]);
+  assert.equal(tpl(r2, 'bad').status, 'invalid');
+  assert.equal(tpl(r2, 'x').file, 'x.md');
+  assert.deepEqual([bad.templates, bad.templatesDir], [[], null]);
+  assert.equal(global.templatesDir, globalTemplates);
+  assert.deepEqual([tpl(global, 'x').status, tpl(global, 'x').shadowedBy], ['shadowed', u1]);
+  assert.equal(tpl(global, 'g').status, 'used');
+  const ids = s.workflowIds.map((w) => w.id);
+  assert.ok(ids.includes('wf1') && ids.includes('feature'));
+  assert.ok(s.workflowIds.every((w) => typeof w.name === 'string'));
+});
+
+test('createSuperagent takes templatesGlobalDir', async () => {
+  const h = await harness();
+  const dir = path.join(h.root, 'elsewhere');
+  await writeText(path.join(dir, 't.md'), tplFile('T'));
+  const { sa } = await h.restart({ templatesGlobalDir: dir });
+  assert.deepEqual((await sa.listJobTemplates(null)).templates.map((t) => t.id), ['t']);
+  assert.equal((await sa.settings()).folders.at(-1).templatesDir, dir);
+});
+
+test('setUserFolders with a new folder creates templates/', async () => {
+  const h = await harness();
+  const fresh = path.join(h.root, 'fresh');
+  await h.sa.setUserFolders([fresh]);
+  assert.equal(existsSync(path.join(fresh, 'templates')), true);
+});
+
+const tpl = (name, idea = `Do ${name}`) => ({ name, idea });
+const rejects = (p, code) => assert.rejects(p, (err) => err.code === code);
+
+test('createJobTemplate derives the id, writes a file that loads back and returns settings', async () => {
+  const h = await harness();
+  const res = await h.sa.createJobTemplate({ folder: null, template: { ...tpl('Fix the Bug!'), mode: 'guided', commitTests: false } });
+  assert.equal(res.id, 'fix-the-bug');
+  const file = path.join(h.root, 'templates', 'fix-the-bug.md');
+  assert.equal(existsSync(file), true);
+  assert.equal(readFileSync(file, 'utf8').includes('mode: "guided"'), true);
+  const row = res.settings.folders.at(-1);
+  assert.deepEqual(row.templates.map((t) => [t.id, t.name, t.status]), [['fix-the-bug', 'Fix the Bug!', 'used']]);
+  assert.equal(row.templates[0].template.commitTests, false);
+});
+
+test('createJobTemplate writes into a listed user folder and refuses unknown or missing folders', async () => {
+  const h = await harness();
+  const u1 = path.join(h.root, 'u1');
+  await fs.mkdir(u1, { recursive: true });
+  await fs.writeFile(h.configFile, JSON.stringify({ userFolders: [u1, path.join(h.root, 'gone')] }));
+  const { sa } = await h.restart();
+  const res = await sa.createJobTemplate({ folder: u1, template: tpl('Mine') });
+  assert.equal(existsSync(path.join(u1, 'templates', 'mine.md')), true);
+  assert.equal(res.settings.folders[0].templates[0].id, 'mine');
+  await rejects(sa.createJobTemplate({ folder: path.join(h.root, 'other'), template: tpl('X') }), 'ERR_INVALID_REQUEST');
+  await rejects(sa.createJobTemplate({ folder: 5, template: tpl('X') }), 'ERR_INVALID_REQUEST');
+  await rejects(sa.createJobTemplate({ folder: path.join(h.root, 'gone'), template: tpl('X') }), 'ERR_INVALID_REQUEST');
+  assert.equal(existsSync(path.join(h.root, 'gone')), false);
+});
+
+test('createJobTemplate refuses invalid templates and same-folder collisions, also in another case', async () => {
+  const h = await harness();
+  await rejects(h.sa.createJobTemplate({ folder: null, template: { name: 'A', idea: '', bogus: 1 } }), 'ERR_INVALID_TEMPLATE');
+  await h.sa.createJobTemplate({ folder: null, template: tpl('Bug') });
+  await rejects(h.sa.createJobTemplate({ folder: null, template: tpl('bug') }), 'ERR_TEMPLATE_EXISTS');
+  await writeText(path.join(h.root, 'templates', 'Other.md'), tplFile('Other'));
+  await rejects(h.sa.createJobTemplate({ folder: null, template: tpl('other') }), 'ERR_TEMPLATE_EXISTS');
+});
+
+test('the same template id is allowed in another folder', async () => {
+  const h = await harness();
+  const u1 = path.join(h.root, 'u1');
+  await fs.mkdir(u1, { recursive: true });
+  await fs.writeFile(h.configFile, JSON.stringify({ userFolders: [u1] }));
+  const { sa } = await h.restart();
+  await sa.createJobTemplate({ folder: null, template: tpl('Bug') });
+  const res = await sa.createJobTemplate({ folder: u1, template: tpl('Bug', 'user version') });
+  const [user, global] = res.settings.folders;
+  assert.equal(user.templates[0].status, 'used');
+  assert.equal(global.templates[0].status, 'shadowed');
+});
+
+test('updateJobTemplate overwrites under the stored spelling and refuses missing ids', async () => {
+  const h = await harness();
+  await writeText(path.join(h.root, 'templates', 'Bug.md'), 'broken\n---\n');
+  const res = await h.sa.updateJobTemplate({ folder: null, id: 'bug', template: tpl('Bug renamed', 'new idea') });
+  assert.equal(res.id, 'Bug');
+  assert.equal(readFileSync(path.join(h.root, 'templates', 'Bug.md'), 'utf8'), '---\nname: "Bug renamed"\n---\nnew idea\n');
+  assert.equal(res.settings.folders.at(-1).templates[0].name, 'Bug renamed');
+  await rejects(h.sa.updateJobTemplate({ folder: null, id: 'nope', template: tpl('X') }), 'ERR_UNKNOWN_TEMPLATE');
+  await rejects(h.sa.updateJobTemplate({ folder: null, id: '../x', template: tpl('X') }), 'ERR_UNKNOWN_TEMPLATE');
+  await rejects(h.sa.updateJobTemplate({ folder: null, id: 'Bug', template: { name: 'x' } }), 'ERR_INVALID_TEMPLATE');
+});
+
+test('deleteJobTemplate removes the file and refuses missing ids', async () => {
+  const h = await harness();
+  await h.sa.createJobTemplate({ folder: null, template: tpl('Gone') });
+  const res = await h.sa.deleteJobTemplate({ folder: null, id: 'GONE' });
+  assert.equal(res.id, 'gone');
+  assert.equal(existsSync(path.join(h.root, 'templates', 'gone.md')), false);
+  assert.deepEqual(res.settings.folders.at(-1).templates, []);
+  await rejects(h.sa.deleteJobTemplate({ folder: null, id: 'gone' }), 'ERR_UNKNOWN_TEMPLATE');
+});
+
+test('template writes refuse a link target', async (t) => {
+  const h = await harness();
+  const real = path.join(h.root, 'real');
+  await writeText(path.join(real, 'x.md'), tplFile('X'));
+  const dir = path.join(h.root, 'templates');
+  await fs.mkdir(dir, { recursive: true });
+  try {
+    await fs.symlink(path.join(real, 'x.md'), path.join(dir, 'x.md'), 'file');
+  } catch {
+    t.skip('cannot create symbolic links here');
+    return;
+  }
+  await rejects(h.sa.updateJobTemplate({ folder: null, id: 'x', template: tpl('Y') }), 'ERR_INVALID_REQUEST');
+  await rejects(h.sa.deleteJobTemplate({ folder: null, id: 'x' }), 'ERR_INVALID_REQUEST');
+  assert.equal(readFileSync(path.join(real, 'x.md'), 'utf8'), tplFile('X'));
+});
+
+test('two overlapping creates of one name give one success and one ERR_TEMPLATE_EXISTS', async () => {
+  const h = await harness();
+  const results = await Promise.allSettled([h.sa.createJobTemplate({ folder: null, template: tpl('Same') }), h.sa.createJobTemplate({ folder: null, template: tpl('Same') })]);
+  assert.deepEqual(results.map((r) => r.status).sort(), ['fulfilled', 'rejected']);
+  assert.equal(results.find((r) => r.status === 'rejected').reason.code, 'ERR_TEMPLATE_EXISTS');
+});
