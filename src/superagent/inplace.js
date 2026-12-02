@@ -50,7 +50,7 @@ async function currentBranch({ git, folder }) {
 }
 
 // The marker of the git operation in progress in the folder, or null.
-async function operationInProgress({ git, folder }) {
+export async function operationInProgress({ git, folder }) {
   const gitDir = await git(['rev-parse', '--git-dir'], { cwd: folder });
   if (gitDir.code !== 0) throw fail('ERR_NOT_GIT_REPO', `superagent: ${folder} is not a git repository`);
   const dir = path.resolve(folder, gitDir.stdout.trim());
@@ -140,6 +140,7 @@ export async function provisionInPlace({ git = defaultGit, folder, branch, jobId
     throw fail('ERR_FOLDER_CHANGED', `superagent: ${folder} changed since the job was created (HEAD is ${head}, admitted ${expectedHead}); nothing was switched`);
   }
 
+  const parentBranch = await currentBranch({ git, folder });
   const switched = await git(['switch', '-c', branch], { cwd: folder });
   if (switched.code !== 0) throw new Error(`superagent: git switch -c ${branch} failed in ${folder}: ${switched.stderr.trim()}`);
   const after = await git(['rev-parse', '--verify', 'HEAD'], { cwd: folder });
@@ -154,7 +155,7 @@ export async function provisionInPlace({ git = defaultGit, folder, branch, jobId
   if (probe.code !== 0) {
     throw new Error(`superagent: the job's ledger directory ${ledgerRel} is not ignored in ${folder} (a tracked path or a .gitignore negation there); it is left on ${branch}`);
   }
-  return { worktree: folder, branch, baseSha, settingsCopy: 'in-place' };
+  return { worktree: folder, branch, baseSha, settingsCopy: 'in-place', parentBranch };
 }
 
 // Plan 7 spec, "In-place safety gate". A folder git cannot read fails too.

@@ -377,6 +377,27 @@ test('commitTests and testPaths default, validate and resolve per project', asyn
   await assert.rejects(cfg.save({ defaults: { commitTests: 'yes' } }), (err) => err.code === 'ERR_INVALID_CONFIG');
 });
 
+test('mergeOnAccept defaults to Feature on, validates booleans and merges per key case-insensitively', async () => {
+  assert.deepEqual(defaultConfig().mergeOnAccept, { feature: true });
+  for (const bad of [{ feature: 'yes' }, { feature: 1 }, { feature: null }]) {
+    const r = validateDefaults({ ...defaultConfig(), mergeOnAccept: bad });
+    assert.equal(r.errors.find((e) => e.path === 'mergeOnAccept.feature')?.message, 'mergeOnAccept.feature must be a boolean', JSON.stringify(bad));
+  }
+  for (const bad of ['a', [], null, true]) {
+    const r = validateDefaults({ ...defaultConfig(), mergeOnAccept: bad });
+    assert.equal(r.errors.find((e) => e.path === 'mergeOnAccept')?.message, 'mergeOnAccept must be an object', JSON.stringify(bad));
+  }
+  const dir = await tempDir('sa-config-');
+  const repo = path.join(dir, 'repo');
+  const filePath = path.join(dir, 'config.json');
+  await fs.writeFile(filePath, JSON.stringify({ defaults: { mergeOnAccept: { Troubleshooting: true } }, projects: { [repo]: { mergeOnAccept: { FEATURE: false } } } }));
+  const cfg = createSuperagentConfig({ filePath });
+  await cfg.load();
+  assert.deepEqual(cfg.resolve(null).mergeOnAccept, { feature: true, troubleshooting: true });
+  assert.deepEqual(cfg.resolve(repo).mergeOnAccept, { feature: false, troubleshooting: true });
+  assert.equal(templateFor(cfg.resolve(repo).mergeOnAccept, 'Feature'), false);
+});
+
 test('branchTemplates default, validate, merge per key and resolve a workflow id case-insensitively', async () => {
   const d = defaultConfig();
   assert.deepEqual(d.branchTemplates, { troubleshooting: 'bugfix/{ticket}-{description}', feature: 'feature/{description}' });

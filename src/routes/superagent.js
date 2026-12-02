@@ -29,13 +29,13 @@ const BAD_REQUEST = new Set([
   'ERR_INVALID_CONFIG', 'ERR_NO_TEMPLATE', 'ERR_PATH_TOO_LONG', 'ERR_PHASE_KIND_UNSUPPORTED', 'ERR_MODE_UNSUPPORTED',
   'ERR_UNKNOWN_WORKFLOW', 'ERR_INVALID_WORKFLOW', 'ERR_INVALID_REQUEST', 'ERR_INVALID_BRANCH',
   'ERR_FOLDER_DIRTY', 'ERR_FOLDER_BUSY_GIT', 'ERR_FOLDER_ON_JOB_BRANCH', 'ERR_FOLDER_CHANGED',
-  'ERR_FEEDBACK_UNSUPPORTED', 'ERR_INVALID_FOLDER', 'ERR_INVALID_TEMPLATE',
+  'ERR_FEEDBACK_UNSUPPORTED', 'ERR_INVALID_FOLDER', 'ERR_INVALID_TEMPLATE', 'ERR_MERGE_UNAVAILABLE',
 ]);
 
 function statusFor(err) {
   if (err?.code === 'ERR_SUPERAGENT_UNAVAILABLE') return err.status;
   if (err?.code === 'ERR_UNKNOWN_JOB' || err?.code === 'ERR_UNKNOWN_ATTEMPT' || err?.code === 'ERR_UNKNOWN_SELECTION' || err?.code === 'ERR_ARTIFACT_MISSING' || err?.code === 'ERR_TRANSCRIPT_MISSING' || err?.code === 'ERR_UNKNOWN_TEMPLATE') return 404;
-  if (err?.code === 'ERR_INVALID_STATE' || err?.code === 'ERR_FOLDER_IN_USE' || err?.code === 'ERR_TRANSCRIPT_AMBIGUOUS' || err?.code === 'ERR_NAME_TAKEN' || err?.code === 'ERR_TEMPLATE_EXISTS') return 409;
+  if (err?.code === 'ERR_INVALID_STATE' || err?.code === 'ERR_FOLDER_IN_USE' || err?.code === 'ERR_TRANSCRIPT_AMBIGUOUS' || err?.code === 'ERR_NAME_TAKEN' || err?.code === 'ERR_TEMPLATE_EXISTS' || err?.code === 'ERR_MERGE_CONFLICT' || err?.code === 'ERR_MERGE_FAILED') return 409;
   if (err?.code === 'ERR_ARTIFACT_GONE') return 410;
   if (BAD_REQUEST.has(err?.code)) return 400;
   return 500;
@@ -356,10 +356,10 @@ export function registerSuperagentRoutes(router, { host, registry, readArtifactI
   // never reach the next one: the supervisor refuses a mismatch with 409
   // ERR_INVALID_STATE before appending anything. Accept checks it when given;
   // retry, feedback and checkpoint require it too. Accept's optional `branch`
-  // is the final branch name.
+  // is the final branch name, and `merge: true` merges, pushes and cleans up.
   const actions = {
     answer: (supervisor, id, body) => supervisor.answerQuestion(id, body.text, { needsYouSeq: body.needsYouSeq }),
-    accept: (supervisor, id, body) => supervisor.accept(id, { needsYouSeq: body.needsYouSeq, branch: body.branch }),
+    accept: (supervisor, id, body) => supervisor.accept(id, { needsYouSeq: body.needsYouSeq, branch: body.branch, merge: body.merge }),
     retry: (supervisor, id, body) => supervisor.retryJob(id, { needsYouSeq: body.needsYouSeq, note: body.note }),
     feedback: (supervisor, id, body) => supervisor.giveFeedback(id, { needsYouSeq: body.needsYouSeq, text: body.text }),
     checkpoint: (supervisor, id, body) => supervisor.answerCheckpoint(id, { needsYouSeq: body.needsYouSeq, action: body.action, text: body.text }),
@@ -377,6 +377,9 @@ export function registerSuperagentRoutes(router, { host, registry, readArtifactI
       }
       if (name === 'accept' && body.branch !== undefined && typeof body.branch !== 'string') {
         return respondJson(res, 400, { error: 'branch must be text', code: 'ERR_INVALID_REQUEST' });
+      }
+      if (name === 'accept' && body.merge !== undefined && typeof body.merge !== 'boolean') {
+        return respondJson(res, 400, { error: 'merge must be true or false', code: 'ERR_INVALID_REQUEST' });
       }
       if (name === 'retry' && !Number.isInteger(body.needsYouSeq)) {
         return respondJson(res, 400, { error: 'needsYouSeq is required: the stuck entry this retry was made for', code: 'ERR_INVALID_REQUEST' });

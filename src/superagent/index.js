@@ -54,6 +54,7 @@ import { currentRound, feedbackEligibility, feedbackShape, roundOf, roundOutputP
 import { MODES, stageAt, workflowModes } from './modes.js';
 import { checkGate, checkInPlace, folderChangedEvent, normaliseTop, provisionInPlace, readPendingChanges, refuseJobBranch } from './inplace.js';
 import { historyEntries } from './history.js';
+import { PUSH_TIMEOUT_MS, mergeOffer, mergeRepo, pushParent, removeJobBranch, undoMerge } from './merge.js';
 import { findTemplateFile, isTemplateId, loadTemplates, refuseLinks, serializeTemplate, templateIdFromName, validateTemplate } from './job-templates.js';
 import { writeTextAtomic } from '../json-store.js';
 import { hasTemplate } from './prompts.js';
@@ -70,6 +71,7 @@ export const TICK_MS = 15_000;
 const ANSWER_MAX_CHARS = 4000;
 export const TITLE_MAX_CHARS = 200;
 const FINISHED_STATES = new Set(['done', 'stopped', 'failed']);
+const SNAPSHOT_WAIT_MS = 15_000;
 
 // Decision 14: MAX_PATH less its terminating NUL. Validation bounds phase ids
 // at 24 characters and task ids at 12; attempt ids are uuids. On win32 the
@@ -210,6 +212,7 @@ export function createSuperagent({
   workflowDirs = { builtin: workflowsDir(), global: path.join(defaultSuperagentRoot(), 'workflows') },
   transcripts = createTranscriptIndex(),
   templatesGlobalDir = path.join(path.dirname(workflowDirs.global), 'templates'),
+  pushTimeoutMs = PUSH_TIMEOUT_MS,
 }) {
   const runner = createRunner({ registry, store, git, now, idImpl, logImpl, beforeSession: inPlaceGate });
   const accounting = createAccounting({ store, transcripts, isLive: (sessionId) => sessionId != null && registry.get(sessionId) != null, now, logImpl });
@@ -1144,7 +1147,7 @@ export function createSuperagent({
           if (err?.partial) await removeHalfMade(jobId, repo, err.partial);
           throw err;
         }
-        await store.append(jobId, { type: 'worktree-created', repo: repo.id, worktree: made.worktree, branch: made.branch, baseSha: made.baseSha, settingsCopy: made.settingsCopy, ...(inPlace && { inPlace: true }) });
+        await store.append(jobId, { type: 'worktree-created', repo: repo.id, worktree: made.worktree, branch: made.branch, baseSha: made.baseSha, settingsCopy: made.settingsCopy, parentBranch: made.parentBranch ?? null, ...(inPlace && { inPlace: true }) });
       }
       if (stopped()) await recordProvisioningStop(jobId);
       else await store.append(jobId, { type: 'job-provisioned' });
@@ -1229,6 +1232,7 @@ export function createSuperagent({
       commitTests: commitTests ?? resolved.commitTests,
       testPaths: resolved.testPaths,
       branchTemplate: templateFor(resolved.branchTemplates, recorded?.workflow?.id ?? null),
+      mergeOnAccept: templateFor(resolved.mergeOnAccept, recorded?.workflow?.id ?? null) === true,
     };
     provisioningNow.add(jobId);
     known.add(jobId);
@@ -1304,24 +1308,84 @@ export function createSuperagent({
     }
   }
 
+  // Merges `branch` into every repo's parent, or into none: a failure undoes
+  // the repos already merged and names any it could not undo.
+  async function mergeAll(job, branch) {
+    const done = [];
+    for (const repo of job.repos) {
+      try {
+        const result = await mergeRepo({ git, repo, branch, tempDir: path.join(worktreesRoot, `${job.slug}-merge`, repo.id) });
+        done.push({ repo, result });
+      } catch (err) {
+        const left = [];
+        for (const d of done.reverse()) {
+          if (!(await undoMerge({ git, repo: d.repo, result: d.result, branch }))) left.push(d.repo.id);
+        }
+        if (left.length > 0) err.message += `; undoing failed, so these repos are still merged: ${left.join(', ')}`;
+        else if (done.length > 0) err.message += '; the repos already merged were undone';
+        throw err;
+      }
+    }
+    return done.map((d) => d.result);
+  }
+
+  // The workspace goes only once its artifacts are snapshotted (the view
+  // reads them from there until then).
+  async function snapshotsDone(job) {
+    accounting.enqueue([job]);
+    let timer;
+    const waited = new Promise((resolve) => {
+      timer = setTimeout(resolve, SNAPSHOT_WAIT_MS);
+    });
+    await Promise.race([accounting.idle(), waited]);
+    clearTimeout(timer);
+    return accounting.snapshotsSettled(job);
+  }
+
+  async function pushAndClean(job, branch) {
+    const keepWorktree = (await snapshotsDone(job)) ? null : 'its artifact snapshots are not finished; remove both by hand';
+    const results = [];
+    for (const m of job.merge.repos) {
+      const repo = job.repos.find((r) => r.id === m.repo);
+      const cwd = repo.toplevel ?? repo.origin;
+      const push = await pushParent({ git, cwd, parent: m.parent, timeoutMs: pushTimeoutMs });
+      const clean = push.pushed ? await removeJobBranch({ git, repo, branch, parent: m.parent, keepWorktree }) : { worktreeRemoved: false, branchDeleted: false, notes: [] };
+      if (!push.pushed) log(`job ${job.jobId}: ${push.error}`);
+      for (const note of clean.notes) log(`job ${job.jobId}: ${note}`);
+      results.push({ repo: m.repo, ...push, ...clean });
+    }
+    return appendConfirmed(job.jobId, { type: 'job-pushed', repos: results }, (j) => j.merge?.repos.every((r) => r.pushed !== null));
+  }
+
   // `branch`, when given and different, is the name the job's branch takes
-  // in every repo before the job is accepted.
-  function accept(jobId, { needsYouSeq, branch } = {}) {
+  // in every repo before the job is accepted. `merge: true` then merges it
+  // into each repo's parent before job-accepted, and pushes and cleans up
+  // after it (a failed push keeps the job accepted).
+  function accept(jobId, { needsYouSeq, branch, merge } = {}) {
     return withJob(jobId, async () => {
       const job = await requireJob(jobId);
       requireSeen(job, needsYouSeq);
       requireReadyToTry(job);
       if (branch != null && typeof branch !== 'string') throw fail('ERR_INVALID_BRANCH', 'superagent: a branch name must be text');
+      if (merge !== undefined && typeof merge !== 'boolean') throw fail('ERR_INVALID_REQUEST', 'superagent: merge must be true or false');
+      if (merge === true) {
+        const offer = mergeOffer(job);
+        if (!offer.available) throw fail('ERR_MERGE_UNAVAILABLE', `superagent: ${offer.note}`);
+      }
       const from = job.finalBranch ?? job.branch;
       const to = branch?.trim() || from;
       if (to !== from) {
         await renameBranch(job, from, to);
         await appendConfirmed(jobId, { type: 'branch-renamed', from, to }, (j) => j.finalBranch === to);
       }
-      const accepted = await appendConfirmed(jobId, { type: 'job-accepted' }, (j) => j.state === 'done');
-      releaseIfFinished(jobId);
-      await archive(accepted);
-      return accepted;
+      const merged = merge === true ? await mergeAll(store.get(jobId), to) : null;
+      const accepted = await appendConfirmed(jobId, { type: 'job-accepted', ...(merged && { merged }) }, (j) => j.state === 'done');
+      try {
+        await archive(accepted);
+        return merged ? await pushAndClean(accepted, to) : accepted;
+      } finally {
+        releaseIfFinished(jobId);
+      }
     });
   }
 

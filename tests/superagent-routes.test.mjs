@@ -220,7 +220,7 @@ test('an answer must name the needs-you it was written for; a stale one is a 409
   const current = await api('/api/superagent/jobs/job-1/answer', { method: 'POST', body: { text: 'Use cookies', needsYouSeq: 7 } });
   assert.equal(current.status, 200);
   await api('/api/superagent/jobs/job-1/accept', { method: 'POST', body: { needsYouSeq: 9 } });
-  assert.deepEqual(calls, [4, 7, { needsYouSeq: 9, branch: undefined }]);
+  assert.deepEqual(calls, [4, 7, { needsYouSeq: 9, branch: undefined, merge: undefined }]);
 });
 
 test('accept passes the branch through, refuses a non-text branch before the supervisor, and maps rename errors', async (t) => {
@@ -249,11 +249,36 @@ test('accept passes the branch through, refuses a non-text branch before the sup
   const taken = await api('/api/superagent/jobs/job-1/accept', { method: 'POST', body: { branch: 'taken' } });
   assert.deepEqual([taken.status, taken.body.code], [400, 'ERR_BRANCH_EXISTS']);
   assert.deepEqual(calls, [
-    { needsYouSeq: 9, branch: 'bugfix/1-x' },
-    { needsYouSeq: undefined, branch: 'a..b' },
-    { needsYouSeq: undefined, branch: 'broken' },
-    { needsYouSeq: undefined, branch: 'taken' },
+    { needsYouSeq: 9, branch: 'bugfix/1-x', merge: undefined },
+    { needsYouSeq: undefined, branch: 'a..b', merge: undefined },
+    { needsYouSeq: undefined, branch: 'broken', merge: undefined },
+    { needsYouSeq: undefined, branch: 'taken', merge: undefined },
   ]);
+});
+
+test('accept passes merge through, refuses a non-boolean merge before the supervisor, and maps merge errors', async (t) => {
+  const calls = [];
+  const codes = { conflict: 'ERR_MERGE_CONFLICT', failed: 'ERR_MERGE_FAILED', unavailable: 'ERR_MERGE_UNAVAILABLE' };
+  const supervisor = {
+    accept: async (jobId, opts) => {
+      calls.push(opts);
+      if (codes[opts.branch]) throw Object.assign(new Error(`superagent: ${opts.branch}`), { code: codes[opts.branch] });
+      return job({ jobId, state: 'done' });
+    },
+  };
+  const api = await serve(t, { host: fakeHost({ supervisor }) });
+  for (const merge of ['true', 1, null, {}]) {
+    const res = await api('/api/superagent/jobs/job-1/accept', { method: 'POST', body: { needsYouSeq: 9, merge } });
+    assert.deepEqual([res.status, res.body.code, res.body.error], [400, 'ERR_INVALID_REQUEST', 'merge must be true or false'], JSON.stringify(merge));
+  }
+  assert.deepEqual(calls, []);
+  const ok = await api('/api/superagent/jobs/job-1/accept', { method: 'POST', body: { needsYouSeq: 9, merge: true } });
+  assert.equal(ok.status, 200);
+  assert.deepEqual(calls, [{ needsYouSeq: 9, branch: undefined, merge: true }]);
+  for (const [branch, status] of [['conflict', 409], ['failed', 409], ['unavailable', 400]]) {
+    const res = await api('/api/superagent/jobs/job-1/accept', { method: 'POST', body: { branch, merge: true } });
+    assert.deepEqual([res.status, res.body.code], [status, codes[branch]], branch);
+  }
 });
 
 test('retry passes the needs-you and note through, requires the needs-you, and maps refusals', async (t) => {

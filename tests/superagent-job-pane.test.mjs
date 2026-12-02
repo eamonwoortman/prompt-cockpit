@@ -432,6 +432,21 @@ test('the branches card shows the final branch', () => {
   assert.doesNotMatch(text, /superagent\//);
 });
 
+test('the branches card shows a merge, its push and cleanup, or why it was not pushed', () => {
+  const { root, pane } = mount();
+  const merged = { repo: 'FallGuys', parent: 'main', how: 'fast-forward', pushed: true, error: null, worktreeRemoved: false, branchDeleted: true, notes: [] };
+  pane.render(detail({ status: 'done', reason: null, finalBranch: 'feature/x', merge: { repos: [merged] } }));
+  let text = root.querySelector('.sa-branches').textContent;
+  assert.match(text, /Merged into main \(fast-forward\)\./);
+  assert.match(text, /Pushed main\. Job branch deleted\./);
+  assert.doesNotMatch(text, /still on the job's branch/);
+  pane.render(detail({ status: 'done', reason: null, merge: { repos: [{ ...merged, how: 'merge', pushed: false, error: 'main has no upstream branch', branchDeleted: false, notes: ['kept it'] }] } }));
+  text = root.querySelector('.sa-branches').textContent;
+  assert.match(text, /Merged into main \(merge commit\)\./);
+  assert.match(text, /Not pushed: main has no upstream branch/);
+  assert.match(text, /kept it/);
+});
+
 test('branches and tasks are still listed', () => {
   const { root, pane } = mount();
   pane.render(detail({ tasks: [{ id: 'T1', title: 'Guard the loader', done: true }, { id: 'T2', title: 'Add a test', done: false }] }));
