@@ -80,7 +80,7 @@ registerSystemRoutes(router);
 registerAutopilotRoutes(router, { store: autopilotStore, log: autopilotLog, supervisor: autopilot, registry });
 registerSuperagentRoutes(router, { host: superagentHost, registry, retrospective: { seedDefaults: seedSessionDefaults } });
 registerNotificationRoutes(router, { autopilot, host: superagentHost });
-registerSessionActionRoutes(router, { sessionPolicy });
+registerSessionActionRoutes(router, { sessionPolicy, companionForSession: (id) => superagentHost.companionForSession(id) });
 
 const server = createServer((req, res) => {
   handleRequest(req, res).catch((err) => {
