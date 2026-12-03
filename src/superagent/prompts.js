@@ -274,6 +274,9 @@ export async function buildWorkerPrompt({ role, job, phase, attempt, projectDir 
     title: job.title,
     mode: job.mode,
     idea: job.idea,
+    ...(job.attachments?.length > 0 && {
+      attachments: job.attachments.map((a) => ({ label: a.label, name: a.name, path: `${ledgerArtifactRoot(job.jobId)}/${a.file}`, type: a.type, size: a.size })),
+    }),
     repos: primaryFirst.map((r) => ({
       id: r.id,
       worktree: r.worktree,
