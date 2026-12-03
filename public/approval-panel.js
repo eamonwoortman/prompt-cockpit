@@ -1,3 +1,5 @@
+import { renderQuestionStepper, createStepperState } from './question-stepper.js';
+
 // Approval banner (plain tool-call allow/deny, ExitPlanMode's plan review,
 // and AskUserQuestion's pill-form) - the one gate every tool call routes
 // through (session.js's canUseTool). Owns the queue/pending-request state
@@ -22,10 +24,28 @@ export function initApprovalPanel({
   tabChrome,
   postDecision, // async ({ requestId, decision, updatedInput, alwaysAllow, message }) => void
   sendFollowUpInput, // (text) => void - plan review's "append more before approving"
+  isLiveWorker = () => false, // a live superagent worker's AskUserQuestion gets the stepper
 }) {
   let pendingApprovalRequestId = null;
   let pendingApprovalToolName = null; // gates planReviewControls/rejectBtn's label - only ExitPlanMode gets the plan-review treatment
   const approvalQueue = [];
+  const drafts = new Map(); // requestId -> stepper state, survives a re-render of the same request
+  let stepper = null;
+
+  function clearBanner() {
+    if (stepper) {
+      stepper.destroy();
+      stepper = null;
+    }
+    approvalBanner.hidden = true;
+    questionForm.hidden = true;
+    questionForm.innerHTML = '';
+    questionForm.onsubmit = null;
+    alwaysAllowScope.value = '';
+    planReviewControls.hidden = true;
+    pendingApprovalRequestId = null;
+    pendingApprovalToolName = null;
+  }
 
   function updateApprovalQueueCount() {
     if (!approvalQueueCountEl) return;
@@ -61,12 +81,17 @@ export function initApprovalPanel({
 
     if (request.toolName === 'AskUserQuestion' && Array.isArray(request.input?.questions)) {
       approvalPlain.hidden = true;
-      renderQuestionForm(request);
+      if (isLiveWorker()) renderLiveStepper(request);
+      else renderQuestionForm(request);
       questionForm.hidden = false;
       approvalBanner.hidden = false;
       tabChrome.setNeedsAttention(true);
       updateApprovalQueueCount();
       return;
+    }
+    if (stepper) {
+      stepper.destroy();
+      stepper = null;
     }
     questionForm.hidden = true;
     questionForm.innerHTML = '';
@@ -108,7 +133,26 @@ export function initApprovalPanel({
   // Submit for the whole set. `answers` must be keyed by the *exact* question
   // text (confirmed against the tool's own schema/checkPermissions handler -
   // see the investigation that found this) - not an index, not the header.
+  function renderLiveStepper(request) {
+    if (stepper) stepper.destroy();
+    questionForm.innerHTML = '';
+    questionForm.onsubmit = (event) => event.preventDefault();
+    const questions = request.input.questions || [];
+    const requestId = request.requestId;
+    stepper = renderQuestionStepper(questionForm, {
+      questions,
+      state: drafts.get(requestId) ?? createStepperState(questions),
+      onChange: (state) => drafts.set(requestId, state),
+      onSubmit: (answers) => sendDecision('allow', { questions, answers }),
+      onSkip: () => sendDecision('deny'),
+    });
+  }
+
   function renderQuestionForm(request) {
+    if (stepper) {
+      stepper.destroy();
+      stepper = null;
+    }
     questionForm.innerHTML = '';
     const questions = request.input.questions || [];
     const state = new Map(); // question text -> { selected: Set<label>, otherEl }
@@ -214,16 +258,27 @@ export function initApprovalPanel({
   // default when this is undefined, same as it always has for a plain deny.
   async function sendDecision(decision, updatedInput, alwaysAllow, message) {
     if (!pendingApprovalRequestId) return;
-    await postDecision({ requestId: pendingApprovalRequestId, decision, updatedInput, alwaysAllow, message });
-    approvalQueue.shift();
-    approvalBanner.hidden = true;
-    questionForm.hidden = true;
-    questionForm.innerHTML = '';
-    alwaysAllowScope.value = '';
-    planReviewControls.hidden = true;
-    pendingApprovalRequestId = null;
-    pendingApprovalToolName = null;
-    if (approvalQueue.length) renderBanner(approvalQueue[0]);
+    const requestId = pendingApprovalRequestId;
+    await postDecision({ requestId, decision, updatedInput, alwaysAllow, message });
+    resolved(requestId);
+  }
+
+  // The request is gone (answered here, answered elsewhere, or cancelled):
+  // drop it from the queue and, if it was the one on screen, clear the banner
+  // and show the next. A no-op for an id already removed by a frame that
+  // arrived before sendDecision's own await resolved.
+  function resolved(requestId) {
+    drafts.delete(requestId);
+    const i = approvalQueue.findIndex((r) => r.requestId === requestId);
+    if (i < 0) return;
+    approvalQueue.splice(i, 1);
+    if (requestId === pendingApprovalRequestId) {
+      clearBanner();
+      if (approvalQueue.length) renderBanner(approvalQueue[0]);
+      else updateApprovalQueueCount();
+    } else {
+      updateApprovalQueueCount();
+    }
   }
 
   approveBtn.addEventListener('click', () => {
@@ -256,13 +311,10 @@ export function initApprovalPanel({
   // still occupy queue[0].
   function reset() {
     approvalQueue.length = 0;
-    pendingApprovalRequestId = null;
-    pendingApprovalToolName = null;
-    approvalBanner.hidden = true;
-    questionForm.hidden = true;
-    questionForm.innerHTML = '';
+    drafts.clear();
+    clearBanner();
     updateApprovalQueueCount();
   }
 
-  return { enqueue, reset };
+  return { enqueue, reset, resolved };
 }
