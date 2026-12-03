@@ -336,7 +336,7 @@ export function nudgeText(kind, attempt) {
 
 export const HAND_OVER_TEXT = 'The user is handing over. Write your outputs now and publish result.json in the attempt folder (result.json.tmp, then rename).';
 
-export const LIVE_START_TEXT = (reason) => `The user is joining this session (you asked: ${reason}). From now on they are here: ask them directly, work it out together, and publish result.json when they say they are done. Never publish a blocked question.`;
+export const LIVE_START_TEXT = (reason) => `The user is joining this session (you asked: ${reason}). From now on they are here: ask them through AskUserQuestion, work it out together, and publish result.json when they say they are done. Never publish a blocked question.`;
 
 // A job that commits its artifacts predates modes, so it never runs live.
 export const liveInvalidText = (error, dir) => `${nudgeText('invalid-result', { dir, ledger: true, error })} Tell the user what you are fixing.`;

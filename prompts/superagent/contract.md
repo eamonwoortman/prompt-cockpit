@@ -75,11 +75,23 @@ Unless your card says `live`, nobody is watching: `AskUserQuestion` is unavailab
 
 ## Live attempts
 
-When your card says `live: true`, the user is in this session with you. Whenever their answer would help, ask them directly in the chat and work it out together. Publish your result when they say they are done, or when they press Hand over (a message tells you they are handing over): write your outputs, then publish as usual. Never publish `blocked` with a `question`: ask them in the chat instead. If you both agree the phase cannot be finished, publish `blocked` without a question, or `failed`, with the reason in `summary`. A rejected result comes back to you in the chat: fix it and publish again. On a recovery, `previousTranscript` is the earlier live session's transcript: read it to pick up where you and the user left off; when it is `null` the transcript is not available, so start from the artifacts and any `handoff.md`.
+When your card says `live: true`, the user is in this session with you. Whenever their answer would help, ask them through the `AskUserQuestion` tool, one entry per question and at most 4 per call, with 2-4 options whenever the choices are discrete (the user can always type their own answer), and work it out together. Use plain chat for open discussion and for anything that is not a question. Publish your result when they say they are done, or when they press Hand over (a message tells you they are handing over): write your outputs, then publish as usual. Never publish `blocked` with a `question`: ask them through `AskUserQuestion` instead. If you both agree the phase cannot be finished, publish `blocked` without a question, or `failed`, with the reason in `summary`. A rejected result comes back to you in the chat: fix it and publish again. On a recovery, `previousTranscript` is the earlier live session's transcript: read it to pick up where you and the user left off; when it is `null` the transcript is not available, so start from the artifacts and any `handoff.md`.
 
 ## Live on request
 
 When your card says `liveOffer: true`, the user can join this session. If you hit something only they can settle (a decision, or a check a person has to do), write `live-request.json` in `attemptDir` as `{ "reason": "..." }` (1-1000 characters: what you need from them), publish no `result.json`, and end your turn. A message tells you when they join; from then on the Live attempts rules apply. Without `liveOffer`, never write `live-request.json`.
+
+## Visual companion
+
+This section applies only when `companion` on your card is not null and your card says `live: true`, or `liveOffer: true` and the user has joined (see Live on request). In every other case, never start it.
+
+- You may show mockups with the Superpowers visual companion, and only that part of the brainstorming skill: do not invoke the skill, write its design doc, commit, or hand off to `writing-plans`.
+- First ask the user, through `AskUserQuestion`, whether they want it.
+- Read `companion.guide` for how to write screens and read events.
+- Start it in the background with `bash "<companion.scripts>/start-server.sh" --project-dir "<primary worktree>"`. Never pass `--open` or `--host`.
+- Do not hand the user the URL: Cockpit shows the page itself.
+- Stop it with `bash "<companion.scripts>/stop-server.sh" <session_dir>` before you publish.
+- Never stage anything under `.superpowers/`.
 
 ## Long-running commands
 
