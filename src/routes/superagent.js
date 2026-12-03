@@ -245,7 +245,9 @@ export function registerSuperagentRoutes(router, { host, registry, readArtifactI
       const job = await readJob(host, id);
       const usage = await settled(() => host.read((sv) => sv.usageForJob(id)));
       const states = await settled(() => host.read((sv) => sv.artifactStates(id)));
+      const liveTurn = await settled(() => host.read((sv) => sv.liveTurn(id)));
       return respondJson(res, 200, jobDetail(job, {
+        liveTurn: liveTurn ?? null,
         isLive,
         usageFor: (a) => usage?.get(a.attemptId)?.usage ?? null,
         transcriptFor: (a) => usage?.get(a.attemptId)?.transcript ?? null,

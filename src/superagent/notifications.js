@@ -16,7 +16,7 @@ function messageFor(job) {
   return `"${job.title}" is stuck: ${job.detail?.why ?? job.reason}`;
 }
 
-export function superagentNotifications(jobs) {
+export function superagentNotifications(jobs, { liveTurnFor = () => null } = {}) {
   const needing = jobs
     .filter((job) => job?.title && needsYouType(job) !== null)
     .map((job) => ({
@@ -30,8 +30,8 @@ export function superagentNotifications(jobs) {
   const turns = jobs
     .filter((job) => job?.title && job.state === 'running')
     .flatMap((job) => {
-      const turn = yourTurn(job);
-      return turn ? [{ kind: 'superagent', type: 'your-turn', key: turn.key, jobId: job.jobId, title: job.title, message: turn.text }] : [];
+      const turn = yourTurn(job, liveTurnFor(job.jobId));
+      return turn?.waiting ? [{ kind: 'superagent', type: 'your-turn', key: turn.key, jobId: job.jobId, title: job.title, message: turn.text }] : [];
     });
   return [...needing, ...turns];
 }

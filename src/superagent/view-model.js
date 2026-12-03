@@ -55,19 +55,39 @@ export function checkpointStage(job) {
 }
 export const checkpointText = (job) => `"${job.title}" finished ${checkpointStage(job)}: ${job.checkpoint?.feedback === false ? 'continue when ready' : 'continue or send feedback'}`;
 
-export function yourTurn(job) {
+function yourTurnTextFor(job, phase, status, requests, requestReason) {
+  const first = requests[0] ?? null;
+  if (status === 'question') {
+    const q = first?.questions?.[0];
+    const line = String(q?.question ?? q?.header ?? '').split(/\r?\n/)[0].slice(0, 120);
+    return `"${job.title}": question in ${phase}: ${line}`;
+  }
+  if (status === 'approval') return `"${job.title}": approve ${first?.displayName ?? first?.toolName ?? 'a request'} in ${phase}`;
+  return yourTurnText({ ...job, phaseId: phase }, requestReason);
+}
+
+export function yourTurn(job, live = null) {
   const a = (job.attempts ?? []).findLast((x) => x.liveChat && x.endedAt == null && x.outcome == null && x.sessionId != null);
   if (!a) return null;
   const requestReason = a.liveRequest ?? null;
+  const status = live?.status ?? 'working';
+  const waiting = status !== 'working';
+  const waitId = waiting ? live?.waitId ?? null : null;
+  const requests = live?.requests ?? [];
   return {
-    key: `superagent:${job.jobId}:live:${a.attemptId}`,
+    key: waiting ? `superagent:${job.jobId}:live:${a.attemptId}:${waitId}` : null,
     attemptId: a.attemptId,
     phase: a.phase,
     sessionId: a.sessionId,
     reason: requestReason ? 'requested' : 'creative',
     requestReason,
     handedOver: a.handedOver === true,
-    text: yourTurnText({ ...job, phaseId: a.phase }, requestReason),
+    status,
+    waiting,
+    waitId,
+    requests,
+    companion: null,
+    text: yourTurnTextFor(job, a.phase, status, requests, requestReason),
   };
 }
 
@@ -413,7 +433,7 @@ const usageShape = (usage) => (usage && usage.state !== 'unknown'
   ? { state: usage.state, knownCostUsd: usage.knownCostUsd, tokens: usage.tokens, byModel: usage.byModel, unpricedModels: usage.unpricedModels, complete: usage.complete }
   : null);
 
-export function jobDetail(job, { isLive = () => false, usageFor = () => null, transcriptFor = () => null, artifactStates = null } = {}) {
+export function jobDetail(job, { isLive = () => false, usageFor = () => null, transcriptFor = () => null, artifactStates = null, liveTurn = null } = {}) {
   const summary = jobSummary(job);
   if (isCorrupt(job)) {
     return { ...summary, idea: null, branch: null, repos: [], readyInputs: [], phases: [], tasks: null, attempts: [], artifacts: [], spend: spendView(job, []), router: routerView(job), needsYou: null, feedbackRounds: [], canGiveFeedback: false, yourTurn: null, lastUnchanged: null };
@@ -479,7 +499,7 @@ export function jobDetail(job, { isLive = () => false, usageFor = () => null, tr
     needsYou: needsYouView(job),
     feedbackRounds: feedbackRoundsView(job),
     canGiveFeedback: feedbackEligibility(job).ok,
-    yourTurn: yourTurn(job),
+    yourTurn: yourTurn(job, liveTurn),
     lastUnchanged: lastUnchanged(job),
   };
 }
