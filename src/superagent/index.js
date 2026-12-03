@@ -63,6 +63,7 @@ import { allowedActions, buildRouterRequest } from './router.js';
 import { createRunner } from './runner.js';
 import { RUNNABLE_KINDS, attemptsFor, buildFixTask, gatedOut, nextAction } from './sequencer.js';
 import { legacyPipeline } from './store.js';
+import { planAttachments, writeAttachments } from './attachments.js';
 import { createTranscriptIndex } from './transcripts.js';
 import { CONFIG_PIPELINE_ID, ROLE_NAME, loadWorkflows, resolvePromptPath, resolveWorkflowModels, sameWorkflowId, substituteArtifacts, workflowsDir } from './workflows.js';
 import { BRANCH_PREFIX, archiveLedger, checkRepo, createWorktree, defaultGit, ensureRepo, listOrphanWorktrees, removeAbortedWorktree, repoIds, repoToplevel, slugify } from './worktree.js';
@@ -213,6 +214,7 @@ export function createSuperagent({
   transcripts = createTranscriptIndex(),
   templatesGlobalDir = path.join(path.dirname(workflowDirs.global), 'templates'),
   pushTimeoutMs = PUSH_TIMEOUT_MS,
+  writeAttachmentsImpl = writeAttachments,
 }) {
   const runner = createRunner({ registry, store, git, now, idImpl, logImpl, beforeSession: inPlaceGate });
   const accounting = createAccounting({ store, transcripts, isLive: (sessionId) => sessionId != null && registry.get(sessionId) != null, now, logImpl });
@@ -1129,7 +1131,7 @@ export function createSuperagent({
   // stopJob aborts the controller before it queues behind this. An in-place
   // switch never gets the signal (killing it could leave index.lock in the
   // user's folder); the stop takes effect once it returns.
-  async function provision(job) {
+  async function provision(job, { attachments = [] } = {}) {
     const { jobId } = job;
     const controller = new AbortController();
     provisioning.set(jobId, controller);
@@ -1149,6 +1151,7 @@ export function createSuperagent({
         }
         await store.append(jobId, { type: 'worktree-created', repo: repo.id, worktree: made.worktree, branch: made.branch, baseSha: made.baseSha, settingsCopy: made.settingsCopy, parentBranch: made.parentBranch ?? null, ...(inPlace && { inPlace: true }) });
       }
+      if (!stopped() && attachments.length > 0) await writeAttachmentsImpl(ledgerDir(store.get(jobId)), attachments);
       if (stopped()) await recordProvisioningStop(jobId);
       else await store.append(jobId, { type: 'job-provisioned' });
     } catch (err) {
@@ -1179,7 +1182,8 @@ export function createSuperagent({
     return wanted;
   }
 
-  async function createJob({ title, idea, primaryRepo: primaryPath, additionalRepos = [], mode = 'automatic', fixture = null, workflow = null, inPlace = [], commitTests }) {
+  async function createJob({ title, idea, primaryRepo: primaryPath, additionalRepos = [], mode = 'automatic', fixture = null, workflow = null, inPlace = [], commitTests, attachments = [] }) {
+    const records = planAttachments(attachments);
     const origin = path.resolve(primaryPath);
     const resolved = config.resolve(origin);
     const folder = config.userFolders().entries;
@@ -1194,14 +1198,14 @@ export function createSuperagent({
     const marked = folders.map((repo) => ({ ...repo, inPlace: inPlaceSet.has(repo.origin) }));
     reserve(jobId, marked.map((repo) => ({ key: normaliseTop(repo.origin, platform), folder: repo.origin, inPlace: repo.inPlace })));
     try {
-      return await admitJob(jobId, marked, { title, idea, mode, slug, branch, pipeline, models, recorded, resolved, commitTests, userFolders: validFolders(folder) });
+      return await admitJob(jobId, marked, { title, idea, mode, slug, branch, pipeline, models, recorded, resolved, commitTests, userFolders: validFolders(folder), records });
     } finally {
       if (store.get(jobId)) releaseIfFinished(jobId);
       else release(jobId);
     }
   }
 
-  async function admitJob(jobId, marked, { title, idea, mode, slug, branch, pipeline, models, recorded, resolved, commitTests, userFolders }) {
+  async function admitJob(jobId, marked, { title, idea, mode, slug, branch, pipeline, models, recorded, resolved, commitTests, userFolders, records = [] }) {
     const checked = await checkRepos(jobId, marked, { slug, branch });
     const repos = marked.map(({ inPlace, ...repo }, i) => ({
       ...repo,
@@ -1233,6 +1237,7 @@ export function createSuperagent({
       testPaths: resolved.testPaths,
       branchTemplate: templateFor(resolved.branchTemplates, recorded?.workflow?.id ?? null),
       mergeOnAccept: templateFor(resolved.mergeOnAccept, recorded?.workflow?.id ?? null) === true,
+      ...(records.length > 0 && { attachments: records.map(({ n, label, kind, name, type, size, sha256, file }) => ({ n, label, kind, name, type, size, sha256, file })) }),
     };
     provisioningNow.add(jobId);
     known.add(jobId);
@@ -1243,7 +1248,7 @@ export function createSuperagent({
         } catch (err) {
           if (!(await store.load(jobId).catch(() => null))) throw err;
         }
-        return provision(store.get(jobId));
+        return provision(store.get(jobId), { attachments: records });
       });
     } catch (err) {
       if (!store.get(jobId)) known.delete(jobId);
