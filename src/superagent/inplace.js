@@ -107,8 +107,7 @@ function ledgerDirRel(jobId) {
 
 // The local exclude file (never committed or shared), found through git so a
 // linked worktree gets its shared one. The line is added once, never removed.
-export async function addLedgerExclude({ git = defaultGit, folder, jobId, fsImpl = fsp }) {
-  const rule = `/${ledgerDirRel(jobId)}`;
+export async function addExcludeRule({ git = defaultGit, folder, rule, fsImpl = fsp }) {
   const res = await git(['rev-parse', '--git-path', 'info/exclude'], { cwd: folder });
   const rel = res.stdout.trim();
   if (res.code !== 0 || rel === '') throw new Error(`superagent: could not find the exclude file of ${folder}: ${res.stderr.trim()}`);
@@ -122,6 +121,10 @@ export async function addLedgerExclude({ git = defaultGit, folder, jobId, fsImpl
   if (text.split('\n').some((line) => line.trimEnd() === rule)) return;
   await fsImpl.mkdir(path.dirname(file), { recursive: true });
   await fsImpl.appendFile(file, `${text === '' || text.endsWith('\n') ? '' : '\n'}${rule}\n`);
+}
+
+export function addLedgerExclude({ git = defaultGit, folder, jobId, fsImpl = fsp }) {
+  return addExcludeRule({ git, folder, rule: `/${ledgerDirRel(jobId)}`, fsImpl });
 }
 
 // `folder` is the repo top level and `expectedHead` the HEAD admitted at
