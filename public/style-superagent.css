@@ -487,3 +487,8 @@ body.view-superagent #superagentView {
 .sa-attachment-thumb { width: 40px; height: 40px; object-fit: cover; border-radius: 4px; flex: none; display: flex; align-items: center; justify-content: center; font-size: 22px; }
 .sa-attachment-text { display: flex; flex-direction: column; min-width: 0; flex: 1; overflow-wrap: anywhere; }
 .sa-attachment-name { font-size: 12px; color: var(--muted); }
+
+.sa-idea-field { position: relative; }
+.sa-idea-field.sa-drop-active textarea { outline: 2px dashed var(--accent, #6aa7ff); outline-offset: 2px; opacity: 0.85; }
+.sa-idea-field.sa-drop-active::after { content: 'Drop files to attach'; position: absolute; right: 8px; bottom: 8px; padding: 2px 8px; border-radius: 4px; font-size: 12px; background: var(--accent, #6aa7ff); color: #000; pointer-events: none; }
+.sa-idea-field.sa-drop-over textarea { outline-style: solid; outline-width: 3px; background: color-mix(in srgb, var(--accent, #6aa7ff) 15%, transparent); opacity: 1; }
