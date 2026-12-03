@@ -12,8 +12,10 @@ const PUBLIC_DIR = path.join(__dirname, '..', 'public');
 // stream-join.js is Grok token-join whitespace (also imported by grok-messages.js);
 // autopilot-schedule.js is due-ness/window/back-off math, so the panel's
 // "next run" label and the supervisor's own precondition check are literally
-// the same code rather than two implementations that drift.
-const SHARED_SRC_FILES = new Set(['permissions.js', 'stream-join.js', 'autopilot-schedule.js', 'notify-dedupe.js']);
+// the same code rather than two implementations that drift. attachment-rules.js
+// is the attachment type/size table, so the New job dialog's pre-check and the
+// server's check cannot disagree.
+const SHARED_SRC_FILES = new Set(['permissions.js', 'stream-join.js', 'autopilot-schedule.js', 'notify-dedupe.js', 'attachment-rules.js']);
 
 const CONTENT_TYPES = {
   '.html': 'text/html; charset=utf-8',
