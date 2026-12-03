@@ -4,9 +4,26 @@
 // create a circular import, since server.js is what wires the route modules
 // together).
 
-export async function readJsonBody(req) {
+// `maxBytes` (optional) caps the body: an oversized request is drained rather
+// than buffered, then rejected with ERR_BODY_TOO_LARGE so the caller can still
+// answer on the same connection.
+export async function readJsonBody(req, { maxBytes } = {}) {
   const chunks = [];
-  for await (const chunk of req) chunks.push(chunk);
+  let size = 0;
+  let tooLarge = false;
+  for await (const chunk of req) {
+    if (tooLarge) continue;
+    size += chunk.length;
+    if (maxBytes != null && size > maxBytes) {
+      tooLarge = true;
+      chunks.length = 0;
+      continue;
+    }
+    chunks.push(chunk);
+  }
+  if (tooLarge) {
+    throw Object.assign(new Error(`request body too large (max ${maxBytes} bytes)`), { code: 'ERR_BODY_TOO_LARGE' });
+  }
   if (chunks.length === 0) return {};
   try {
     const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
