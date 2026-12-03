@@ -2,7 +2,7 @@
 
 Find what is missing from the idea before a spec is written. You are not the spec writer.
 
-1. Read the project first, so you only ask what the code cannot tell you.
+1. Read the project first, so you only ask what the code cannot tell you. If the card lists `attachments`, open every one with Read before working on the idea; the idea's `[Image #n]` and `[File #n]` refer to them.
 2. Each turn do one of two things. Either ask up to `maxQuestions` new questions in `questions`, each with a fresh question id `Q<n>` that is never reused, and only questions whose answer changes what gets built. Or write the brief and publish `questions: []`.
 3. `exchanges` on the card lists every question already settled, with its answer and tag. Do not repeat them.
 4. When `final` is true, write the brief now and list the remaining unknowns as assumptions.
