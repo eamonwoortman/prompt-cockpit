@@ -1487,6 +1487,15 @@ export function createSuperagent({
     });
   }
 
+  function liveTurn(jobId) {
+    try {
+      const attempt = store.get(jobId)?.attempts.find((a) => a.liveChat && !a.outcome && a.sessionId);
+      return attempt ? runner.liveTurn(attempt.sessionId) : null;
+    } catch {
+      return null;
+    }
+  }
+
   // Sends first, then records: a failed send records nothing and may be
   // pressed again. One per attempt.
   function handOver(jobId, attemptId) {
@@ -1646,5 +1655,5 @@ export function createSuperagent({
     return listOrphanWorktrees({ git, repos, knownBranches });
   }
 
-  return { start, stop, dispose, ownsSession: runner.ownsSession, isLiveChat: runner.isLiveChat, tick, drain, createJob, listWorkflows, settings, setUserFolders, promptHistory, listJobTemplates, createJobTemplate, updateJobTemplate, deleteJobTemplate, accept, giveFeedback, answerQuestion, answerCheckpoint, handOver, retryJob, renameJob, stopJob, listJobs, getJob, orphanWorktrees, usageForJob, transcriptFor, artifactStates, jobDir: store.jobDir };
+  return { start, stop, dispose, ownsSession: runner.ownsSession, isLiveChat: runner.isLiveChat, liveOf: runner.liveOf, liveTurn, tick, drain, createJob, listWorkflows, settings, setUserFolders, promptHistory, listJobTemplates, createJobTemplate, updateJobTemplate, deleteJobTemplate, accept, giveFeedback, answerQuestion, answerCheckpoint, handOver, retryJob, renameJob, stopJob, listJobs, getJob, orphanWorktrees, usageForJob, transcriptFor, artifactStates, jobDir: store.jobDir };
 }
