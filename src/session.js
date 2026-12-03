@@ -199,7 +199,7 @@ function mergeHooks(base, extra) {
  * canUseTool so every call reaches onApprovalRequest; only the superagent
  * runner passes it.
  */
-export function startSession({ cwd, resume, model, effort, permissionMode, turnIndexOffset = 0, onMessage, onStateChange, onError, onApprovalRequest, onQueueChange, onMcpAuthRequest, onMcpAuthResolved, sdkOptions, queryImpl = query }) {
+export function startSession({ cwd, resume, model, effort, permissionMode, turnIndexOffset = 0, onMessage, onStateChange, onError, onApprovalRequest, onApprovalCancelled, onQueueChange, onMcpAuthRequest, onMcpAuthResolved, sdkOptions, queryImpl = query }) {
   const inputQueue = createInputQueue();
   let currentMode = permissionMode || 'default';
   const resultEpoch = createResultEpochTracker();
@@ -344,7 +344,18 @@ ${sdkOptions.appendSystemPrompt}` : ASK_SYSTEM_PROMPT_APPEND },
         }
         return new Promise((resolve) => {
           const requestId = randomUUID();
-          pendingApprovals.set(requestId, { resolve, toolName });
+          const signal = opts?.signal;
+          const cancel = () => {
+            if (!pendingApprovals.delete(requestId)) return;
+            resolve({ behavior: 'deny', message: 'Cancelled.' });
+            onApprovalCancelled?.(requestId);
+          };
+          if (signal?.aborted) {
+            resolve({ behavior: 'deny', message: 'Cancelled.' });
+            return;
+          }
+          pendingApprovals.set(requestId, { resolve, toolName, detach: () => signal?.removeEventListener('abort', cancel) });
+          signal?.addEventListener('abort', cancel, { once: true });
           onApprovalRequest?.({ requestId, toolName, input, title: opts.title, displayName: opts.displayName });
         });
       },
@@ -676,6 +687,7 @@ ${sdkOptions.appendSystemPrompt}` : ASK_SYSTEM_PROMPT_APPEND },
     const entry = pendingApprovals.get(requestId);
     if (!entry) return false;
     pendingApprovals.delete(requestId);
+    entry.detach?.();
     const scope = decision?.alwaysAllow === true ? 'session' : decision?.alwaysAllow;
     if ((scope === 'session' || scope === 'project') && decision.behavior === 'allow') {
       alwaysAllowTools.add(entry.toolName);

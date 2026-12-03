@@ -362,6 +362,7 @@ export function createSession({ cwd, resume, name, model, permissionMode, histor
       onStateChange: (state) => setState(id, state),
       onError: (err) => handleError(id, err),
       onApprovalRequest: (request) => handleApprovalRequest(id, request),
+      onApprovalCancelled: (requestId) => handleApprovalResolved(id, requestId),
       onQueueChange: (queue) => {
         row.queue = queue;
         broadcastQueue(id);
@@ -791,7 +792,22 @@ export function resolveApproval(id, requestId, decision) {
   if (!row) return false;
   const i = row.pendingApprovals.findIndex((r) => r.requestId === requestId);
   if (i >= 0) row.pendingApprovals.splice(i, 1);
-  return row.handle.resolveApproval(requestId, decision);
+  const result = row.handle.resolveApproval(requestId, decision);
+  if (result) broadcast(id, { type: 'cockpit:approval-resolved', requestId });
+  return result;
+}
+
+export function pendingApprovalsOf(id) {
+  const row = sessions.get(id);
+  return row ? [...row.pendingApprovals] : [];
+}
+
+function handleApprovalResolved(id, requestId) {
+  const row = sessions.get(id);
+  if (!row) return;
+  const i = row.pendingApprovals.findIndex((r) => r.requestId === requestId);
+  if (i >= 0) row.pendingApprovals.splice(i, 1);
+  broadcast(id, { type: 'cockpit:approval-resolved', requestId });
 }
 
 // Refetches the full transcript and returns whatever falls before the
