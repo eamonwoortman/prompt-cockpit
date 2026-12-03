@@ -176,6 +176,8 @@ export function initSuperagentView() {
   ideaInput.required = true;
   ideaInput.rows = 8;
   ideaInput.placeholder = 'What should be built?';
+  const ideaField = el('label', 'sa-field sa-idea-field');
+  ideaField.append(el('span', 'sa-field-label', 'Idea'), ideaInput);
   const attachRules = { declaredKind, labelFor, ATTACHMENT_MAX_BYTES, ATTACHMENT_MAX_COUNT };
   let attachments = [];
   let nextN = 1;
@@ -378,7 +380,10 @@ export function initSuperagentView() {
       closeRecent();
     }
   });
-  newJobModal.addEventListener('close', () => closeRecent());
+  newJobModal.addEventListener('close', () => {
+    closeRecent();
+    clearDragHighlight();
+  });
   newJobModal.addEventListener('pointerdown', (e) => {
     if (recentOpen && !recentList.contains(e.target) && !recentBtn.contains(e.target) && e.target !== primaryInput) closeRecent();
   });
@@ -763,6 +768,36 @@ export function initSuperagentView() {
     e.preventDefault();
     addFiles(files);
   });
+  // Drop-target highlight: a counter of dragenter/dragleave pairs (child
+  // elements fire their own) says a file drag is inside the dialog; dragover
+  // says whether the pointer is over the idea field.
+  let dragDepth = 0;
+  const isFileDrag = (e) => Array.from(e.dataTransfer?.types ?? []).includes('Files');
+  function clearDragHighlight() {
+    dragDepth = 0;
+    ideaField.classList.remove('sa-drop-active', 'sa-drop-over');
+  }
+  newJobModal.addEventListener('dragenter', (e) => {
+    if (!isFileDrag(e)) return;
+    dragDepth++;
+    ideaField.classList.add('sa-drop-active');
+  });
+  newJobModal.addEventListener('dragover', (e) => {
+    if (!isFileDrag(e)) return;
+    e.preventDefault();
+    ideaField.classList.add('sa-drop-active');
+    ideaField.classList.toggle('sa-drop-over', ideaField.contains(e.target));
+  });
+  newJobModal.addEventListener('dragleave', (e) => {
+    if (!isFileDrag(e)) return;
+    dragDepth = Math.max(0, dragDepth - 1);
+    if (dragDepth === 0) clearDragHighlight();
+  });
+  newJobModal.addEventListener('drop', (e) => {
+    if (isFileDrag(e)) e.preventDefault();
+    clearDragHighlight();
+  });
+  document.addEventListener('dragend', clearDragHighlight);
   attachFileInput.addEventListener('change', () => {
     const files = Array.from(attachFileInput.files ?? []);
     attachFileInput.value = '';
@@ -780,6 +815,7 @@ export function initSuperagentView() {
 
   function resetForm() {
     form.reset();
+    clearDragHighlight();
     clearAttachments();
     closeRecent();
     primaryInPlace.sync();
@@ -803,7 +839,7 @@ export function initSuperagentView() {
   formBody.append(
     modeField,
     startFromField,
-    field('Idea', ideaInput),
+    ideaField,
     attachRow,
     attachmentsList,
     field('Title', titleInput),
