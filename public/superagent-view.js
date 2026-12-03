@@ -16,6 +16,7 @@ import { initDirBrowser } from '/dir-browser.js';
 import { initNotificationsPanel, requestBrowserNotifications, SUPERAGENT_TAB, SUPERAGENT_SELECT_MESSAGE } from '/notifications-panel.js';
 import { initHistoryPane } from '/history-pane.js';
 import { ARTIFACT_STATE, artifactErrorText, artifactFileName, artifactMimeType, createJobPane, modeBadge, renderArtifactBody, renderRouterLog } from '/superagent-job-pane.js';
+import { buildCompanionBlock, buildLiveTurnCard } from '/superagent-live-turn.js';
 import { createHandoff } from '/superagent-handoff.js';
 import { readyInputLabel, statusLabel, workflowLabel } from '/superagent-format.js';
 import { initPaneResizers } from '/superagent-panes.js';
@@ -783,21 +784,34 @@ export function initSuperagentView() {
     onInspect: (attempt) => inspect(attempt),
     onRetrospective: (selector) => retrospective(selector),
     onRename: (job) => openRename(job),
-    onOpenSession: (turn) => window.open(`/?attach=${encodeURIComponent(turn.sessionId)}`, '_blank'),
-    onHandOver: (jobId, turn) => handOver(jobId, turn),
     stopButton: () => stopButton(middleError),
   });
 
-  // Not act(): the answer is the pane's "Hand-over sent", and the job is the
+  // Not act(): the answer is the card's "Hand-over sent", and the job is the
   // one the card was on, whatever is selected by the time it lands.
   async function handOver(jobId, turn) {
-    showError(middleError, null);
+    showError(rightError, null);
     try {
       await postJson(`/api/superagent/jobs/${encodeURIComponent(jobId)}/attempts/${encodeURIComponent(turn.attemptId)}/hand-over`);
       return true;
     } catch (err) {
-      showError(middleError, err);
+      showError(rightError, err);
       return false;
+    } finally {
+      refresh();
+    }
+  }
+
+  async function decideLive(jobId, turn, body) {
+    showError(rightError, null);
+    try {
+      await postJson(`/api/superagent/jobs/${encodeURIComponent(jobId)}/attempts/${encodeURIComponent(turn.attemptId)}/approval-decision`, body);
+      liveDrafts.delete(body.requestId);
+    } catch (err) {
+      if (err?.code === 'ERR_REQUEST_GONE') {
+        liveDrafts.delete(body.requestId);
+        showError(rightError, { message: 'Already answered in the session' });
+      } else showError(rightError, err);
     } finally {
       refresh();
     }
@@ -1272,9 +1286,48 @@ export function initSuperagentView() {
   const notifyRow = right.appendChild(el('div', 'sa-notify'));
   const rightError = right.appendChild(el('div', 'sa-error'));
   rightError.hidden = true;
+  const liveBox = right.appendChild(el('div'));
+  const companionBox = right.appendChild(el('div'));
   const needsYouBox = right.appendChild(el('div'));
   const routerBox = right.appendChild(el('div', 'sa-router'));
   let needsYouShown = null;
+  let liveShown = null;
+  let companionShown = null;
+  // Stepper drafts by request id and hand-over states by `${jobId}|${attemptId}`
+  // outlive the card's rebuilds.
+  const liveDrafts = new Map();
+  const handOverState = new Map();
+
+  function renderLive() {
+    const turn = detail?.jobId === selectedId ? detail.yourTurn : null;
+    const shown = turn
+      ? [detail.jobId, turn.attemptId, turn.status, turn.waitId, (turn.requests || []).length, turn.handedOver].join('|')
+      : 'none';
+    if (shown !== liveShown) {
+      liveShown = shown;
+      liveBox.textContent = '';
+      if (turn) {
+        const jobId = detail.jobId;
+        liveBox.append(buildLiveTurnCard(turn, {
+          jobId,
+          drafts: liveDrafts,
+          handOverState,
+          onOpenSession: (t) => window.open(`/?attach=${encodeURIComponent(t.sessionId)}`, '_blank'),
+          onHandOver: (id, t) => handOver(id, t),
+          onDecide: (body) => decideLive(jobId, turn, body),
+          onDraft: (requestId, state) => liveDrafts.set(requestId, state),
+        }));
+      }
+    }
+    const companion = turn?.companion ?? null;
+    const companionKey = companion ? `${detail.jobId}|${companion.state}|${companion.proxyPort}` : 'none';
+    if (companionKey !== companionShown) {
+      companionShown = companionKey;
+      companionBox.textContent = '';
+      const block = buildCompanionBlock(companion);
+      if (block) companionBox.append(block);
+    }
+  }
 
   function renderNotifyControl() {
     notifyRow.textContent = '';
@@ -1518,6 +1571,7 @@ export function initSuperagentView() {
 
   function renderRight() {
     renderNotifyControl();
+    renderLive();
     const needsYou = detail?.jobId === selectedId ? detail.needsYou : null;
     const loaded = needsYou?.type === 'ready-to-try'
       ? [...artifactCache.entries()].filter(([k, v]) => k.startsWith(`${needsYou.key}|`) && v).length

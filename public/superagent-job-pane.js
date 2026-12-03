@@ -221,10 +221,8 @@ export function stageState(group, phaseChip) {
   return { label: outcome.label, className: `outcome-${outcome.kind}` };
 }
 
-export function createJobPane({ root, onOpenArtifact = () => {}, onInspect = () => {}, onRetrospective = () => {}, onRename = () => {}, onOpenSession = () => {}, onHandOver = async () => false, stopButton = () => null }) {
+export function createJobPane({ root, onOpenArtifact = () => {}, onInspect = () => {}, onRetrospective = () => {}, onRename = () => {}, stopButton = () => null }) {
   const expanded = new Set();
-  // `${jobId}|${attemptId}` -> 'sending' | 'sent', until the poll's handedOver catches up.
-  const handOvers = new Map();
   // Stage groups start folded; one the operator opened stays open across polls.
   const openStages = new Set();
   // jobId -> selector key -> { status: 'starting' | 'error' | 'pending', error?, name? },
@@ -259,40 +257,6 @@ export function createJobPane({ root, onOpenArtifact = () => {}, onInspect = () 
     const spent = formatMoney(detail.spend?.total);
     if (spent) meta.push(spent === 'not available' ? 'spend not available' : `${spent} spent`);
     return [head, el('div', 'sa-jp-meta', meta.join(' · '))];
-  }
-
-  function yourTurnCard(detail) {
-    const turn = detail.yourTurn;
-    const { box } = card('Your turn', 'sa-your-turn');
-    box.append(el('div', 'sa-your-turn-phase', turn.phase));
-    box.append(el('div', 'sa-note', turn.reason === 'requested'
-      ? `The worker asked for you: ${turn.requestReason}`
-      : 'A creative stage: work it out with the worker in its chat.'));
-    const row = box.appendChild(el('div', 'sa-actions'));
-    const open = row.appendChild(el('button', 'btn btn-primary', 'Open session'));
-    open.type = 'button';
-    open.title = "Open the worker's chat in a new tab";
-    open.addEventListener('click', () => onOpenSession(turn));
-    const key = `${detail.jobId}|${turn.attemptId}`;
-    const state = turn.handedOver ? 'sent' : handOvers.get(key);
-    const hand = row.appendChild(el('button', 'btn', state === 'sent' ? 'Hand-over sent' : state === 'sending' ? 'Sending…' : 'Hand over'));
-    hand.type = 'button';
-    hand.disabled = Boolean(state);
-    hand.title = state === 'sent'
-      ? 'The worker was asked to write its outputs and result; it finishes once it has.'
-      : 'Ask the worker to write its outputs and result now';
-    hand.addEventListener('click', async () => {
-      handOvers.set(key, 'sending');
-      rerender();
-      if (await onHandOver(detail.jobId, turn)) handOvers.set(key, 'sent');
-      else handOvers.delete(key);
-      rerender();
-    });
-    return box;
-  }
-
-  function rerender() {
-    if (shownDetail) render(shownDetail);
   }
 
   function description(detail) {
@@ -568,7 +532,6 @@ export function createJobPane({ root, onOpenArtifact = () => {}, onInspect = () 
     const stageClass = stageClassFor(detail);
     return [
       ...header(detail),
-      detail.yourTurn ? yourTurnCard(detail) : null,
       detail.idea ? description(detail) : null,
       detail.phases.length ? timeline(detail) : null,
       attemptsCard(detail, stageClass),
