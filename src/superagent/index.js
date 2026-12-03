@@ -207,6 +207,7 @@ export function createSuperagent({
   budgetCheck = () => ({ allow: true }),
   stopTickDeadlineMs = 2_000,
   logImpl = console.error,
+  companionPathsImpl = undefined,
   platform = process.platform,
   router = null,
   workflowDirs = { builtin: workflowsDir(), global: path.join(defaultSuperagentRoot(), 'workflows') },
@@ -214,7 +215,7 @@ export function createSuperagent({
   templatesGlobalDir = path.join(path.dirname(workflowDirs.global), 'templates'),
   pushTimeoutMs = PUSH_TIMEOUT_MS,
 }) {
-  const runner = createRunner({ registry, store, git, now, idImpl, logImpl, beforeSession: inPlaceGate });
+  const runner = createRunner({ registry, store, git, now, idImpl, logImpl, beforeSession: inPlaceGate, ...(companionPathsImpl ? { companionPathsImpl } : {}) });
   const accounting = createAccounting({ store, transcripts, isLive: (sessionId) => sessionId != null && registry.get(sessionId) != null, now, logImpl });
   const known = new Set();
   const corrupt = new Map();

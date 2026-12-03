@@ -296,6 +296,7 @@ export async function buildWorkerPrompt({ role, job, phase, attempt, projectDir 
     handoff: attempt.handoff ?? null,
     ...(attempt.liveChat ? { live: true } : {}),
     ...(attempt.liveOnRequest && !attempt.liveChat ? { liveOffer: true } : {}),
+    ...(attempt.liveChat || attempt.liveOnRequest ? { companion: attempt.companion ?? null } : {}),
     ...(attempt.liveChat && attempt.recovery ? { previousTranscript: attempt.previousTranscript ?? null } : {}),
     ...(attempt.checkpointNote ? { checkpointNote: attempt.checkpointNote } : {}),
     ...(phase && briefReader(job)?.phase === phase.phase ? { briefLive: briefLive(job) } : {}),

@@ -60,7 +60,8 @@ import { writeJsonAtomic } from '../json-store.js';
 import { AUTO_ALLOW_MODES } from '../permissions.js';
 import { RESULT_FILE, attemptDir, outcomeForResult, primaryRepo, readResult, validateResult } from './results.js';
 import { HAND_OVER_TEXT, LIVE_START_TEXT, READ_ONLY_ROLES, READ_ONLY_TOOLS, buildWorkerPrompt, denyMessageFor, liveInvalidText, nudgeText } from './prompts.js';
-import { folderChangedEvent } from './inplace.js';
+import { addExcludeRule, folderChangedEvent } from './inplace.js';
+import { companionPaths } from './companion-paths.js';
 import { roundTriagePath } from './feedback.js';
 import { attemptContext, failureSignature } from './sequencer.js';
 import { defaultGit } from './worktree.js';
@@ -116,6 +117,12 @@ async function readLiveRequest(dir) {
   return reason.length >= 1 && reason.length <= LIVE_REASON_MAX_CHARS ? { state: 'valid', reason } : { state: 'invalid', error: `reason must be 1-${LIVE_REASON_MAX_CHARS} characters` };
 }
 
+async function writeBrainstormIgnore(worktree) {
+  const dir = path.join(worktree, '.superpowers', 'brainstorm');
+  await mkdir(dir, { recursive: true });
+  await writeFile(path.join(dir, '.gitignore'), '*\n');
+}
+
 export function createRunner({
   registry,
   store,
@@ -128,6 +135,9 @@ export function createRunner({
   writeJsonImpl = writeJsonAtomic,
   writeFileImpl = writeFile,
   beforeSession = null,
+  companionPathsImpl = companionPaths,
+  addExcludeRuleImpl = addExcludeRule,
+  writeBrainstormIgnoreImpl = writeBrainstormIgnore,
 }) {
   const lives = new Map();
   const bySession = new Map();
@@ -534,6 +544,18 @@ export function createRunner({
     };
   }
 
+  // Best-effort: the companion's mockups and port files must not show up in git.
+  async function ignoreBrainstorm(current) {
+    for (const r of current.repos ?? []) {
+      try {
+        if (r.inPlace === true) await addExcludeRuleImpl({ git, folder: r.worktree, rule: '/.superpowers/brainstorm/' });
+        else await writeBrainstormIgnoreImpl(r.worktree);
+      } catch (err) {
+        log(`could not ignore .superpowers/brainstorm/ in ${r.worktree}`, err);
+      }
+    }
+  }
+
   async function launch(job, action) {
     if (stopping) return { error: 'stopping' };
     const { jobId } = job;
@@ -630,6 +652,14 @@ export function createRunner({
     let blocked = await gate(live);
     if (blocked) return blocked;
 
+    let companion = null;
+    if (live.liveChat || live.liveOnRequest) {
+      try {
+        companion = (await companionPathsImpl()) ?? null;
+      } catch {
+        companion = null;
+      }
+    }
     let prompt;
     try {
       const current = store.get(jobId) ?? job;
@@ -648,6 +678,7 @@ export function createRunner({
           retryNote: action.retryNote ?? null,
           checkpointNote: action.checkpointNote ?? null,
           dir,
+          ...(live.liveChat || live.liveOnRequest ? { companion } : {}),
           ...contextOf(live),
         },
         projectDir: projectDirFor(current),
@@ -662,6 +693,7 @@ export function createRunner({
 
     const current = store.get(jobId) ?? job;
     const primary = primaryRepo(current);
+    if (live.liveChat || live.liveOnRequest) await ignoreBrainstorm(current);
     let row;
     try {
       row = registry.createSession({
