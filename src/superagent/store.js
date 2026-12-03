@@ -47,6 +47,13 @@ function resolveArtifacts(first, legacy) {
   return Object.fromEntries(Object.entries(base).map(([key, value]) => [key, `${root}/${value}`]));
 }
 
+function attachmentsOf(list) {
+  if (!Array.isArray(list)) return [];
+  return list
+    .filter((a) => a && Number.isInteger(a.n) && ['label', 'name', 'type', 'file'].every((k) => typeof a[k] === 'string'))
+    .map(({ n, label, kind, name, type, size, sha256, file }) => ({ n, label, kind, name, type, size, sha256, file }));
+}
+
 export function deriveJob(events) {
   const first = events[0];
   if (first?.type !== 'job-created') throw new Error('superagent: events must start with job-created');
@@ -77,6 +84,7 @@ export function deriveJob(events) {
     artifactRoot: first.artifactRoot === 'ledger' ? 'ledger' : null,
     artifacts: resolveArtifacts(first, legacy),
     userFolders: Array.isArray(first.userFolders) ? first.userFolders.filter((f) => typeof f === 'string') : typeof first.userFolder === 'string' ? [first.userFolder] : [],
+    attachments: attachmentsOf(first.attachments),
     prompts: structuredClone(first.prompts ?? {}),
     pipeline: legacy ? legacyPipeline(pipeline) : pipeline,
     models: structuredClone(first.models ?? {}),
