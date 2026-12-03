@@ -25,7 +25,7 @@ const LIVE_ACTIONS = new Set(['approval-decision', 'interrupt']);
 
 // `sessionPolicy(sessionId) => 'live' | 'watch-only' | 'normal'` is supplied
 // by server.js from the superagent host; absent, every session is normal.
-export function registerSessionActionRoutes(router, { sessionPolicy = () => 'normal' } = {}) {
+export function registerSessionActionRoutes(router, { sessionPolicy = () => 'normal', companionForSession = async () => null } = {}) {
   router.any('/api/sessions/:id/:action', async (req, res, url, { id, action }) => {
     const row = registry.get(id);
     if (!row) return respondJson(res, 404, { error: `unknown session: ${id}` });
@@ -45,6 +45,16 @@ export function registerSessionActionRoutes(router, { sessionPolicy = () => 'nor
       if (policy === 'watch-only' || (policy === 'live' && !LIVE_ACTIONS.has(action))) {
         return respondJson(res, 403, WATCH_ONLY_REFUSAL);
       }
+    }
+
+    if (action === 'companion' && req.method === 'GET') {
+      let companion = null;
+      try {
+        companion = (await companionForSession(id)) ?? null;
+      } catch {
+        companion = null;
+      }
+      return respondJson(res, 200, { companion });
     }
 
     if (action === 'mode' && req.method === 'POST') {
