@@ -442,6 +442,7 @@ const approvalPanel = initApprovalPanel({
   approvalQueueCountEl: document.getElementById('approvalQueueCount'),
   detailPane,
   tabChrome,
+  isLiveWorker: () => document.body.classList.contains('live-worker'),
   postDecision: (payload) => fetch(`/api/sessions/${sessionId}/approval-decision`, {
     method: 'POST',
     headers: { 'content-type': 'application/json', ...authHeaders() },
@@ -2383,6 +2384,8 @@ function connect(id, token, { reconnect = false } = {}) {
       applySession(payload.session);
     } else if (payload.type === 'cockpit:approval-request') {
       approvalPanel.enqueue(payload.request);
+    } else if (payload.type === 'cockpit:approval-resolved') {
+      approvalPanel.resolved(payload.requestId);
     } else if (payload.type === 'cockpit:usage') {
       statsPanel.update(payload.usage, payload.context, payload.rateLimits);
       // context.autoCompact comes from src/context-usage.js server-side:
