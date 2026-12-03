@@ -1,5 +1,6 @@
 // Finds the Superpowers visual companion a live worker started in its worktree.
 import fs from 'node:fs';
+import http from 'node:http';
 import net from 'node:net';
 import path from 'node:path';
 
@@ -117,4 +118,202 @@ export async function findCompanion({ worktree, since, fsImpl = fs.promises, pro
     }
     return null;
   }
+}
+
+function refuse(res, status, text) {
+  if (res.headersSent) {
+    res.destroy();
+    return;
+  }
+  res.writeHead(status, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' });
+  res.end(text);
+}
+
+function listenLoopback(server) {
+  return new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      server.off('error', reject);
+      resolve(server.address().port);
+    });
+  });
+}
+
+export function createCompanionProxies({
+  cockpitPort,
+  listenImpl = listenLoopback,
+  connectImpl = net.connect,
+  requestImpl = http.request,
+  logImpl = console.warn,
+} = {}) {
+  const proxies = new Map();
+  const pending = new Map();
+  const frameAncestors = `frame-ancestors http://127.0.0.1:${cockpitPort} http://localhost:${cockpitPort}`;
+
+  const log = (msg) => {
+    try {
+      logImpl?.(msg);
+    } catch {}
+  };
+
+  function build(attemptId, port, isAllowed) {
+    const sockets = new Set();
+    const track = (socket) => {
+      sockets.add(socket);
+      socket.once('close', () => sockets.delete(socket));
+      socket.on('error', () => {});
+    };
+    const entry = { attemptId, port, isAllowed, sockets, server: null, proxyPort: null, closed: false };
+    const server = http.createServer();
+    entry.server = server;
+    server.on('connection', track);
+
+    const hostOk = (host) => host === `127.0.0.1:${entry.proxyPort}` || host === `localhost:${entry.proxyPort}`;
+    const originOk = (origin) =>
+      origin === `http://127.0.0.1:${entry.proxyPort}` || origin === `http://localhost:${entry.proxyPort}`;
+    const allowed = async () => {
+      try {
+        return Boolean(await entry.isAllowed());
+      } catch {
+        return false;
+      }
+    };
+
+    function upstreamHeaders(req) {
+      const headers = {};
+      for (const [name, value] of Object.entries(req.headers)) headers[name] = value;
+      headers.host = `127.0.0.1:${port}`;
+      if (req.headers.origin !== undefined) headers.origin = `http://127.0.0.1:${port}`;
+      return headers;
+    }
+
+    server.on('request', async (req, res) => {
+      if (!hostOk(req.headers.host)) return refuse(res, 403, 'Forbidden');
+      if (req.headers.origin !== undefined && !originOk(req.headers.origin)) return refuse(res, 403, 'Forbidden');
+      if (!(await allowed()) || entry.closed) return refuse(res, 410, 'Companion closed');
+      const up = requestImpl({
+        host: '127.0.0.1',
+        port,
+        method: req.method,
+        path: req.url,
+        headers: upstreamHeaders(req),
+        agent: false,
+      });
+      up.on('socket', track);
+      up.on('response', (upRes) => {
+        const headers = { ...upRes.headers };
+        delete headers['x-frame-options'];
+        for (const name of Object.keys(headers)) {
+          if (name.toLowerCase() === 'content-security-policy') delete headers[name];
+        }
+        headers['content-security-policy'] = frameAncestors;
+        res.writeHead(upRes.statusCode, upRes.statusMessage, headers);
+        upRes.pipe(res);
+        upRes.on('error', () => res.destroy());
+      });
+      up.on('error', () => refuse(res, 502, 'Companion stopped'));
+      res.on('close', () => up.destroy());
+      req.pipe(up);
+    });
+
+    server.on('upgrade', async (req, socket, head) => {
+      socket.on('error', () => {});
+      const deny = (status, text) => {
+        try {
+          socket.end(`HTTP/1.1 ${status} ${text}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
+        } catch {}
+        socket.destroy();
+      };
+      if (!hostOk(req.headers.host)) return deny(403, 'Forbidden');
+      if (req.headers.origin === undefined || !originOk(req.headers.origin)) return deny(403, 'Forbidden');
+      if (!(await allowed()) || entry.closed) return deny(410, 'Gone');
+      let upstream;
+      try {
+        upstream = connectImpl({ host: '127.0.0.1', port });
+      } catch {
+        return deny(502, 'Bad Gateway');
+      }
+      track(upstream);
+      upstream.once('error', () => socket.destroy());
+      upstream.once('close', () => socket.destroy());
+      socket.once('close', () => upstream.destroy());
+      const lines = [`${req.method} ${req.url} HTTP/${req.httpVersion}`];
+      const raw = req.rawHeaders;
+      for (let i = 0; i < raw.length; i += 2) {
+        const lower = raw[i].toLowerCase();
+        let value = raw[i + 1];
+        if (lower === 'host') value = `127.0.0.1:${port}`;
+        else if (lower === 'origin') value = `http://127.0.0.1:${port}`;
+        lines.push(`${raw[i]}: ${value}`);
+      }
+      upstream.write(`${lines.join('\r\n')}\r\n\r\n`);
+      if (head?.length) upstream.write(head);
+      socket.pipe(upstream);
+      upstream.pipe(socket);
+    });
+
+    return entry;
+  }
+
+  function destroy(entry) {
+    entry.closed = true;
+    try {
+      entry.server.close();
+    } catch {}
+    for (const socket of entry.sockets) {
+      try {
+        socket.destroy();
+      } catch {}
+    }
+    entry.sockets.clear();
+  }
+
+  async function open(attemptId, port, isAllowed) {
+    const entry = build(attemptId, port, isAllowed);
+    try {
+      entry.proxyPort = await listenImpl(entry.server);
+    } catch (err) {
+      destroy(entry);
+      log(`companion proxy for ${attemptId} failed to listen: ${err?.message ?? err}`);
+      throw err;
+    }
+    proxies.set(attemptId, entry);
+    return entry;
+  }
+
+  async function ensure(attemptId, { port }, isAllowed) {
+    const waiting = pending.get(attemptId);
+    if (waiting) await waiting.catch(() => {});
+    const existing = proxies.get(attemptId);
+    if (existing && existing.port === port && !existing.closed) {
+      existing.isAllowed = isAllowed;
+      return { proxyPort: existing.proxyPort };
+    }
+    if (existing) {
+      proxies.delete(attemptId);
+      destroy(existing);
+    }
+    const opening = open(attemptId, port, isAllowed);
+    pending.set(attemptId, opening);
+    try {
+      const entry = await opening;
+      entry.isAllowed = isAllowed;
+      return { proxyPort: entry.proxyPort };
+    } finally {
+      if (pending.get(attemptId) === opening) pending.delete(attemptId);
+    }
+  }
+
+  function close(attemptId) {
+    const entry = proxies.get(attemptId);
+    if (!entry) return;
+    proxies.delete(attemptId);
+    destroy(entry);
+  }
+
+  function closeAll() {
+    for (const id of [...proxies.keys()]) close(id);
+  }
+
+  return { ensure, close, closeAll, attempts: () => [...proxies.keys()] };
 }
