@@ -12,6 +12,7 @@ import { isValidCwd } from '../session-launcher.js';
 import { readSessionDefaults } from '../session-defaults.js';
 import { CLAUDE_EFFORTS } from '../provider-registry.js';
 import { MODES } from '../superagent/modes.js';
+import { ATTACHMENT_MAX_COUNT, CREATE_BODY_MAX_BYTES, declaredKind, labelFor, refusalText } from '../attachment-rules.js';
 import { artifactWriterEnded, jobSummary, jobDetail } from '../superagent/view-model.js';
 import { readArtifact, snapshotDirFor } from '../superagent/artifacts.js';
 import { defaultSuperagentRoot } from '../superagent/config.js';
@@ -28,7 +29,7 @@ const BAD_REQUEST = new Set([
   'ERR_NOT_GIT_REPO', 'ERR_NO_COMMITS', 'ERR_BRANCH_EXISTS', 'ERR_WORKTREE_PATH_EXISTS', 'ERR_DUPLICATE_REPO',
   'ERR_INVALID_CONFIG', 'ERR_NO_TEMPLATE', 'ERR_PATH_TOO_LONG', 'ERR_PHASE_KIND_UNSUPPORTED', 'ERR_MODE_UNSUPPORTED',
   'ERR_UNKNOWN_WORKFLOW', 'ERR_INVALID_WORKFLOW', 'ERR_INVALID_REQUEST', 'ERR_INVALID_BRANCH',
-  'ERR_FOLDER_DIRTY', 'ERR_FOLDER_BUSY_GIT', 'ERR_FOLDER_ON_JOB_BRANCH', 'ERR_FOLDER_CHANGED',
+  'ERR_INVALID_ATTACHMENT', 'ERR_FOLDER_DIRTY', 'ERR_FOLDER_BUSY_GIT', 'ERR_FOLDER_ON_JOB_BRANCH', 'ERR_FOLDER_CHANGED',
   'ERR_FEEDBACK_UNSUPPORTED', 'ERR_INVALID_FOLDER', 'ERR_INVALID_TEMPLATE', 'ERR_MERGE_UNAVAILABLE',
 ]);
 
@@ -45,6 +46,29 @@ function respondError(res, err) {
   const body = { error: String(err?.message || err), code: err?.code };
   if (err?.code === 'ERR_SUPERAGENT_UNAVAILABLE') Object.assign(body, { state: err.state, ownerPort: err.ownerPort });
   return respondJson(res, statusFor(err), body);
+}
+
+const BASE64 = /^[A-Za-z0-9+/]*={0,2}$/;
+const ATTACHMENT_KEYS = 'data,n,name,type';
+
+function validAttachment(item) {
+  return item && typeof item === 'object' && !Array.isArray(item)
+    && Object.keys(item).sort().join(',') === ATTACHMENT_KEYS
+    && Number.isInteger(item.n)
+    && typeof item.name === 'string' && item.name.length <= 1000
+    && typeof item.type === 'string' && item.type.length <= 200
+    && typeof item.data === 'string' && item.data.length % 4 === 0 && BASE64.test(item.data);
+}
+
+function validateAttachments(list) {
+  if (list === undefined) return null;
+  if (!Array.isArray(list) || !list.every(validAttachment)) {
+    return { code: 'ERR_INVALID_REQUEST', error: 'attachments must be a list of { n, name, type, data } with base64 data' };
+  }
+  if (list.length > ATTACHMENT_MAX_COUNT) {
+    return { code: 'ERR_INVALID_ATTACHMENT', error: refusalText({ name: list[ATTACHMENT_MAX_COUNT].name, reason: 'count' }) };
+  }
+  return null;
 }
 
 const coded = (code, message) => Object.assign(new Error(message), { code });
@@ -69,6 +93,8 @@ function validateCreate(body) {
   if (body.commitTests !== undefined && typeof body.commitTests !== 'boolean') {
     return { code: 'ERR_INVALID_REQUEST', error: 'commitTests must be true or false' };
   }
+  const attachmentProblem = validateAttachments(body.attachments);
+  if (attachmentProblem) return attachmentProblem;
   if (typeof body.idea !== 'string' || !body.idea.trim()) return { error: 'an idea is required' };
   if (body.additionalRepos !== undefined && !Array.isArray(body.additionalRepos)) return { error: 'additionalRepos must be a list of folders' };
   for (const folder of [body.primaryRepo, ...(body.additionalRepos ?? [])]) {
@@ -79,7 +105,14 @@ function validateCreate(body) {
 
 function titleFor(body) {
   const given = typeof body.title === 'string' ? body.title.trim() : '';
-  return given || body.idea.trim().split(/\s+/).slice(0, TITLE_WORDS).join(' ');
+  if (given) return given;
+  let idea = body.idea;
+  for (const { n, name, type } of body.attachments ?? []) {
+    const kind = declaredKind({ name, type });
+    if (kind) idea = idea.split(labelFor(kind, n)).join(' ');
+  }
+  const words = (text) => text.trim().split(/\s+/).slice(0, TITLE_WORDS).join(' ');
+  return words(idea) || words(body.idea);
 }
 
 // A supervisor that cannot answer must not break the detail route.
@@ -232,7 +265,7 @@ function retrospectiveRoute({ host, registry, readArtifactImpl, options }) {
   };
 }
 
-export function registerSuperagentRoutes(router, { host, registry, readArtifactImpl = readArtifact, retrospective = {} }) {
+export function registerSuperagentRoutes(router, { host, registry, readArtifactImpl = readArtifact, retrospective = {}, createBodyMaxBytes = CREATE_BODY_MAX_BYTES }) {
   const isLive = (sessionId) => Boolean(registry.get(sessionId));
 
   router.get('/api/superagent', async (req, res) => {
@@ -330,7 +363,13 @@ export function registerSuperagentRoutes(router, { host, registry, readArtifactI
   });
 
   router.post('/api/superagent/jobs', async (req, res) => {
-    const body = await readJsonBody(req);
+    let body;
+    try {
+      body = await readJsonBody(req, { maxBytes: createBodyMaxBytes });
+    } catch (err) {
+      if (err?.code !== 'ERR_BODY_TOO_LARGE') throw err;
+      return respondJson(res, 413, { code: 'ERR_BODY_TOO_LARGE', error: `the request is too large: at most ${ATTACHMENT_MAX_COUNT} attachments of 10 MB each` });
+    }
     const problem = validateCreate(body);
     if (problem) return respondJson(res, 400, problem);
     try {
@@ -343,6 +382,7 @@ export function registerSuperagentRoutes(router, { host, registry, readArtifactI
         fixture: null,
         workflow: body.workflow?.trim() || null,
         inPlace: body.inPlace ?? [],
+        attachments: (body.attachments ?? []).map(({ n, name, type, data }) => ({ n, name, type, bytes: Buffer.from(data, 'base64') })),
         ...(body.commitTests !== undefined && { commitTests: body.commitTests }),
       }));
       return respondJson(res, 200, jobSummary(job));
