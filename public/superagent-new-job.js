@@ -51,6 +51,10 @@ export function historyPreset(entry) {
     else notes.push(`Left out ${folder.path}: the folder no longer exists.`);
   }
   if (entry.commitTests != null) fields.commitTests = entry.commitTests;
+  const count = entry.attachmentCount;
+  if (Number.isInteger(count) && count > 0) {
+    notes.push(`This job had ${count} ${count === 1 ? 'attachment' : 'attachments'}; they are not carried over, so attach them again if the idea needs them.`);
+  }
   return { fields, pending: presetPending(entry.workflow, entry.mode), notes, selectFirstPlaceholder: false };
 }
 

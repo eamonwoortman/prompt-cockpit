@@ -15,6 +15,7 @@ function entryOf(job) {
     additional: repos.slice(1).map(folderOf),
     workflow: job.workflow?.id ?? null,
     mode: MODES.includes(job.mode) ? job.mode : 'automatic',
+    attachmentCount: Array.isArray(job.attachments) ? job.attachments.length : 0,
     commitTests: job.artifactRoot === 'ledger' && typeof job.commitTests === 'boolean' ? job.commitTests : null,
   };
 }
