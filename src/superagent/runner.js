@@ -59,7 +59,7 @@ import path from 'node:path';
 import { writeJsonAtomic } from '../json-store.js';
 import { AUTO_ALLOW_MODES } from '../permissions.js';
 import { RESULT_FILE, attemptDir, outcomeForResult, primaryRepo, readResult, validateResult } from './results.js';
-import { HAND_OVER_TEXT, LIVE_START_TEXT, READ_ONLY_ROLES, READ_ONLY_TOOLS, buildWorkerPrompt, denyMessageFor, liveInvalidText, nudgeText } from './prompts.js';
+import { HAND_OVER_DENY_MESSAGE, HAND_OVER_TEXT, LIVE_START_TEXT, READ_ONLY_ROLES, READ_ONLY_TOOLS, buildWorkerPrompt, denyMessageFor, liveInvalidText, nudgeText } from './prompts.js';
 import { addExcludeRule, folderChangedEvent } from './inplace.js';
 import { companionPaths } from './companion-paths.js';
 import { roundTriagePath } from './feedback.js';
@@ -837,6 +837,8 @@ export function createRunner({
     if (!live || live.attemptId !== attemptId || !live.liveChat || live.intended) return false;
     const row = registry.get(live.sessionId);
     if (!row) return false;
+    const pending = [...(registry.pendingApprovalsOf?.(row.id) ?? row.pendingApprovals ?? [])];
+    for (const request of pending) registry.resolveApproval(row.id, request.requestId, { behavior: 'deny', message: HAND_OVER_DENY_MESSAGE });
     await registry.sendInput(row.id, HAND_OVER_TEXT);
     return true;
   }
