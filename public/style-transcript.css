@@ -64,6 +64,10 @@
   }
   .detail-pane .detail-tab:hover { color: var(--text); }
   .detail-pane .detail-tab.active { color: var(--text); border-bottom-color: var(--accent); }
+  .detail-pane-companion { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 8px; padding: 8px 10px; overflow-y: auto; }
+  .detail-pane-companion[hidden], .detail-pane-body[hidden] { display: none; }
+  .detail-pane-companion .sa-companion { display: flex; flex-direction: column; flex: 1; gap: 8px; }
+  .detail-pane-companion .sa-companion-frame { flex: 1; min-height: 320px; width: 100%; border: 1px solid var(--border, #444); border-radius: 6px; background: #fff; }
   .detail-pane-body {
     flex: 1;
     overflow-y: auto;

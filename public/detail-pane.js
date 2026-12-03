@@ -11,6 +11,7 @@
 import { renderBody, formatUsageInline, renderMessage, resetStreamView, langFromPath } from '/stream-view.js';
 import { getToolCallRecord, getMostRecentToolCallRecord } from '/tool-call-store.js';
 import { initResizablePanel } from '/resizable-panel.js';
+import { buildCompanionBlock } from '/superagent-live-turn.js';
 
 // v1 has no Schema tab (Decision 4) - no client-side tool schema registry
 // exists to source it from. Nothing to render, nothing to wire.
@@ -49,10 +50,20 @@ export function initDetailPane({ panel, headerLabel, followLiveBtn, tabButtons, 
   let currentContainer = null;
   let pinnedId = null; // set by an explicit row click; cleared by followLive() or reset()
   let currentRecord = null;
-  let activeTab = 'summary'; // 'summary' | 'payload' | 'result' | 'timing' | 'tasks' | 'agent'
+  let activeTab = 'summary'; // 'summary' | 'payload' | 'result' | 'timing' | 'tasks' | 'agent' | 'companion'
   let tasks = [];
   const tasksTabButton = tabButtons.find((b) => b.dataset.tab === 'tasks') || null;
   const agentTabButton = tabButtons.find((b) => b.dataset.tab === 'agent') || null;
+  const companionTabButton = tabButtons.find((b) => b.dataset.tab === 'companion') || null;
+
+  // The Companion tab's iframe lives in its own host beside the body, not in
+  // it: render() clears the body on every pass, and re-inserting an iframe
+  // would reload it. It is rebuilt only when the state or the proxy port changes.
+  let companion = null; // { state, proxyPort, key, url } | null
+  const companionHost = document.createElement('div');
+  companionHost.className = 'detail-pane-companion';
+  companionHost.hidden = true;
+  body.after(companionHost);
 
   // Agent tab state - set by showAgent(), polled independently of the
   // tool-call live-follow machinery above (a subagent's transcript is a
@@ -229,6 +240,10 @@ export function initDetailPane({ panel, headerLabel, followLiveBtn, tabButtons, 
 
   function render() {
     if (!enabled) return;
+    const showCompanion = activeTab === 'companion' && !textView;
+    companionHost.hidden = !showCompanion;
+    body.hidden = showCompanion;
+    if (showCompanion) { headerLabel.textContent = 'Visual companion'; return; }
     // No tabs make sense for a plain-text view - CSS keys off this class to
     // hide the tab row entirely while textView is showing.
     panel.classList.toggle('text-mode', Boolean(textView));
@@ -456,6 +471,30 @@ export function initDetailPane({ panel, headerLabel, followLiveBtn, tabButtons, 
     setActiveTab('tasks');
   }
 
+  // Called by app.js with the polled GET /api/sessions/:id/companion result.
+  // The first companion found reveals the tab and switches to it once; after
+  // that the pane is only touched when the state or proxy port changes.
+  function setCompanion(next) {
+    const had = companion;
+    if (!next) {
+      if (!had) return;
+      companion = null;
+      companionHost.textContent = '';
+      return;
+    }
+    const changed = !had || had.state !== next.state || had.proxyPort !== next.proxyPort;
+    companion = next;
+    if (changed) {
+      companionHost.textContent = '';
+      const block = buildCompanionBlock(next);
+      if (block) companionHost.append(block);
+    }
+    if (!had && companionTabButton) {
+      companionTabButton.hidden = false;
+      setActiveTab('companion');
+    }
+  }
+
   // --- Agent tab (folded in from the old agent-view.js "open in new tab"
   // reader) - polls the subagent's own transcript file
   // (src/agent-transcript.js, via GET /api/history/:id/agent/:toolUseId)
@@ -610,6 +649,9 @@ export function initDetailPane({ panel, headerLabel, followLiveBtn, tabButtons, 
     tasks = [];
     stopAgentPoll();
     agent = null;
+    companion = null;
+    companionHost.textContent = '';
+    if (companionTabButton) companionTabButton.hidden = true;
     if (tasksTabButton) tasksTabButton.hidden = true;
     if (tasksToggleBtn) tasksToggleBtn.hidden = true;
     if (agentTabButton) agentTabButton.hidden = true;
@@ -640,6 +682,7 @@ export function initDetailPane({ panel, headerLabel, followLiveBtn, tabButtons, 
     setTasks,
     showTasks,
     showAgent,
+    setCompanion,
     isEnabled: () => enabled,
     // Exposed for app.js: setEnabled()'s own syncOffset() call at session
     // start fires before #streamWrap is flipped back to display:flex (it's
