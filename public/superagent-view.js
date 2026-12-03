@@ -21,6 +21,8 @@ import { readyInputLabel, statusLabel, workflowLabel } from '/superagent-format.
 import { initPaneResizers } from '/superagent-panes.js';
 import { browseStartPath, editFolders, settingsSummary, templateFormValues, templatePayload } from '/superagent-settings.js';
 import { createModePicker } from '/superagent-mode-picker.js';
+import { ACCEPT_ATTRIBUTE, declaredKind, labelFor, refusalText, ATTACHMENT_MAX_BYTES, ATTACHMENT_MAX_COUNT } from '/attachment-rules.js';
+import { admitFiles, filesFromPaste, formatSize, insertLabel, removeLabel } from '/superagent-attachments.js';
 import { historyLabel, historyPreset, nextRecentIndex, opensRecentList, primaryBrowseStart, resolvePreset, templatePreset } from '/superagent-new-job.js';
 
 const POLL_MS = 5_000;
@@ -174,6 +176,20 @@ export function initSuperagentView() {
   ideaInput.required = true;
   ideaInput.rows = 8;
   ideaInput.placeholder = 'What should be built?';
+  const attachRules = { declaredKind, labelFor, ATTACHMENT_MAX_BYTES, ATTACHMENT_MAX_COUNT };
+  let attachments = [];
+  let nextN = 1;
+  const attachRow = el('div', 'sa-attach-row');
+  const attachFileInput = el('input');
+  attachFileInput.type = 'file';
+  attachFileInput.multiple = true;
+  attachFileInput.accept = ACCEPT_ATTRIBUTE;
+  attachFileInput.hidden = true;
+  const attachBtn = button('\u{1F4CE}', 'sa-attach-btn', () => attachFileInput.click());
+  attachBtn.setAttribute('aria-label', 'Attach files');
+  attachBtn.title = 'Attach images, text, Markdown or PDF files (10 MB each, up to 10)';
+  attachRow.append(attachBtn, el('span', 'sa-note', 'Paste, drop or attach files'), attachFileInput);
+  const attachmentsList = el('div', 'sa-attachments');
   const titleInput = el('input');
   titleInput.type = 'text';
   titleInput.placeholder = 'Optional - taken from the idea when empty';
@@ -623,7 +639,10 @@ export function initSuperagentView() {
   function applyPreset(preset) {
     const f = preset.fields;
     pickNotes.textContent = '';
-    if (f.idea !== undefined) ideaInput.value = f.idea;
+    if (f.idea !== undefined) {
+      clearAttachments();
+      ideaInput.value = f.idea;
+    }
     if (f.title !== undefined) titleInput.value = f.title;
     if (f.primary !== undefined) primaryInput.value = f.primary;
     if (f.primaryInPlace !== undefined) {
@@ -653,7 +672,7 @@ export function initSuperagentView() {
   }
 
   function startFrom(what, build) {
-    if (ideaInput.value.trim() && !confirm(`Replace the idea and the fields this ${what} sets?`)) return;
+    if ((ideaInput.value.trim() || attachments.length) && !confirm(`Replace the idea${attachments.length ? ' and its attachments' : ''} and the fields this ${what} sets?`)) return;
     applyPreset(build());
   }
 
@@ -674,8 +693,94 @@ export function initSuperagentView() {
   const startFromField = el('div', 'sa-field');
   startFromField.append(el('span', 'sa-field-label', 'Start from'), startFromRow, pickNotes);
 
+  function clearAttachments() {
+    for (const a of attachments) if (a.url) URL.revokeObjectURL(a.url);
+    attachments = [];
+    nextN = 1;
+    renderAttachments();
+  }
+
+  function renderAttachments() {
+    attachmentsList.textContent = '';
+    for (const a of attachments) {
+      const chip = el('div', 'sa-attachment');
+      if (a.url) {
+        const img = el('img', 'sa-attachment-thumb');
+        img.src = a.url;
+        img.alt = '';
+        chip.append(img);
+      } else {
+        chip.append(el('span', 'sa-attachment-thumb sa-attachment-icon', '\u{1F4C4}'));
+      }
+      const text = el('span', 'sa-attachment-text');
+      text.append(el('span', 'sa-attachment-label', a.label), el('span', 'sa-attachment-name', a.file.name), el('span', 'sa-note', formatSize(a.file.size)));
+      const remove = button('\u00D7', 'sa-attachment-remove', () => {
+        attachments = attachments.filter((x) => x !== a);
+        if (a.url) URL.revokeObjectURL(a.url);
+        ideaInput.value = removeLabel(ideaInput.value, a.label);
+        ideaInput.dispatchEvent(new Event('input', { bubbles: true }));
+        renderAttachments();
+      });
+      remove.setAttribute('aria-label', `Remove ${a.file.name}`);
+      chip.append(text, remove);
+      attachmentsList.append(chip);
+    }
+  }
+
+  function addFiles(files) {
+    const { accepted, refused, nextN: n } = admitFiles(files, { existing: attachments, nextN, rules: attachRules });
+    nextN = n;
+    let start = ideaInput.selectionStart ?? ideaInput.value.length;
+    let end = ideaInput.selectionEnd ?? start;
+    for (const a of accepted) {
+      a.url = a.kind === 'image' ? URL.createObjectURL(a.file) : null;
+      attachments.push(a);
+      const r = insertLabel(ideaInput.value, start, end, a.label);
+      ideaInput.value = r.text;
+      start = end = r.caret;
+    }
+    ideaInput.setSelectionRange(start, end);
+    renderAttachments();
+    if (accepted.length) ideaInput.dispatchEvent(new Event('input', { bubbles: true }));
+    if (refused.length) {
+      formError.textContent = refused.map(refusalText).join('\n');
+      formError.hidden = false;
+    } else formError.hidden = true;
+  }
+
+  ideaInput.addEventListener('paste', (e) => {
+    const files = filesFromPaste(e.clipboardData);
+    if (!files.length) return;
+    e.preventDefault();
+    addFiles(files);
+  });
+  ideaInput.addEventListener('dragover', (e) => {
+    if (Array.from(e.dataTransfer?.types ?? []).includes('Files')) e.preventDefault();
+  });
+  ideaInput.addEventListener('drop', (e) => {
+    const files = Array.from(e.dataTransfer?.files ?? []);
+    if (!files.length) return;
+    e.preventDefault();
+    addFiles(files);
+  });
+  attachFileInput.addEventListener('change', () => {
+    const files = Array.from(attachFileInput.files ?? []);
+    attachFileInput.value = '';
+    if (files.length) addFiles(files);
+  });
+
+  function readBase64(file) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result).slice(String(reader.result).indexOf(',') + 1));
+      reader.onerror = () => reject(reader.error ?? new Error('read failed'));
+      reader.readAsDataURL(file);
+    });
+  }
+
   function resetForm() {
     form.reset();
+    clearAttachments();
     closeRecent();
     primaryInPlace.sync();
     extraFolders.length = 0;
@@ -699,6 +804,8 @@ export function initSuperagentView() {
     modeField,
     startFromField,
     field('Idea', ideaInput),
+    attachRow,
+    attachmentsList,
     field('Title', titleInput),
     primaryAnchor,
     primaryInPlace.box,
@@ -723,6 +830,20 @@ export function initSuperagentView() {
       return;
     }
     createBtn.disabled = true;
+    let encoded;
+    try {
+      encoded = await Promise.all(attachments.map(async (a) => ({
+        n: a.n,
+        name: a.file.name,
+        type: a.file.type,
+        data: await readBase64(a.file).catch((err) => { throw new Error(`could not read "${a.file.name}": ${err.message}`); }),
+      })));
+    } catch (err) {
+      formError.textContent = err.message;
+      formError.hidden = false;
+      createBtn.disabled = false;
+      return;
+    }
     const payload = {
       idea: ideaInput.value,
       title: titleInput.value,
@@ -731,6 +852,7 @@ export function initSuperagentView() {
       inPlace: [...(primaryInPlace.input.checked ? [primaryRepo] : []), ...extraFolders.filter((f) => f.inPlace).map((f) => f.path)],
       workflow: workflowSelect.value,
       mode: picker.value(),
+      ...(encoded.length && { attachments: encoded }),
       ...(commitTestsSet ? { commitTests: commitTestsInput.checked } : commitTestsInput.checked && { commitTests: true }),
     };
     try {
