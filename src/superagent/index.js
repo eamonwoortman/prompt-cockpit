@@ -48,6 +48,7 @@ import { access, mkdir, readFile, readdir, stat, unlink, writeFile } from 'node:
 import path from 'node:path';
 import { createAccounting } from './accounting.js';
 import { artifactStates as readArtifactStates, snapshotDirFor } from './artifacts.js';
+import { buildLiveDecision } from './live-decision.js';
 import { currentBranch, isValidBranchName } from './branch-name.js';
 import { FIXTURES, STAND_IN_ROLE, defaultSuperagentRoot, resolveEngineModel, templateFor, validateMilestoneFixture } from './config.js';
 import { currentRound, feedbackEligibility, feedbackShape, roundOf, roundOutputPaths } from './feedback.js';
@@ -60,6 +61,7 @@ import { writeTextAtomic } from '../json-store.js';
 import { hasTemplate } from './prompts.js';
 import { RESULT_FILE, artifactPaths, attemptDir, ledgerArtifactRoot, parseTasks, primaryRepo } from './results.js';
 import { allowedActions, buildRouterRequest } from './router.js';
+import { findCompanion } from './companion.js';
 import { createRunner } from './runner.js';
 import { RUNNABLE_KINDS, attemptsFor, buildFixTask, gatedOut, nextAction } from './sequencer.js';
 import { legacyPipeline } from './store.js';
@@ -208,6 +210,9 @@ export function createSuperagent({
   budgetCheck = () => ({ allow: true }),
   stopTickDeadlineMs = 2_000,
   logImpl = console.error,
+  companionPathsImpl = undefined,
+  companions = null,
+  findCompanionImpl = findCompanion,
   platform = process.platform,
   router = null,
   workflowDirs = { builtin: workflowsDir(), global: path.join(defaultSuperagentRoot(), 'workflows') },
@@ -216,7 +221,7 @@ export function createSuperagent({
   pushTimeoutMs = PUSH_TIMEOUT_MS,
   writeAttachmentsImpl = writeAttachments,
 }) {
-  const runner = createRunner({ registry, store, git, now, idImpl, logImpl, beforeSession: inPlaceGate });
+  const runner = createRunner({ registry, store, git, now, idImpl, logImpl, beforeSession: inPlaceGate, ...(companionPathsImpl ? { companionPathsImpl } : {}) });
   const accounting = createAccounting({ store, transcripts, isLive: (sessionId) => sessionId != null && registry.get(sessionId) != null, now, logImpl });
   const known = new Set();
   const corrupt = new Map();
@@ -784,6 +789,7 @@ export function createSuperagent({
       ticking = (async () => {
         try {
           await runTick();
+          closeStaleCompanions();
           accounting.enqueue([...known].map((jobId) => store.get(jobId)).filter(Boolean));
         } catch (err) {
           log('tick failed', err);
@@ -868,6 +874,11 @@ export function createSuperagent({
         handle = setTimeout(resolve, Math.max(0, deadline - now()));
       });
       await Promise.race([ticking, timeout]).finally(() => clearTimeout(handle));
+    }
+    try {
+      companions?.closeAll();
+    } catch (err) {
+      log('could not close the companion proxies', err);
     }
     await accounting.stop({ deadline });
     await drain();
@@ -1606,6 +1617,74 @@ export function createSuperagent({
     });
   }
 
+  function liveTurn(jobId) {
+    try {
+      const attempt = store.get(jobId)?.attempts.find((a) => a.liveChat && !a.outcome && a.sessionId);
+      return attempt ? runner.liveTurn(attempt.sessionId) : null;
+    } catch {
+      return null;
+    }
+  }
+
+  const companionSessions = new Map();
+
+  function closeStaleCompanions() {
+    if (!companions) return;
+    for (const attemptId of companions.attempts()) {
+      const sessionId = companionSessions.get(attemptId);
+      if (sessionId !== undefined && runner.isLiveChat(sessionId)) continue;
+      companionSessions.delete(attemptId);
+      try {
+        companions.close(attemptId);
+      } catch (err) {
+        log(`could not close the companion proxy of attempt ${attemptId}`, err);
+      }
+    }
+  }
+
+  async function companionFor(jobId) {
+    if (!companions) return null;
+    const job = store.get(jobId);
+    const attempt = job?.attempts.findLast((a) => a.liveChat && a.endedAt == null && !a.outcome && a.sessionId);
+    const worktree = job && primaryRepo(job)?.worktree;
+    if (!attempt || !worktree) return null;
+    const found = await findCompanionImpl({ worktree, since: attempt.startedAt });
+    if (!found) return null;
+    if (found.state !== 'running') return { state: 'stopped' };
+    const sessionId = attempt.sessionId;
+    try {
+      companionSessions.set(attempt.attemptId, sessionId);
+      const { proxyPort } = await companions.ensure(attempt.attemptId, { port: found.port }, () => runner.isLiveChat(sessionId));
+      return { state: 'running', proxyPort, key: found.key, url: found.url };
+    } catch (err) {
+      log(`could not open the companion proxy for attempt ${attempt.attemptId}`, err);
+      return { state: 'stopped', url: found.url };
+    }
+  }
+
+  function companionForSession(sessionId) {
+    const live = runner.liveOf(sessionId);
+    return live ? companionFor(live.jobId) : Promise.resolve(null);
+  }
+
+  // Not on the job chain: appends nothing, and resolveApproval is synchronous
+  // and single-shot.
+  async function decideLive(jobId, attemptId, body) {
+    const job = await requireJob(jobId);
+    const attempt = job.attempts.find((a) => a.attemptId === attemptId);
+    if (!attempt || attempt.outcome || !attempt.liveChat || !attempt.sessionId || !runner.isLiveChat(attempt.sessionId)) {
+      throw fail('ERR_INVALID_STATE', `superagent: attempt ${attemptId} of job ${jobId} is not a live chat in flight`);
+    }
+    const sessionId = attempt.sessionId;
+    const gone = () => fail('ERR_REQUEST_GONE', 'superagent: already answered or cancelled');
+    const request = (registry.pendingApprovalsOf?.(sessionId) ?? []).find((r) => r.requestId === body?.requestId);
+    if (!request) throw gone();
+    const built = buildLiveDecision(request, body);
+    if (built.error) throw built.error;
+    if (!registry.resolveApproval(sessionId, request.requestId, built.decision)) throw gone();
+    return { resolved: true };
+  }
+
   // Sends first, then records: a failed send records nothing and may be
   // pressed again. One per attempt.
   function handOver(jobId, attemptId) {
@@ -1770,5 +1849,5 @@ export function createSuperagent({
     return listOrphanWorktrees({ git, repos, knownBranches });
   }
 
-  return { start, stop, dispose, ownsSession: runner.ownsSession, isLiveChat: runner.isLiveChat, tick, drain, createJob, listWorkflows, settings, setUserFolders, promptHistory, listJobTemplates, createJobTemplate, updateJobTemplate, deleteJobTemplate, accept, giveFeedback, answerQuestion, answerCheckpoint, handOver, retryJob, renameJob, stopJob, listJobs, getJob, orphanWorktrees, usageForJob, transcriptFor, artifactStates, jobDir: store.jobDir };
+  return { start, stop, dispose, ownsSession: runner.ownsSession, isLiveChat: runner.isLiveChat, liveOf: runner.liveOf, liveTurn, companionFor, companionForSession, decideLive, tick, drain, createJob, listWorkflows, settings, setUserFolders, promptHistory, listJobTemplates, createJobTemplate, updateJobTemplate, deleteJobTemplate, accept, giveFeedback, answerQuestion, answerCheckpoint, handOver, retryJob, renameJob, stopJob, listJobs, getJob, orphanWorktrees, usageForJob, transcriptFor, artifactStates, jobDir: store.jobDir };
 }

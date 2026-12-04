@@ -59,8 +59,9 @@ import path from 'node:path';
 import { writeJsonAtomic } from '../json-store.js';
 import { AUTO_ALLOW_MODES } from '../permissions.js';
 import { RESULT_FILE, attemptDir, outcomeForResult, primaryRepo, readResult, validateResult } from './results.js';
-import { HAND_OVER_TEXT, LIVE_START_TEXT, READ_ONLY_ROLES, READ_ONLY_TOOLS, buildWorkerPrompt, denyMessageFor, liveInvalidText, nudgeText } from './prompts.js';
-import { folderChangedEvent } from './inplace.js';
+import { HAND_OVER_DENY_MESSAGE, HAND_OVER_TEXT, LIVE_START_TEXT, READ_ONLY_ROLES, READ_ONLY_TOOLS, buildWorkerPrompt, denyMessageFor, liveInvalidText, nudgeText } from './prompts.js';
+import { addExcludeRule, folderChangedEvent } from './inplace.js';
+import { companionPaths } from './companion-paths.js';
 import { roundTriagePath } from './feedback.js';
 import { attemptContext, failureSignature } from './sequencer.js';
 import { defaultGit } from './worktree.js';
@@ -68,6 +69,7 @@ import { defaultGit } from './worktree.js';
 export const PROGRESS_TYPES = new Set(['assistant', 'user', 'result']);
 export const LIVE_REQUEST_FILE = 'live-request.json';
 const LIVE_REASON_MAX_CHARS = 1000;
+export const INPUT_PREVIEW_MAX = 4000;
 
 export const FAILURE_DETAIL_CHARS = 500;
 // The signature is normalised for repeated-error matching; `detail` keeps the
@@ -116,6 +118,12 @@ async function readLiveRequest(dir) {
   return reason.length >= 1 && reason.length <= LIVE_REASON_MAX_CHARS ? { state: 'valid', reason } : { state: 'invalid', error: `reason must be 1-${LIVE_REASON_MAX_CHARS} characters` };
 }
 
+async function writeBrainstormIgnore(worktree) {
+  const dir = path.join(worktree, '.superpowers', 'brainstorm');
+  await mkdir(dir, { recursive: true });
+  await writeFile(path.join(dir, '.gitignore'), '*\n');
+}
+
 export function createRunner({
   registry,
   store,
@@ -128,6 +136,9 @@ export function createRunner({
   writeJsonImpl = writeJsonAtomic,
   writeFileImpl = writeFile,
   beforeSession = null,
+  companionPathsImpl = companionPaths,
+  addExcludeRuleImpl = addExcludeRule,
+  writeBrainstormIgnoreImpl = writeBrainstormIgnore,
 }) {
   const lives = new Map();
   const bySession = new Map();
@@ -414,7 +425,12 @@ export function createRunner({
     const verdict = await judge(live, store.get(live.jobId), contextOf(live));
     if (live.liveChat) {
       const { payload, error } = classifyLive(verdict);
-      return payload ? finish(live, payload) : tellLive(live, error != null ? liveInvalidText(error, live.dir) : null);
+      if (payload) return finish(live, payload);
+      if (error == null) {
+        live.awaitingUser = true;
+        live.waitSeq = live.lastResultSeq;
+      }
+      return tellLive(live, error != null ? liveInvalidText(error, live.dir) : null);
     }
     let liveRequestError = null;
     if (live.liveOnRequest) {
@@ -439,6 +455,8 @@ export function createRunner({
       live.lastProgressAt = now();
       if (message.type === 'result' && seq > live.promptSeq) {
         live.sawResult = true;
+        live.awaitingUser = false;
+        live.lastResultSeq = seq;
         live.lastResultSubtype = message.subtype ?? null;
         live.sawMaxTurns ||= message.subtype === 'error_max_turns';
         live.finalText = typeof message.result === 'string' ? message.result : null;
@@ -534,6 +552,18 @@ export function createRunner({
     };
   }
 
+  // Best-effort: the companion's mockups and port files must not show up in git.
+  async function ignoreBrainstorm(current) {
+    for (const r of current.repos ?? []) {
+      try {
+        if (r.inPlace === true) await addExcludeRuleImpl({ git, folder: r.worktree, rule: '/.superpowers/brainstorm/' });
+        else await writeBrainstormIgnoreImpl(r.worktree);
+      } catch (err) {
+        log(`could not ignore .superpowers/brainstorm/ in ${r.worktree}`, err);
+      }
+    }
+  }
+
   async function launch(job, action) {
     if (stopping) return { error: 'stopping' };
     const { jobId } = job;
@@ -587,6 +617,9 @@ export function createRunner({
       lastProgressAt: now(),
       promptSeq: 0,
       sawResult: false,
+      awaitingUser: false,
+      waitSeq: null,
+      lastResultSeq: null,
       sawMaxTurns: false,
       lastResultSubtype: null,
       nudge: null,
@@ -632,6 +665,14 @@ export function createRunner({
     let blocked = await gate(live);
     if (blocked) return blocked;
 
+    let companion = null;
+    if (live.liveChat || live.liveOnRequest) {
+      try {
+        companion = (await companionPathsImpl()) ?? null;
+      } catch {
+        companion = null;
+      }
+    }
     let prompt;
     try {
       const current = store.get(jobId) ?? job;
@@ -650,6 +691,7 @@ export function createRunner({
           retryNote: action.retryNote ?? null,
           checkpointNote: action.checkpointNote ?? null,
           dir,
+          ...(live.liveChat || live.liveOnRequest ? { companion } : {}),
           ...contextOf(live),
         },
         projectDir: projectDirFor(current),
@@ -668,6 +710,7 @@ export function createRunner({
     // result in the primary worktree's ledger.
     const folders = live.merge ? [...live.merge.map((m) => m.folder), primary.worktree] : current.repos.map((r) => r.worktree);
     const cwd = live.merge ? folders[0] : primary.worktree;
+    if (live.liveChat || live.liveOnRequest) await ignoreBrainstorm(current);
     let row;
     try {
       row = registry.createSession({
@@ -756,6 +799,37 @@ export function createRunner({
     return live?.liveChat === true && !live.intended;
   }
 
+  function shapeRequest(req) {
+    const input = req?.input ?? {};
+    const out = { requestId: req.requestId, toolName: req.toolName, title: req.title ?? null, displayName: req.displayName ?? null };
+    if (req.toolName === 'AskUserQuestion') out.questions = input.questions;
+    else if (req.toolName === 'ExitPlanMode') out.plan = input.plan;
+    else {
+      let text = JSON.stringify(input, null, 2) ?? '';
+      if (text.length > INPUT_PREVIEW_MAX) text = `${text.slice(0, INPUT_PREVIEW_MAX)}…`;
+      out.inputPreview = text;
+    }
+    return out;
+  }
+
+  function liveTurn(sessionId) {
+    if (!isLiveChat(sessionId)) return null;
+    const live = bySession.get(sessionId);
+    const row = registry.get(sessionId);
+    const pending = registry.pendingApprovalsOf?.(sessionId) ?? row?.pendingApprovals ?? [];
+    const requests = pending.map(shapeRequest);
+    if (requests[0]?.toolName === 'AskUserQuestion') return { status: 'question', waitId: `r:${requests[0].requestId}`, requests };
+    if (requests.length) return { status: 'approval', waitId: `r:${requests[0].requestId}`, requests };
+    if (live.awaitingUser && row?.state === 'idle' && row.queue.length === 0) return { status: 'reply', waitId: `t:${live.waitSeq}`, requests };
+    return { status: 'working', waitId: null, requests };
+  }
+
+  function liveOf(sessionId) {
+    if (!isLiveChat(sessionId)) return null;
+    const live = bySession.get(sessionId);
+    return { jobId: live.jobId, attemptId: live.attemptId };
+  }
+
   function onApprovalRequest({ row, request }) {
     const phaseKind = ownedPhaseKinds.get(row?.id);
     if (phaseKind === undefined) return null;
@@ -769,6 +843,8 @@ export function createRunner({
     if (!live || live.attemptId !== attemptId || !live.liveChat || live.intended) return false;
     const row = registry.get(live.sessionId);
     if (!row) return false;
+    const pending = [...(registry.pendingApprovalsOf?.(row.id) ?? row.pendingApprovals ?? [])];
+    for (const request of pending) registry.resolveApproval(row.id, request.requestId, { behavior: 'deny', message: HAND_OVER_DENY_MESSAGE });
     await registry.sendInput(row.id, HAND_OVER_TEXT);
     return true;
   }
@@ -794,6 +870,8 @@ export function createRunner({
     handOver,
     ownsSession: (sessionId) => ownedPhaseKinds.has(sessionId),
     isLiveChat,
+    liveTurn,
+    liveOf,
     liveCount: () => [...lives.values()].filter((live) => !live.liveChat).length,
     isLive: (jobId) => lives.has(jobId),
     setStopping(flag) {

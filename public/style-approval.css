@@ -144,6 +144,75 @@
   }
   #questionForm .q-actions { display: flex; gap: 10px; }
 
+  .q-stepper { display: flex; flex-direction: column; gap: 8px; }
+  .q-stepper .q-chips { display: flex; flex-wrap: wrap; gap: 4px; }
+  .q-stepper .q-chip {
+    padding: 2px 8px;
+    border-radius: 10px;
+    border: 1px solid var(--border);
+    background: var(--panel);
+    color: var(--muted);
+    font-size: 11px;
+    font-family: inherit;
+    cursor: pointer;
+  }
+  .q-stepper .q-chip.answered { color: var(--ok); }
+  .q-stepper .q-chip[aria-current="step"] { border-color: var(--accent); color: var(--text); }
+  .q-stepper .q-progress { font-size: 11px; color: var(--muted); }
+  .q-stepper .q-text { font-weight: 600; }
+  .q-stepper .q-options { display: flex; flex-wrap: wrap; gap: 6px; }
+  .q-stepper .q-option {
+    padding: 5px 10px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    background: var(--panel);
+    color: var(--text);
+    cursor: pointer;
+    font-size: 13px;
+    font-family: inherit;
+    text-align: left;
+  }
+  .q-stepper .q-option:hover { border-color: var(--accent); }
+  .q-stepper .q-option.selected { background: var(--accent); border-color: var(--accent); color: white; }
+  .q-stepper .q-option-desc { display: block; font-size: 11px; color: var(--muted); margin-top: 1px; }
+  .q-stepper .q-option.selected .q-option-desc { color: rgba(255,255,255,0.8); }
+  .q-stepper .q-other {
+    padding: 5px 8px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    background: var(--bg);
+    color: var(--text);
+    font-size: 13px;
+    font-family: inherit;
+    min-width: 160px;
+  }
+  .q-stepper .q-nav, .q-stepper .q-actions { display: flex; gap: 10px; }
+  .q-stepper .q-back, .q-stepper .q-next, .q-stepper .q-edit {
+    padding: 4px 10px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    background: var(--panel);
+    color: var(--text);
+    font-size: 12px;
+    font-family: inherit;
+    cursor: pointer;
+  }
+  .q-stepper .q-back:disabled, .q-stepper .q-submit:disabled { opacity: 0.5; cursor: default; }
+  .q-stepper .q-review { display: flex; flex-direction: column; gap: 6px; }
+  .q-stepper .q-review-row { display: flex; flex-direction: column; gap: 2px; align-items: flex-start; }
+  .q-stepper .q-review-answer { font-size: 13px; }
+  .q-stepper .q-unanswered { color: var(--muted); font-style: italic; }
+  .q-stepper .q-submit, .q-stepper .q-skip {
+    padding: 6px 12px;
+    border-radius: 6px;
+    border: none;
+    cursor: pointer;
+    font-size: 13px;
+    font-family: inherit;
+  }
+  .q-stepper .q-submit { background: var(--ok); color: #10281c; }
+  .q-stepper .q-skip { background: var(--error); color: var(--text); }
+
   #loadHistoryBar {
     display: flex;
     justify-content: center;

@@ -15,6 +15,7 @@ import { createSuperagentStore } from './superagent/store.js';
 import { createSuperagent } from './superagent/index.js';
 import { workflowsDir } from './superagent/workflows.js';
 import { createRouter, readUserApiKeyHelper } from './superagent/router.js';
+import { createCompanionProxies } from './superagent/companion.js';
 import { superagentNotifications } from './superagent/notifications.js';
 
 export const HOST_STOP_DEADLINE_MS = 2500;
@@ -31,6 +32,7 @@ export function createSuperagentHost({
   storeFactory,
   superagentFactory,
   routerFactory,
+  companionsFactory,
   stopDeadlineMs = HOST_STOP_DEADLINE_MS,
   logImpl = console.error,
 }) {
@@ -57,6 +59,8 @@ export function createSuperagentHost({
     logImpl('superagent router off: no apiKeyHelper in ~/.claude/settings.json');
     return null;
   };
+
+  companionsFactory ??= () => createCompanionProxies({ cockpitPort: port, logImpl });
 
   let state = 'off';
   let ownerPort = null;
@@ -145,7 +149,7 @@ export function createSuperagentHost({
       const chosen = await routerFactory();
       if (stopRequested) return;
       router = chosen != null ? 'on' : 'off';
-      supervisor = superagentFactory({ registry, store, config, router: chosen });
+      supervisor = superagentFactory({ registry, store, config, router: chosen, companions: companionsFactory() });
       if (stopRequested) return;
       await supervisor.start();
       started = true;
@@ -236,7 +240,8 @@ export function createSuperagentHost({
     ownsSession: (id) => (supervisor && !disposed ? supervisor.ownsSession(id) : false),
     // A live chat's input capability, unlike ownership, ends as soon as the supervisor stops being ready.
     isLiveChat: (id) => (supervisor && !disposed && state === 'ready' ? supervisor.isLiveChat(id) : false),
-    notifications: () => (supervisor && state !== 'error' ? superagentNotifications(supervisor.listJobs()) : []),
+    companionForSession: (id) => (supervisor && !disposed && state === 'ready' ? Promise.resolve(supervisor.companionForSession(id)) : Promise.resolve(null)),
+    notifications: () => (supervisor && state !== 'error' ? superagentNotifications(supervisor.listJobs(), { liveTurnFor: (jobId) => supervisor.liveTurn?.(jobId) ?? null }) : []),
     // True only once start() has loaded every job, so a client may treat a key
     // missing from notifications() as gone rather than not loaded yet.
     notificationsReady: () => started && (state === 'ready' || state === 'stopping'),
