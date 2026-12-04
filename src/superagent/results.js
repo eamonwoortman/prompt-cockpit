@@ -25,6 +25,7 @@ import { failureSignature } from './sequencer.js';
 import { defaultGit } from './worktree.js';
 import { isTestPath } from './test-paths.js';
 import { liveKind } from './modes.js';
+import { currentBranch } from './branch-name.js';
 import { roundDir, roundOutputPaths, roundTestReportPaths, roundTriagePath } from './feedback.js';
 
 export const RESULT_FILE = 'result.json';
@@ -571,7 +572,7 @@ async function resolveCommits(commits, { job, git }) {
       errors.push(`commit not found in ${repoId}: ${sha}`);
       continue;
     }
-    const onBranch = await git(['merge-base', '--is-ancestor', full, `refs/heads/${job.branch}`], { cwd });
+    const onBranch = await git(['merge-base', '--is-ancestor', full, `refs/heads/${currentBranch(job)}`], { cwd });
     if (onBranch.code !== 0) {
       errors.push(`commit not on the job branch in ${repoId}: ${sha}`);
       continue;
@@ -637,7 +638,7 @@ export async function branchPathErrors(listed, { job, git }) {
       errors.push(`repo ${repo.id} has no worktree or base commit to check the job branch`);
       continue;
     }
-    const range = await git(['rev-list', '--reverse', `${repo.baseSha}..refs/heads/${job.branch}`], { cwd: repo.worktree });
+    const range = await git(['rev-list', '--reverse', `${repo.baseSha}..refs/heads/${currentBranch(job)}`], { cwd: repo.worktree });
     if (range.code !== 0) {
       errors.push(`could not list the commits of the job branch in ${repo.id}`);
       continue;

@@ -79,6 +79,9 @@ test('the job card carries every field and the recovery note only on retries', a
   assert.equal(c.recoveryNote, null);
   assert.equal(c.previousAttemptDir, null);
 
+  const renamed = await buildWorkerPrompt({ role: 'spec-writer', job: { ...job, finalBranch: 'feature/renamed' }, phase, attempt, projectDir: emptyDir });
+  assert.equal(parseCard(renamed.card).repos[0].branch, 'feature/renamed');
+
   const a1Dir = path.join(emptyDir, 'attempts', 'a1');
   const started = { type: 'attempt-started', attemptId: 'a1', phase: phase.phase, task: null, role: phase.role, model: 'm', n: 1, dir: a1Dir };
   const retry = await fixture({ recovery: true, previousAttemptId: 'a1' }, [started]);

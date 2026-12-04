@@ -246,6 +246,20 @@ test('commit evidence must be new work on the job branch', async () => {
   assert.match(nope.errors.join('\n'), /unknown repo/);
 });
 
+test('after accept renamed the branch, commits are checked on the new name', async () => {
+  const f = await fixture();
+  const renamed = 'feature/add-hello';
+  git(f.worktree, 'branch', '-m', f.job.branch, renamed);
+  const job = { ...f.job, finalBranch: renamed };
+  const expected = { jobId: JOB_ID, phaseId: 'spec', taskId: null, attemptId: 'a2' };
+  const done = await validateResult(f.goodResult(), { expected, phase: f.phase, job });
+  assert.equal(done.ok, true, JSON.stringify(done.errors));
+  const blocked = await validateResult(f.goodResult({ status: 'blocked', artifacts: [], question: 'Which?', evidence: { commits: [], checks: [] } }), { expected, phase: f.phase, job });
+  assert.equal(blocked.ok, true, JSON.stringify(blocked.errors));
+  const stale = await validateResult(f.goodResult(), { expected, phase: f.phase, job: f.job });
+  assert.equal(stale.ok, false);
+});
+
 test('review phases require verdict and well-formed findings', async () => {
   const f = await fixture();
   const review = (over) => f.goodResult({ phaseId: 'spec-review', artifacts: [], ...over });
