@@ -21,6 +21,7 @@ import { readyInputLabel, statusLabel, workflowLabel } from '/superagent-format.
 import { initPaneResizers } from '/superagent-panes.js';
 import { browseStartPath, editFolders, settingsSummary, templateFormValues, templatePayload } from '/superagent-settings.js';
 import { createModePicker } from '/superagent-mode-picker.js';
+import { mergeStuckView } from '/superagent-merge-help.js';
 import { ACCEPT_ATTRIBUTE, declaredKind, labelFor, refusalText, ATTACHMENT_MAX_BYTES, ATTACHMENT_MAX_COUNT } from '/attachment-rules.js';
 import { admitFiles, filesFromPaste, formatSize, insertLabel, removeLabel } from '/superagent-attachments.js';
 import { historyLabel, historyPreset, nextRecentIndex, opensRecentList, primaryBrowseStart, resolvePreset, templatePreset } from '/superagent-new-job.js';
@@ -1630,26 +1631,44 @@ export function initSuperagentView() {
       box.append(el('div', 'sa-note', 'The job continues on its own once the folder is back.'));
       box.appendChild(el('div', 'sa-actions')).append(stopButton(rightError));
     } else {
-      box.append(el('h3', 'sa-subheading', 'Stuck'));
-      box.append(el('div', 'sa-reason', needsYou.detail?.why ?? needsYou.type));
-      const lines = stuckLines(needsYou.detail);
-      if (lines.length) box.append(preBlock(lines.join('\n')));
+      const mergeHelp = needsYou.acceptable ? mergeStuckView(needsYou.detail) : null;
+      if (mergeHelp) {
+        box.append(el('h3', 'sa-subheading', mergeHelp.heading), el('div', 'sa-reason', mergeHelp.lead));
+        if (mergeHelp.reasons.length) box.append(preBlock(mergeHelp.reasons.join('\n\n')));
+        if (mergeHelp.conflicts.length) box.append(el('h4', 'sa-subheading', 'Conflicting files'), preBlock(mergeHelp.conflicts.join('\n')));
+        const options = box.appendChild(el('ol', 'sa-list'));
+        for (const text of mergeHelp.options) options.append(el('li', null, text));
+        if (mergeHelp.manual) box.append(el('h4', 'sa-subheading', 'Merge by hand'), preBlock(mergeHelp.manual));
+      } else {
+        box.append(el('h3', 'sa-subheading', 'Stuck'));
+        box.append(el('div', 'sa-reason', needsYou.detail?.why ?? needsYou.type));
+        const lines = stuckLines(needsYou.detail);
+        if (lines.length) box.append(preBlock(lines.join('\n')));
+      }
       const row = el('div', 'sa-actions');
       if (needsYou.retryable) {
         const input = el('textarea', 'sa-answer');
         input.maxLength = ANSWER_MAX_CHARS;
         input.rows = 3;
-        input.placeholder = 'Optional note for the next attempt';
+        input.placeholder = mergeHelp ? 'Optional note for the merge agent' : 'Optional note for the next attempt';
         input.value = answerDrafts.get(needsYou.key) ?? '';
         input.addEventListener('input', () => answerDrafts.set(needsYou.key, input.value));
-        const retry = button('Retry', 'btn-primary', async () => {
+        const retry = button(mergeHelp?.retry.label ?? 'Retry', 'btn-primary', async () => {
           retry.disabled = true;
           if (await act('retry', rightError, { needsYouSeq: needsYou.seq, note: input.value })) answerDrafts.delete(needsYou.key);
           else retry.disabled = false;
         });
-        retry.title = 'Run this step again: earlier failed attempts stop counting, and the next one continues from the last attempt\'s handoff.md if it wrote one.';
+        retry.title = mergeHelp?.retry.title ?? 'Run this step again: earlier failed attempts stop counting, and the next one continues from the last attempt\'s handoff.md if it wrote one.';
         box.append(input);
         row.append(retry);
+      }
+      if (mergeHelp) {
+        const plain = button('Accept without merging', null, async () => {
+          plain.disabled = true;
+          if (!(await act('accept', rightError, { needsYouSeq: needsYou.seq, merge: false }))) plain.disabled = false;
+        });
+        plain.title = 'Mark the job done. Nothing is merged or pushed; the branch and its worktree stay.';
+        row.append(plain);
       }
       row.append(stopButton(rightError));
       box.append(row);
@@ -1681,11 +1700,12 @@ export function initSuperagentView() {
       ? [...artifactCache.entries()].filter(([k, v]) => k.startsWith(`${needsYou.key}|`) && v).length
       : 0;
     // Rebuilt only when the entry changes, so a poll never wipes a draft answer.
-    const shown = needsYou ? `${needsYou.key}|${loaded}` : `none|${selectedId}|${detail ? 'loaded' : ''}`;
+    const shown = needsYou ? `${needsYou.key}|${loaded}` : `none|${selectedId}|${detail ? 'loaded' : ''}|${detail?.merging ? 'merging' : ''}`;
     if (shown !== needsYouShown) {
       needsYouShown = shown;
       needsYouBox.textContent = '';
       if (needsYou) needsYouBox.append(buildNeedsYou(needsYou));
+      else if (selectedId && detail?.merging) needsYouBox.append(el('div', 'sa-note', `A merge agent is resolving the conflicts merging ${detail.merging.branch} into ${detail.merging.parents.join(', ') || 'its parent branch'}. If it succeeds, the job is merged, pushed and finished on its own; if not, this pane says what to do.`));
       else if (selectedId && detail) needsYouBox.append(el('div', 'sa-placeholder', 'Nothing needs you on this job.'));
     }
     renderRouter();

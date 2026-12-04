@@ -27,6 +27,7 @@ import { isTestPath } from './test-paths.js';
 import { liveKind } from './modes.js';
 import { currentBranch } from './branch-name.js';
 import { roundDir, roundOutputPaths, roundTestReportPaths, roundTriagePath } from './feedback.js';
+import { resolutionErrors } from './merge.js';
 
 export const RESULT_FILE = 'result.json';
 export const BRAINSTORM_BATCH = 5;
@@ -834,8 +835,29 @@ function truncateSummary(summary) {
 // reviewFindings?, askedIds?, openQuestions?, liveChat?, checkpointRound?,
 // checkpointBaseline? }) selects the per-purpose schema and the required
 // outputs; without it the Plan 2 rules apply unchanged.
+// A merge worker's result: its own word is the summary; a done one is judged
+// by what it committed in the prepared folders, never by its evidence.
+async function validateMergeResult(value, { expected, git, attempt }) {
+  const errors = identityErrors(value, expected);
+  if (!STATUSES.includes(value.status)) errors.push(`status must be one of ${STATUSES.join('|')}`);
+  if (!isNonEmptyString(value.summary)) errors.push('summary must be a non-empty string');
+  if ((value.question ?? null) !== null) errors.push('a merge worker cannot ask: publish status failed and say in summary what stopped you');
+  if (errors.length) return { ok: false, errors };
+  let merged = null;
+  if (value.status === 'done') {
+    const checked = await resolutionErrors({ git, setups: attempt.merge ?? [] });
+    if (checked.errors.length) return { ok: false, errors: checked.errors };
+    merged = checked.merged;
+  }
+  return {
+    ok: true,
+    result: { ...structuredClone(value), artifacts: [], summary: truncateSummary(value.summary), question: null, commits: [], outputs: {}, ...(merged && { merged }) },
+  };
+}
+
 export async function validateResult(value, { expected, phase, job, git = defaultGit, attempt = null }) {
   if (!isPlainObject(value)) return { ok: false, errors: ['result is not a JSON object'] };
+  if (attempt?.purpose === 'merge') return validateMergeResult(value, { expected, git, attempt });
   const errors = identityErrors(value, expected);
   const schema = schemaErrors(value, { phase, job, attempt });
   if ((attempt?.feedbackRound ?? 0) > 0) errors.push(...(await baselineErrors(job, attempt.feedbackRound)));
@@ -868,7 +890,7 @@ export async function validateResult(value, { expected, phase, job, git = defaul
 // summary's first line, so repeated-error can trip on it.
 export function outcomeForResult(result) {
   const extra = {};
-  for (const key of ['verdict', 'findings', 'verified', 'questions', 'answers', 'escalated', 'triage', 'unchanged']) if (result[key] !== undefined) extra[key] = result[key];
+  for (const key of ['verdict', 'findings', 'verified', 'questions', 'answers', 'escalated', 'triage', 'unchanged', 'merged']) if (result[key] !== undefined) extra[key] = result[key];
   if (result.status === 'done') return { outcome: 'done', ...extra };
   if (result.status === 'blocked' && result.question) return { outcome: 'question', question: result.question, ...extra };
   const reason = result.status === 'blocked' ? 'blocked' : 'failed';

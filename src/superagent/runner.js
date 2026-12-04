@@ -231,8 +231,8 @@ export function createRunner({
 
   // As on the launch action and attemptContext(): absent means round 0, no
   // report ordinal and no retry errors.
-  const contextOf = ({ purpose, round, final, task, taskDef, reviewFindings, contested, openQuestions, askedIds, liveChat, liveOnRequest, checkpointRound, checkpointBaseline, previousTranscript, feedbackRound, reportOrdinal, retryErrors }) => ({
-    purpose, round, final, task, taskDef, reviewFindings, contested, openQuestions, askedIds, liveChat, liveOnRequest, checkpointRound, checkpointBaseline, previousTranscript,
+  const contextOf = ({ purpose, round, final, task, taskDef, reviewFindings, contested, openQuestions, askedIds, liveChat, liveOnRequest, checkpointRound, checkpointBaseline, previousTranscript, merge, feedbackRound, reportOrdinal, retryErrors }) => ({
+    purpose, round, final, task, taskDef, reviewFindings, contested, openQuestions, askedIds, liveChat, liveOnRequest, checkpointRound, checkpointBaseline, previousTranscript, merge,
     ...(feedbackRound > 0 ? { feedbackRound } : {}),
     ...(reportOrdinal != null ? { reportOrdinal } : {}),
     ...(retryErrors != null ? { retryErrors } : {}),
@@ -576,6 +576,7 @@ export function createRunner({
       checkpointRound: action.checkpointRound ?? 0,
       checkpointBaseline: action.checkpointBaseline ?? null,
       previousTranscript: action.previousTranscript ?? null,
+      merge: action.merge ?? null,
       triageFile,
       readOnly: READ_ONLY_ROLES.has(action.role),
       finalText: null,
@@ -621,6 +622,7 @@ export function createRunner({
         ...(live.liveChat ? { live: true } : {}),
         ...(live.checkpointRound > 0 ? { checkpointRound: live.checkpointRound } : {}),
         ...(action.checkpointNote ? { checkpointNote: action.checkpointNote } : {}),
+        ...(live.merge ? { merge: live.merge, mergeRequest: action.mergeRequest ?? null } : {}),
       });
     } catch (err) {
       drop(live);
@@ -662,17 +664,21 @@ export function createRunner({
 
     const current = store.get(jobId) ?? job;
     const primary = primaryRepo(current);
+    // A merge worker works in the folders prepared for it and writes its
+    // result in the primary worktree's ledger.
+    const folders = live.merge ? [...live.merge.map((m) => m.folder), primary.worktree] : current.repos.map((r) => r.worktree);
+    const cwd = live.merge ? folders[0] : primary.worktree;
     let row;
     try {
       row = registry.createSession({
-        cwd: primary.worktree,
+        cwd,
         provider: 'claude',
         model: action.model,
         effort: action.effort ?? undefined,
         permissionMode: current.workerPermissionMode,
         name: null,
         sdkOptions: {
-          additionalDirectories: current.repos.filter((r) => r !== primary).map((r) => r.worktree),
+          additionalDirectories: folders.filter((f) => f !== cwd),
           maxTurns: action.maxTurns ?? undefined,
           appendSystemPrompt: prompt.system,
           interceptEveryPermission: true,

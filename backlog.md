@@ -188,3 +188,8 @@ Plan 6 (the Superagent view) shipped without each of these; every one is a contr
 - [2026-11-24] [L] The New job form's "Commit tests" checkbox is not pre-filled from the resolved config (`commitTests` for the chosen project).
 - [2026-11-24] [L] Saved tests (`tasks/<task>-tests/`) are not shown in the Superagent view.
 - [2026-11-24] [L] Two tasks that save a test at the same repo path collide when the saved tests are put back: the later copy overwrites the earlier one.
+- [2026-12-04] Merge agent on a conflicting accept shipped: a `merger` worker (Sonnet 5.5) resolves the conflict in `<slug>-resolve/<repo>`, else the job is stuck with Retry, Accept without merging and the hand-merge commands. Open:
+  - [M] No real-model probe of the merger yet (only a scripted worker in `npm test`); its prompt and `resolutionErrors` have not met a real conflict.
+  - [L] The resolve folder `<worktrees root>/<slug>-resolve/<repo>` is 8 characters longer than the job worktree and is not in the win32 path-length guard.
+  - [L] The merger's resolution commit is not checked for `.superpowers/` or test paths (it only merges two already-checked branches, but its own edits are not inspected).
+  - [L] A parent that moves between the resolution and the merge goes stuck (`merge-failed`) instead of resolving again on its own; Retry starts a new merger.

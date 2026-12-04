@@ -574,8 +574,8 @@ test('old event logs derive unchanged: feature job through plan, a retried revie
     ev.phaseCompleted('plan-review', 1),
     { type: 'needs-you', reason: 'ready-to-try', detail: { phase: 'accept' } },
   ]);
-  const { feedbackRound, feedbackRounds, userFolders, checkpoint, checkpointRounds, checkpointNotes, checkpointResponses, mergeOnAccept, merge, ...job } = deriveJob(log);
-  assert.deepEqual([mergeOnAccept, merge], [false, null]);
+  const { feedbackRound, feedbackRounds, userFolders, checkpoint, checkpointRounds, checkpointNotes, checkpointResponses, mergeOnAccept, merge, mergeRequest, attachments, ...job } = deriveJob(log);
+  assert.deepEqual([mergeOnAccept, merge, mergeRequest, attachments], [false, null, null, []]);
   job.repos = job.repos.map(({ parentBranch, ...rest }) => {
     assert.equal(parentBranch, null);
     return rest;
@@ -587,7 +587,8 @@ test('old event logs derive unchanged: feature job through plan, a retried revie
   job.attempts = job.attempts.map((a) => {
     assert.deepEqual([a.feedbackRound, a.reportOrdinal, a.triage], [0, null, null]);
     assert.deepEqual([a.liveChat, a.liveRequest, a.handedOver, a.checkpointRound, a.unchanged], [false, null, false, 0, null]);
-    const { feedbackRound: _r, reportOrdinal: _o, triage: _t, liveChat: _l, liveRequest: _q, handedOver: _h, checkpointRound: _c, unchanged: _u, ...rest } = a;
+    assert.deepEqual([a.merge, a.mergeRequest, a.merged], [null, null, null]);
+    const { feedbackRound: _r, reportOrdinal: _o, triage: _t, liveChat: _l, liveRequest: _q, handedOver: _h, checkpointRound: _c, unchanged: _u, merge: _m, mergeRequest: _mr, merged: _md, ...rest } = a;
     return rest;
   });
   job.retries = job.retries.map((r) => {
@@ -1093,4 +1094,21 @@ test('attempt-handover is idempotent and attempt-ended records unchanged', () =>
   const job = deriveJob(guidedLog(started('a1', 'spec', { live: true }), { type: 'attempt-handover', attemptId: 'a1' }, { type: 'attempt-handover', attemptId: 'a1' }, { type: 'attempt-handover', attemptId: 'none' }, ended('a1', 'done', { unchanged: 'already fine' })));
   assert.equal(job.attempts[0].handedOver, true);
   assert.equal(job.attempts[0].unchanged, 'already fine');
+});
+
+test('merge-requested applies only to the needs-you it was written for, from ready-to-try or a stuck merge', () => {
+  const base = [...provisionedEvents(), { type: 'needs-you', reason: 'ready-to-try', detail: { phase: 'accept' } }];
+  const request = (forNeedsYouSeq) => ({ type: 'merge-requested', forNeedsYouSeq, branch: 'feature/x', model: { model: 'm' }, conflict: 'conflicts' });
+  const readySeq = base.length;
+
+  const stale = deriveJob(stamp([...base, request(readySeq - 1)]));
+  assert.deepEqual([stale.state, stale.mergeRequest], ['needs-you', null]);
+
+  const running = deriveJob(stamp([...base, request(readySeq)]));
+  assert.deepEqual([running.state, running.mergeRequest], ['running', { seq: readySeq + 1, branch: 'feature/x', model: { model: 'm' }, conflict: 'conflicts', at: 1000 + readySeq }]);
+
+  const stuck = [...base, request(readySeq), { type: 'needs-you', reason: 'stuck', detail: { why: 'merge-conflict' } }];
+  assert.equal(deriveJob(stamp([...stuck, request(stuck.length)])).state, 'running');
+  const otherStuck = [...base, { type: 'needs-you', reason: 'stuck', detail: { why: 'attempt-cap' } }];
+  assert.equal(deriveJob(stamp([...otherStuck, request(otherStuck.length)])).state, 'needs-you');
 });

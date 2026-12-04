@@ -121,6 +121,10 @@ test('notification text uses the first line, cut to 120 characters', () => {
   assert.equal(why.message, '"Add hello" is stuck: attempt-cap');
   const [noWhy] = superagentNotifications([needing('j3', 'stuck', {})]);
   assert.equal(noWhy.message, '"Add hello" is stuck: stuck');
+  const [agent] = superagentNotifications([needing('j4', 'stuck', { why: 'merge-conflict' })]);
+  assert.equal(agent.message, '"Add hello" was not merged: the merge agent could not resolve the conflicts');
+  const [refused] = superagentNotifications([needing('j5', 'stuck', { why: 'merge-failed', error: 'superagent: main has uncommitted changes\nmore' })]);
+  assert.equal(refused.message, '"Add hello" was not merged: superagent: main has uncommitted changes');
 });
 
 test('the key changes with a new needs-you', () => {

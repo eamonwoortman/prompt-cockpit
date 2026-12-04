@@ -13,6 +13,8 @@ function messageFor(job) {
   if (job.reason === 'checkpoint') return checkpointText(job);
   if (job.reason === 'ready-to-try') return `"${job.title}" is ready to try`;
   if (job.reason === 'folder-changed') return `"${job.title}" is paused: ${job.detail?.text ?? ''}`;
+  if (job.detail?.why === 'merge-conflict') return `"${job.title}" was not merged: the merge agent could not resolve the conflicts`;
+  if (job.detail?.why === 'merge-failed') return `"${job.title}" was not merged: ${firstLine(job.detail.error ?? 'the merge failed')}`;
   return `"${job.title}" is stuck: ${job.detail?.why ?? job.reason}`;
 }
 

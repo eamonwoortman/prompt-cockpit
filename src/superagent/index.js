@@ -54,7 +54,7 @@ import { currentRound, feedbackEligibility, feedbackShape, roundOf, roundOutputP
 import { MODES, stageAt, workflowModes } from './modes.js';
 import { checkGate, checkInPlace, folderChangedEvent, normaliseTop, provisionInPlace, readPendingChanges, refuseJobBranch } from './inplace.js';
 import { historyEntries, recentFolders } from './history.js';
-import { PUSH_TIMEOUT_MS, mergeOffer, mergeRepo, pushParent, removeJobBranch, undoMerge } from './merge.js';
+import { MERGE_STUCK_WHYS, PUSH_TIMEOUT_MS, manualMergeSteps, mergeOffer, mergeRepo, prepareResolve, pushParent, removeJobBranch, removeResolve, resolveDir, undoMerge } from './merge.js';
 import { findTemplateFile, isTemplateId, loadTemplates, refuseLinks, serializeTemplate, templateIdFromName, validateTemplate } from './job-templates.js';
 import { writeTextAtomic } from '../json-store.js';
 import { hasTemplate } from './prompts.js';
@@ -406,8 +406,93 @@ export function createSuperagent({
       await store.append(jobId, { type: 'needs-you', reason: 'question', detail: { kind: 'budget', text } });
       return;
     }
+    if (action.purpose === 'merge' && !(await prepareMerge(jobId, store.get(jobId), action))) return;
     const result = await runner.launch(store.get(jobId), action);
     if (result?.error === 'store-failed') await reload(jobId);
+  }
+
+  // --- Merge agent (accept's merge conflicted; sequencer mergeAction) ---
+
+  async function cleanResolve(job) {
+    for (const repo of job?.repos ?? []) {
+      if (!repo.worktree) continue;
+      try {
+        await removeResolve({ git, repo, dir: resolveDir(worktreesRoot, job.slug, repo.id) });
+      } catch (err) {
+        log(`could not remove the merge folder of ${repo.id} for job ${job.jobId}`, err);
+      }
+    }
+  }
+
+  // A stuck merge names its branch and what the user runs to merge by hand.
+  async function mergeStuckDetail(job, detail) {
+    const branch = detail.branch ?? job.mergeRequest?.branch ?? currentBranch(job);
+    let manual = [];
+    try {
+      manual = await manualMergeSteps({ git, job, branch });
+    } catch (err) {
+      log(`could not work out the manual merge steps for job ${job.jobId}`, err);
+    }
+    return { ...detail, branch, manual };
+  }
+
+  async function appendMergeStuck(jobId, job, why, extra) {
+    const phase = job.pipeline.findLast((p) => p.kind === 'human')?.phase ?? null;
+    await store.append(jobId, { type: 'needs-you', reason: 'stuck', detail: await mergeStuckDetail(job, { phase, task: null, why, ...extra }) });
+  }
+
+  // One folder per conflicting repo, prepared afresh for every attempt. A repo
+  // whose merge now goes through needs none; with none left the merge finishes
+  // without a worker. A git failure goes stuck (merge-failed).
+  async function prepareMerge(jobId, job, action) {
+    const setups = [];
+    try {
+      for (const repo of job.repos) {
+        const setup = await prepareResolve({ git, repo, branch: job.mergeRequest.branch, dir: resolveDir(worktreesRoot, job.slug, repo.id) });
+        if (!setup.clean) setups.push(setup);
+      }
+    } catch (err) {
+      await cleanResolve(job);
+      if (!stepStale(jobId)) await appendMergeStuck(jobId, job, 'merge-failed', { error: messageOf(err), code: err.code ?? null });
+      return false;
+    }
+    if (stepStale(jobId)) {
+      await cleanResolve(job);
+      return false;
+    }
+    if (setups.length === 0) {
+      await finishMerge(jobId, job, {});
+      return false;
+    }
+    action.merge = setups;
+    return true;
+  }
+
+  async function finishMergeStep(jobId, job, action) {
+    const attempt = job.attempts.find((a) => a.attemptId === action.attemptId);
+    await finishMerge(jobId, job, Object.fromEntries((attempt?.merged ?? []).map((m) => [m.repo, m.commit])));
+  }
+
+  // Merges every repo (a resolved one from its resolution commit) and accepts
+  // the job, as accept does; the push and cleanup run after this tick. A
+  // refusal (the parent moved and conflicts again, uncommitted changes in the
+  // way) goes stuck (merge-failed) with everything undone.
+  async function finishMerge(jobId, job, sources) {
+    const branch = job.mergeRequest.branch;
+    let merged;
+    try {
+      merged = await mergeAll(job, branch, sources);
+    } catch (err) {
+      await cleanResolve(job);
+      if (!stepStale(jobId)) await appendMergeStuck(jobId, job, 'merge-failed', { error: messageOf(err), code: err.code ?? null });
+      return;
+    }
+    await cleanResolve(job);
+    const accepted = await appendConfirmed(jobId, { type: 'job-accepted', merged }, (j) => j.state === 'done');
+    await archive(accepted);
+    withJob(jobId, () => pushAndClean(store.get(jobId), branch))
+      .catch((err) => log(`push after the merge of job ${jobId} failed`, err))
+      .finally(() => releaseIfFinished(jobId));
   }
 
   async function loadTasksStep(jobId, job) {
@@ -633,8 +718,13 @@ export function createSuperagent({
       }
       if (stopping || stopRequested.has(jobId)) return;
       const action = nextAction(job, { now: now(), liveSessions: runner.liveCount(), maxConcurrentSessions, routing: router !== null });
-      if (action.type === 'needs-you') {
+      if (action.type === 'needs-you' && MERGE_STUCK_WHYS.has(action.detail?.why)) {
+        await cleanResolve(job);
+        await store.append(jobId, { type: 'needs-you', reason: action.reason, detail: await mergeStuckDetail(job, action.detail) });
+      } else if (action.type === 'needs-you') {
         await store.append(jobId, { type: 'needs-you', reason: action.reason, detail: needsYouDetail(action) });
+      } else if (action.type === 'finish-merge') {
+        await finishMergeStep(jobId, job, action);
       } else if (action.type === 'launch') {
         await launchStep(jobId, job, action);
       } else if (action.type === 'load-tasks') {
@@ -1270,6 +1360,12 @@ export function createSuperagent({
     }
   }
 
+  // A stuck merge can be accepted again, with or without merging.
+  function requireAcceptable(job) {
+    if (job.state === 'needs-you' && job.reason === 'stuck' && MERGE_STUCK_WHYS.has(job.detail?.why)) return;
+    requireReadyToTry(job);
+  }
+
   function requireReadyToTry(job) {
     if (job.state !== 'needs-you' || job.reason !== 'ready-to-try') {
       throw fail('ERR_INVALID_STATE', `superagent: job ${job.jobId} is ${job.state}${job.reason ? ` (${job.reason})` : ''}, not ready to try`);
@@ -1315,18 +1411,21 @@ export function createSuperagent({
 
   // Merges `branch` into every repo's parent, or into none: a failure undoes
   // the repos already merged and names any it could not undo.
-  async function mergeAll(job, branch) {
+  async function mergeAll(job, branch, sources = {}) {
     const done = [];
     for (const repo of job.repos) {
       try {
-        const result = await mergeRepo({ git, repo, branch, tempDir: path.join(worktreesRoot, `${job.slug}-merge`, repo.id) });
+        const result = await mergeRepo({ git, repo, branch, tempDir: path.join(worktreesRoot, `${job.slug}-merge`, repo.id), source: sources[repo.id] ?? null });
         done.push({ repo, result });
       } catch (err) {
         const left = [];
         for (const d of done.reverse()) {
           if (!(await undoMerge({ git, repo: d.repo, result: d.result, branch }))) left.push(d.repo.id);
         }
-        if (left.length > 0) err.message += `; undoing failed, so these repos are still merged: ${left.join(', ')}`;
+        if (left.length > 0) {
+          err.message += `; undoing failed, so these repos are still merged: ${left.join(', ')}`;
+          err.undoFailed = left;
+        }
         else if (done.length > 0) err.message += '; the repos already merged were undone';
         throw err;
       }
@@ -1370,7 +1469,7 @@ export function createSuperagent({
     return withJob(jobId, async () => {
       const job = await requireJob(jobId);
       requireSeen(job, needsYouSeq);
-      requireReadyToTry(job);
+      requireAcceptable(job);
       if (branch != null && typeof branch !== 'string') throw fail('ERR_INVALID_BRANCH', 'superagent: a branch name must be text');
       if (merge !== undefined && typeof merge !== 'boolean') throw fail('ERR_INVALID_REQUEST', 'superagent: merge must be true or false');
       if (merge === true) {
@@ -1383,7 +1482,16 @@ export function createSuperagent({
         await renameBranch(job, from, to);
         await appendConfirmed(jobId, { type: 'branch-renamed', from, to }, (j) => j.finalBranch === to);
       }
-      const merged = merge === true ? await mergeAll(store.get(jobId), to) : null;
+      if (job.mergeRequest) await cleanResolve(job);
+      let merged = null;
+      if (merge === true) {
+        try {
+          merged = await mergeAll(store.get(jobId), to);
+        } catch (err) {
+          if (err.code !== 'ERR_MERGE_CONFLICT' || err.undoFailed) throw err;
+          return requestMerge(store.get(jobId), to, err.message);
+        }
+      }
       const accepted = await appendConfirmed(jobId, { type: 'job-accepted', ...(merged && { merged }) }, (j) => j.state === 'done');
       try {
         await archive(accepted);
@@ -1392,6 +1500,13 @@ export function createSuperagent({
         releaseIfFinished(jobId);
       }
     });
+  }
+
+  // Hands a conflicting merge to a merge worker: the job runs again in its
+  // human phase until the merge is resolved and accepted, or goes stuck.
+  function requestMerge(job, branch, conflict) {
+    const event = { type: 'merge-requested', forNeedsYouSeq: job.needsYouSeq, branch, model: resolveEngineModel(config.raw(), primaryRepo(job).origin, 'merger'), conflict };
+    return appendConfirmed(job.jobId, event, (j) => j.state === 'running' && j.mergeRequest?.branch === branch);
   }
 
   // Give feedback on a ready-to-try job: starts round N+1 (triage first). The
@@ -1524,6 +1639,10 @@ export function createSuperagent({
       if (note != null && typeof note !== 'string') throw fail('ERR_INVALID_ANSWER', 'superagent: a retry note must be text');
       const text = (note ?? '').trim();
       if (text.length > ANSWER_MAX_CHARS) throw fail('ERR_INVALID_ANSWER', `superagent: a retry note must be at most ${ANSWER_MAX_CHARS} characters`);
+      // A resolved merge the parent has since conflicted with is resolved afresh.
+      if (job.detail?.why === 'merge-failed' && job.detail.code === 'ERR_MERGE_CONFLICT' && job.mergeRequest) {
+        return requestMerge(job, job.mergeRequest.branch, job.detail.error ?? null);
+      }
       const feedbackRound = currentRound(job);
       const reopen = job.detail?.why === 'tasks-invalid' && Number.isInteger(job.detail.round) && job.detail.round > 0;
       const writing = reopen ? feedbackShape(job)?.taskWriting.phase : null;
@@ -1535,7 +1654,7 @@ export function createSuperagent({
         ? job.attempts.findLast((a) => inRound(a) && a.purpose === 'feedback-plan' && a.outcome === 'done')
         : job.attempts.findLast((a) => inRound(a) && !gatedOut(a))) ?? null;
       const handoffFile = last?.dir ? path.join(last.dir, 'handoff.md') : null;
-      if (feedbackRound > 0) {
+      if (feedbackRound > 0 && !MERGE_STUCK_WHYS.has(job.detail?.why)) {
         await restoreBaseline(job, feedbackRound, baselineCopyDir(store.jobDir(jobId), feedbackRound), log)
           .catch((err) => log(`could not restore the baseline of job ${jobId} round ${feedbackRound}`, err));
       }
@@ -1580,6 +1699,7 @@ export function createSuperagent({
           throw fail('ERR_INVALID_STATE', `superagent: job ${jobId} is already ${job.state}`);
         }
         await runner.stopAttempt(jobId);
+        if (job.mergeRequest) await cleanResolve(job);
         const stopped = await appendConfirmed(jobId, { type: 'job-stopped' }, (j) => j.state === 'stopped');
         await afterStopped(jobId, stopped);
         return stopped;

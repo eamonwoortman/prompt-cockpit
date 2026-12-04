@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import * as registry from '../src/session-registry.js';
@@ -1775,25 +1775,120 @@ test('a failed push keeps the job accepted, the merge, the worktrees and the bra
   } finally { registry._reset(); }
 });
 
-test('accept with merge refuses a conflict, undoes the repos already merged and stays ready to try', async () => {
+// A conflict in lib only: its parent got its own work-lib.txt meanwhile.
+async function conflictingTwoRepoJob() {
+  const ready = await readyTwoRepoJob();
+  const { origins } = ready;
+  const { parent } = await withWork(ready, { remote: false });
+  await fs.writeFile(path.join(origins[1], 'work-lib.txt'), 'theirs\n');
+  gitIn(origins[1], 'add', 'work-lib.txt');
+  gitIn(origins[1], 'commit', '-q', '-m', 'theirs');
+  return { ...ready, parent, before: origins.map((o) => gitIn(o, 'rev-parse', `refs/heads/${parent}`)) };
+}
+
+const resolvingMerger = ({ card }) => {
+  for (const m of card.merge) {
+    for (const file of m.conflicts) writeFileSync(path.join(m.folder, file), 'both\n');
+    gitIn(m.folder, 'add', '--', ...m.conflicts);
+    gitIn(m.folder, 'commit', '-q', '--no-edit');
+  }
+  return { status: 'done', artifacts: [], summary: 'kept both sides', question: null };
+};
+
+// The push after a merge resolved in a tick runs on the job's queue after it,
+// so a wait for it polls in real time.
+async function tickUntil(h, jobId, done, { max = 10 } = {}) {
+  for (let i = 0; i < max && !done(h.store.get(jobId)); i++) {
+    await h.sa.tick();
+    await h.sa.drain();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  return h.store.get(jobId);
+}
+
+test('accept with merge hands a conflict to a merge worker; its resolution is merged, the job accepted and pushed', async () => {
   try {
-    const ready = await readyTwoRepoJob();
-    const { h, job, origins } = ready;
-    const { parent } = await withWork(ready, { remote: false });
-    await fs.writeFile(path.join(origins[1], 'work-lib.txt'), 'theirs\n');
-    gitIn(origins[1], 'add', 'work-lib.txt');
-    gitIn(origins[1], 'commit', '-q', '-m', 'theirs');
-    const before = origins.map((o) => gitIn(o, 'rev-parse', `refs/heads/${parent}`));
-    const lines = lineCount(h, job.jobId);
-    await assert.rejects(h.sa.accept(job.jobId, { needsYouSeq: job.needsYouSeq, merge: true }), (err) => {
-      assert.equal(err.code, 'ERR_MERGE_CONFLICT');
-      assert.match(err.message, /in lib conflicts.*the repos already merged were undone$/);
-      return true;
-    });
-    assert.equal(lineCount(h, job.jobId), lines);
+    const { h, job, origins, parent, before } = await conflictingTwoRepoJob();
+    const worker = scriptedWorker({ factory: h.factory, handlers: { merge: resolvingMerger } });
+    const requested = await h.sa.accept(job.jobId, { needsYouSeq: job.needsYouSeq, branch: 'feature/x', merge: true });
+    assert.deepEqual([requested.state, requested.mergeRequest.branch, requested.mergeRequest.model.model], ['running', 'feature/x', 'claude-sonnet-5-5']);
+    assert.match(requested.mergeRequest.conflict, /in lib conflicts/);
+    assert.deepEqual(origins.map((o) => gitIn(o, 'rev-parse', `refs/heads/${parent}`)), before, 'nothing merged yet');
+    assert.equal(jobDetail(requested).merging.branch, 'feature/x');
+
+    const done = await tickUntil(h, job.jobId, (j) => j.state === 'done' && j.merge?.repos.every((r) => r.pushed !== null), { max: 300 });
+    assert.equal(done.state, 'done');
+    const [card] = worker.cards();
+    assert.equal(card.purpose, 'merge');
+    assert.deepEqual(card.merge.map((m) => [m.repo, m.parent, m.branch, m.conflicts]), [['lib', parent, 'feature/x', ['work-lib.txt']]]);
+    assert.equal(h.factory.calls.at(-1).cwd, card.merge[0].folder);
+    assert.equal(h.factory.calls.at(-1).model, 'claude-sonnet-5-5');
+    const attempt = done.attempts.find((a) => a.purpose === 'merge');
+    assert.deepEqual([attempt.role, attempt.outcome, attempt.merged.map((m) => m.repo)], ['merger', 'done', ['lib']]);
+
+    assert.equal(gitIn(origins[0], 'log', '-1', '--format=%s', parent), 'work in primary');
+    assert.equal(gitIn(origins[1], 'show', `${parent}:work-lib.txt`), 'both');
+    assert.deepEqual(gitIn(origins[1], 'rev-list', '--parents', '-n', '1', parent).split(' ').slice(1), [before[1], gitIn(origins[1], 'rev-parse', 'refs/heads/feature/x')]);
+    assert.deepEqual(done.merge.repos.map((r) => r.how), ['fast-forward', 'fast-forward']);
+    assert.deepEqual(done.merge.repos.map((r) => [r.pushed, r.error]), [[false, `${parent} has no upstream branch, so it was not pushed; push it by hand`], [false, `${parent} has no upstream branch, so it was not pushed; push it by hand`]]);
+    await assert.rejects(fs.stat(path.join(h.worktreesRoot, `${job.slug}-resolve`)), { code: 'ENOENT' });
+    assert.ok(!gitIn(origins[1], 'worktree', 'list').includes('-resolve'));
+    await h.sa.stop();
+  } finally { registry._reset(); }
+});
+
+test('a merge worker that cannot resolve leaves the job stuck with what to do; Retry runs it again, accept without merging finishes', async () => {
+  try {
+    const { h, job, origins, parent, before } = await conflictingTwoRepoJob();
+    const worker = scriptedWorker({ factory: h.factory, handlers: { merge: () => ({ status: 'failed', artifacts: [], summary: 'work-lib.txt: both sides rewrote it; which wins?', question: null }) } });
+    await h.sa.accept(job.jobId, { needsYouSeq: job.needsYouSeq, merge: true });
+    let stuck = await tickUntil(h, job.jobId, (j) => j.state === 'needs-you');
+    assert.deepEqual([stuck.reason, stuck.detail.why, stuck.detail.phase, stuck.detail.branch], ['stuck', 'merge-conflict', 'accept', job.branch]);
+    assert.match(stuck.detail.summary, /which wins/);
+    assert.deepEqual(stuck.detail.conflicts, [{ repo: 'lib', parent, files: ['work-lib.txt'] }]);
+    assert.deepEqual(stuck.detail.manual.map((m) => [m.repo, m.parent, m.commands.at(-2)]), [['primary', parent, 'fix the conflicts, `git add` them, then `git commit --no-edit`'], ['lib', parent, 'fix the conflicts, `git add` them, then `git commit --no-edit`']]);
+    assert.ok(stuck.detail.manual.every((m) => m.commands.includes(`git merge ${job.branch}`)));
+    const view = jobDetail(stuck).needsYou;
+    assert.deepEqual([view.retryable, view.acceptable], [true, true]);
     assert.deepEqual(origins.map((o) => gitIn(o, 'rev-parse', `refs/heads/${parent}`)), before);
-    assert.deepEqual(origins.map((o) => gitIn(o, 'status', '--porcelain')), ['', '']);
-    assert.equal(h.sa.getJob(job.jobId).reason, 'ready-to-try');
+    await assert.rejects(fs.stat(path.join(h.worktreesRoot, `${job.slug}-resolve`)), { code: 'ENOENT' });
+
+    await h.sa.retryJob(job.jobId, { needsYouSeq: stuck.needsYouSeq, note: 'keep both lines' });
+    stuck = await tickUntil(h, job.jobId, (j) => j.state === 'needs-you');
+    assert.equal(stuck.detail.why, 'merge-conflict');
+    assert.equal(worker.cards().length, 2);
+    assert.equal(worker.cards()[1].retryNote, 'keep both lines');
+    assert.match(worker.cards()[1].previousFailure.summary, /which wins/);
+
+    const accepted = await h.sa.accept(job.jobId, { needsYouSeq: stuck.needsYouSeq, merge: false });
+    assert.deepEqual([accepted.state, accepted.merge], ['done', null]);
+    assert.deepEqual(origins.map((o) => gitIn(o, 'rev-parse', `refs/heads/${parent}`)), before);
+    assert.ok(branchExists(origins[1], job.branch));
+    await h.sa.stop();
+  } finally { registry._reset(); }
+});
+
+test('a merge worker whose commit keeps conflict markers is told so, then failed', async () => {
+  try {
+    const { h, job } = await conflictingTwoRepoJob();
+    const worker = scriptedWorker({
+      factory: h.factory,
+      handlers: {
+        merge: ({ card }) => {
+          for (const m of card.merge) {
+            gitIn(m.folder, 'add', '--', ...m.conflicts);
+            gitIn(m.folder, 'commit', '-q', '--no-edit');
+          }
+          return { status: 'done', artifacts: [], summary: 'done', question: null };
+        },
+      },
+    });
+    await h.sa.accept(job.jobId, { needsYouSeq: job.needsYouSeq, merge: true });
+    const stuck = await tickUntil(h, job.jobId, (j) => j.state === 'needs-you');
+    assert.equal(stuck.detail.why, 'merge-conflict');
+    assert.match(stuck.detail.error, /conflict markers are still in the merge commit/);
+    assert.ok(h.inputs().some((t) => /rejected: conflict markers/.test(t)), 'the worker was nudged with the reason');
+    assert.equal(worker.cards().length, 1);
     await h.sa.stop();
   } finally { registry._reset(); }
 });
