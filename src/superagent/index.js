@@ -48,7 +48,7 @@ import { access, mkdir, readFile, readdir, stat, unlink, writeFile } from 'node:
 import path from 'node:path';
 import { createAccounting } from './accounting.js';
 import { artifactStates as readArtifactStates, snapshotDirFor } from './artifacts.js';
-import { isValidBranchName } from './branch-name.js';
+import { currentBranch, isValidBranchName } from './branch-name.js';
 import { FIXTURES, STAND_IN_ROLE, defaultSuperagentRoot, resolveEngineModel, templateFor, validateMilestoneFixture } from './config.js';
 import { currentRound, feedbackEligibility, feedbackShape, roundOf, roundOutputPaths } from './feedback.js';
 import { MODES, stageAt, workflowModes } from './modes.js';
@@ -251,7 +251,7 @@ export function createSuperagent({
   async function inPlaceGate(job) {
     for (const repo of job.repos) {
       if (repo.inPlace !== true) continue;
-      const check = await checkGate({ git, folder: repo.worktree, branch: job.branch, baseSha: repo.baseSha });
+      const check = await checkGate({ git, folder: repo.worktree, branch: currentBranch(job), baseSha: repo.baseSha });
       if (!check.ok) return { ok: false, text: check.text, folder: repo.worktree };
     }
     return { ok: true };
@@ -1377,7 +1377,7 @@ export function createSuperagent({
         const offer = mergeOffer(job);
         if (!offer.available) throw fail('ERR_MERGE_UNAVAILABLE', `superagent: ${offer.note}`);
       }
-      const from = job.finalBranch ?? job.branch;
+      const from = currentBranch(job);
       const to = branch?.trim() || from;
       if (to !== from) {
         await renameBranch(job, from, to);

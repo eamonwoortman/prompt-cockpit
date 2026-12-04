@@ -4,6 +4,7 @@ import { artifactPaths, briefLive, briefReader, ledgerArtifactRoot, reviewPaths,
 import { attemptsFor, brainstormLog, DEFAULT_REVIEW_ROUNDS } from './sequencer.js';
 import { feedbackShape, isRoundScoped, roundDir, roundOf, roundOutputPaths, roundTestReportPaths, roundTriagePath } from './feedback.js';
 import { ROLE_NAME, resolvePromptPath, templatesDir } from './workflows.js';
+import { currentBranch } from './branch-name.js';
 
 export { templatesDir };
 
@@ -280,7 +281,7 @@ export async function buildWorkerPrompt({ role, job, phase, attempt, projectDir 
     repos: primaryFirst.map((r) => ({
       id: r.id,
       worktree: r.worktree,
-      branch: job.branch,
+      branch: currentBranch(job),
       ...(r.inPlace === true && { inPlace: true }),
       ...(r.inPlace === true && r.pendingChanges && { pendingChanges: r.pendingChanges }),
     })),

@@ -20,8 +20,13 @@ export function isValidBranchName(name) {
   return name.split('/').every((segment) => segment !== '' && !segment.startsWith('.') && !segment.endsWith('.lock'));
 }
 
+// The name the job's branch has in git now: accept's rename changes it, job.branch keeps the one it ran on.
+export function currentBranch(job) {
+  return job.finalBranch ?? job.branch;
+}
+
 export function suggestBranch(job, { isValid = isValidBranchName } = {}) {
-  const current = job.finalBranch ?? job.branch;
+  const current = currentBranch(job);
   if (typeof job.branchTemplate !== 'string' || job.branchTemplate === '') return current;
   const values = { ticket: ticketFromIdea(job.idea), description: describe(job), slug: job.slug ?? '' };
   const filled = job.branchTemplate
