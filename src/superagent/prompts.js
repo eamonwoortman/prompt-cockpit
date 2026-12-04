@@ -322,6 +322,7 @@ export async function buildWorkerPrompt({ role, job, phase, attempt, projectDir 
     handoff: attempt.handoff ?? null,
     ...(attempt.liveChat ? { live: true } : {}),
     ...(attempt.liveOnRequest && !attempt.liveChat ? { liveOffer: true } : {}),
+    ...(attempt.liveChat || attempt.liveOnRequest ? { companion: attempt.companion ?? null } : {}),
     ...(attempt.liveChat && attempt.recovery ? { previousTranscript: attempt.previousTranscript ?? null } : {}),
     ...(attempt.checkpointNote ? { checkpointNote: attempt.checkpointNote } : {}),
     ...(phase && briefReader(job)?.phase === phase.phase ? { briefLive: briefLive(job) } : {}),
@@ -360,9 +361,10 @@ export function nudgeText(kind, attempt) {
   return `No \`result.json\` was published. Publish it now in ${attempt.dir}: write \`result.json.tmp\`, then rename it to \`result.json\`.${invalidRequest}`;
 }
 
+export const HAND_OVER_DENY_MESSAGE = 'The user handed over. Decide this yourself, then write your outputs and publish result.json.';
 export const HAND_OVER_TEXT = 'The user is handing over. Write your outputs now and publish result.json in the attempt folder (result.json.tmp, then rename).';
 
-export const LIVE_START_TEXT = (reason) => `The user is joining this session (you asked: ${reason}). From now on they are here: ask them directly, work it out together, and publish result.json when they say they are done. Never publish a blocked question.`;
+export const LIVE_START_TEXT = (reason) => `The user is joining this session (you asked: ${reason}). From now on they are here: ask them through AskUserQuestion, work it out together, and publish result.json when they say they are done. Never publish a blocked question.`;
 
 // A job that commits its artifacts predates modes, so it never runs live.
 export const liveInvalidText = (error, dir) => `${nudgeText('invalid-result', { dir, ledger: true, error })} Tell the user what you are fixing.`;

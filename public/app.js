@@ -442,6 +442,7 @@ const approvalPanel = initApprovalPanel({
   approvalQueueCountEl: document.getElementById('approvalQueueCount'),
   detailPane,
   tabChrome,
+  isLiveWorker: () => document.body.classList.contains('live-worker'),
   postDecision: (payload) => fetch(`/api/sessions/${sessionId}/approval-decision`, {
     method: 'POST',
     headers: { 'content-type': 'application/json', ...authHeaders() },
@@ -2383,6 +2384,8 @@ function connect(id, token, { reconnect = false } = {}) {
       applySession(payload.session);
     } else if (payload.type === 'cockpit:approval-request') {
       approvalPanel.enqueue(payload.request);
+    } else if (payload.type === 'cockpit:approval-resolved') {
+      approvalPanel.resolved(payload.requestId);
     } else if (payload.type === 'cockpit:usage') {
       statsPanel.update(payload.usage, payload.context, payload.rateLimits);
       // context.autoCompact comes from src/context-usage.js server-side:
@@ -2733,6 +2736,41 @@ function setLiveWorker(on) {
   document.body.classList.toggle('live-worker', on);
   document.getElementById('liveWorkerBanner').hidden = !on;
   document.getElementById('gitGuardModeBtn').disabled = isSupervisedWorker();
+  if (on) startCompanionPoll(); else stopCompanionPoll();
+}
+
+// A live worker may start the brainstorming visual companion at any point,
+// so the session page asks for it every 5 s while the session is a live
+// worker; detail-pane.js reveals the Companion tab on the first one found.
+const COMPANION_POLL_MS = 5000;
+let companionTimer = null;
+let companionRevealedFor = null;
+
+async function pollCompanion() {
+  const id = sessionId;
+  if (!id || !sessionToken) return;
+  try {
+    const res = await fetch(`/api/sessions/${encodeURIComponent(id)}/companion`, { headers: authHeaders() });
+    if (!res.ok || id !== sessionId || !document.body.classList.contains('live-worker')) return;
+    const { companion } = await res.json();
+    if (companion && companionRevealedFor !== id) {
+      companionRevealedFor = id;
+      if (!settings.isDetailPaneEnabled()) settings.setDetailPaneEnabled(true);
+    }
+    detailPane.setCompanion(companion || null);
+  } catch { /* the next poll retries */ }
+}
+
+function startCompanionPoll() {
+  if (companionTimer != null) return;
+  pollCompanion();
+  companionTimer = setInterval(pollCompanion, COMPANION_POLL_MS);
+}
+
+function stopCompanionPoll() {
+  if (companionTimer != null) clearInterval(companionTimer);
+  companionTimer = null;
+  companionRevealedFor = null;
 }
 
 function isSupervisedWorker() {
