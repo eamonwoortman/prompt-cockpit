@@ -2,10 +2,10 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import { execFileSync } from 'node:child_process';
-import { existsSync, realpathSync } from 'node:fs';
+import { existsSync, realpathSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { initRepo, tempDir } from './superagent-helpers.mjs';
-import { mergeOffer, mergeRepo, pushParent, removeJobBranch, undoMerge } from '../src/superagent/merge.js';
+import { manualMergeSteps, mergeOffer, mergeRepo, prepareResolve, pushParent, removeJobBranch, removeResolve, resolutionErrors, undoMerge } from '../src/superagent/merge.js';
 import { defaultGit } from '../src/superagent/worktree.js';
 
 const gitIn = (cwd, ...args) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
@@ -174,4 +174,94 @@ test('removeJobBranch removes the worktree and the merged branch, and keeps an u
   const done = await removeJobBranch({ git: defaultGit, repo: k.repo, branch: 'superagent/x', parent: k.parent });
   assert.deepEqual(done, { worktreeRemoved: true, branchDeleted: true, notes: [] });
   assert.equal(has(k.origin, 'refs/heads/superagent/x'), false);
+});
+
+// Merge agent (2026-12-04).
+
+async function conflictJob() {
+  const j = await worktreeJob();
+  const parentTip = await commitFile(j.origin, 'feature.txt', 'theirs\n');
+  return { ...j, parentTip, dir: path.join(j.root, 'worktrees', 'x-resolve', 'primary') };
+}
+
+const commitMerge = (dir, text) => {
+  writeFileSync(path.join(dir, 'feature.txt'), text);
+  gitIn(dir, 'add', 'feature.txt');
+  gitIn(dir, 'commit', '-q', '--no-edit');
+};
+
+test('prepareResolve leaves the conflict in a detached checkout of the parent, touching neither branch', async () => {
+  const j = await conflictJob();
+  const setup = await prepareResolve({ git: defaultGit, repo: j.repo, branch: 'superagent/x', dir: j.dir });
+  assert.deepEqual(setup, { repo: 'primary', folder: j.dir, parent: j.parent, branch: 'superagent/x', parentTip: j.parentTip, branchTip: j.tip, files: ['feature.txt'] });
+  assert.ok(has(j.dir, 'MERGE_HEAD'));
+  assert.equal(gitIn(j.dir, 'rev-parse', 'HEAD'), j.parentTip);
+  assert.equal(gitIn(j.origin, 'rev-parse', `refs/heads/${j.parent}`), j.parentTip);
+  assert.equal(gitIn(j.origin, 'rev-parse', 'refs/heads/superagent/x'), j.tip);
+  assert.equal(gitIn(j.origin, 'status', '--porcelain'), '');
+
+  const again = await prepareResolve({ git: defaultGit, repo: j.repo, branch: 'superagent/x', dir: j.dir });
+  assert.deepEqual(again.files, ['feature.txt'], 'a second prepare starts from scratch');
+  await removeResolve({ git: defaultGit, repo: j.repo, dir: j.dir });
+  await assert.rejects(fs.stat(path.dirname(j.dir)), { code: 'ENOENT' });
+  assert.ok(!gitIn(j.origin, 'worktree', 'list').includes('x-resolve'));
+});
+
+test('prepareResolve throws a merge that now goes through away', async () => {
+  const j = await worktreeJob();
+  await commitFile(j.origin, 'other.txt', 'other\n');
+  assert.deepEqual(await prepareResolve({ git: defaultGit, repo: j.repo, branch: 'superagent/x', dir: path.join(j.root, 'r') }), { repo: 'primary', clean: true });
+  await assert.rejects(fs.stat(path.join(j.root, 'r')), { code: 'ENOENT' });
+});
+
+test('resolutionErrors accepts one clean merge commit and names what is wrong otherwise', async () => {
+  const j = await conflictJob();
+  const setup = await prepareResolve({ git: defaultGit, repo: j.repo, branch: 'superagent/x', dir: j.dir });
+  const check = () => resolutionErrors({ git: defaultGit, setups: [setup] });
+
+  assert.match((await check()).errors[0], /is not committed/);
+  gitIn(j.dir, 'add', 'feature.txt');
+  gitIn(j.dir, 'commit', '-q', '--no-edit');
+  assert.match((await check()).errors[0], /conflict markers are still in the merge commit/);
+
+  gitIn(j.dir, 'reset', '-q', '--hard', j.parentTip);
+  await commitFile(j.dir, 'feature.txt', 'squashed\n', 'not a merge');
+  assert.match((await check()).errors[0], /must be one merge commit with parents/);
+
+  gitIn(j.dir, 'reset', '-q', '--hard', j.parentTip);
+  try {
+    gitIn(j.dir, 'merge', '-q', '--no-ff', 'superagent/x');
+  } catch { /* conflicts, as prepared */ }
+  commitMerge(j.dir, 'both\n');
+  writeFileSync(path.join(j.dir, 'feature.txt'), 'left over\n');
+  assert.match((await check()).errors[0], /uncommitted changes to tracked files/);
+
+  gitIn(j.dir, 'checkout', '--', 'feature.txt');
+  const ok = await check();
+  assert.deepEqual(ok, { errors: [], merged: [{ repo: 'primary', commit: gitIn(j.dir, 'rev-parse', 'HEAD') }] });
+});
+
+test('mergeRepo with a resolution commit fast-forwards the parent to it, which contains the job branch', async () => {
+  const j = await conflictJob();
+  const setup = await prepareResolve({ git: defaultGit, repo: j.repo, branch: 'superagent/x', dir: j.dir });
+  commitMerge(j.dir, 'both\n');
+  const commit = gitIn(j.dir, 'rev-parse', 'HEAD');
+  await removeResolve({ git: defaultGit, repo: j.repo, dir: setup.folder });
+  const result = await mergeRepo({ git: defaultGit, repo: j.repo, branch: 'superagent/x', tempDir: j.tempDir, source: commit });
+  assert.deepEqual([result.how, result.where, result.after], ['fast-forward', 'checkout', commit]);
+  assert.equal(await fs.readFile(path.join(j.origin, 'feature.txt'), 'utf8'), 'both\n');
+  assert.deepEqual(await removeJobBranch({ git: defaultGit, repo: j.repo, branch: 'superagent/x', parent: j.parent }), { worktreeRemoved: true, branchDeleted: true, notes: [] });
+  await assert.rejects(mergeRepo({ git: defaultGit, repo: j.repo, branch: 'superagent/x', tempDir: j.tempDir, source: 'f'.repeat(40) }), { code: 'ERR_MERGE_FAILED' });
+});
+
+test('manualMergeSteps runs the merge where the parent is checked out, else switches to it first', async () => {
+  const j = await worktreeJob();
+  const job = { repos: [j.repo] };
+  const [here] = await manualMergeSteps({ git: defaultGit, job, branch: 'feature/x' });
+  assert.equal(realpathSync.native(here.folder), realpathSync.native(j.origin));
+  assert.deepEqual([here.repo, here.parent, here.commands], ['primary', j.parent, ['git merge feature/x', 'fix the conflicts, `git add` them, then `git commit --no-edit`', 'git push']]);
+  gitIn(j.origin, 'switch', '-q', '-c', 'elsewhere');
+  const [moved] = await manualMergeSteps({ git: defaultGit, job, branch: 'feature/x' });
+  assert.deepEqual([moved.folder, moved.commands[0]], [j.origin, `git switch ${j.parent}`]);
+  assert.deepEqual(await manualMergeSteps({ git: defaultGit, job: { repos: [{ ...j.repo, parentBranch: null }] }, branch: 'feature/x' }), []);
 });

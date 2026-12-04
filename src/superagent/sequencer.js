@@ -53,7 +53,7 @@ export const retriedAway = (a) => a.retried === true;
 // attemptsFor and attemptContext share it so a reconcile sees the live scope.
 function inScope(job, phase, task, round, checkpointRound) {
   const scoped = isRoundScoped(job, phase);
-  return (a) => a.phase === phase && (a.task ?? null) === task && !gatedOut(a) && !retriedAway(a) && (!scoped || roundOf(a) === round) && (a.checkpointRound ?? 0) === checkpointRound;
+  return (a) => a.phase === phase && (a.task ?? null) === task && a.purpose !== 'merge' && !gatedOut(a) && !retriedAway(a) && (!scoped || roundOf(a) === round) && (a.checkpointRound ?? 0) === checkpointRound;
 }
 
 const checkpointRoundOf = (job, phase) => job.checkpointRounds?.[phase] ?? 0;
@@ -465,6 +465,59 @@ function triageAction(job, phase, ctx, round) {
   return launch(job, { phase, task: null, role: 'triage', attempts, recovery, previousAttemptId: recovery ? last.attemptId : null, purpose: 'triage', round: null });
 }
 
+// Accept's merge conflicted (job.mergeRequest): one merger attempt resolves
+// every conflicting repo, in folders the supervisor prepares at launch. Its
+// scope is the request's merge attempts not retried away. A done one finishes
+// the merge; any other consuming outcome goes stuck (merge-conflict) with no
+// automatic retry, since Retry relaunches it; an interrupted one relaunches.
+// Always a fresh start: the folders are prepared again for every attempt.
+function mergeAction(job, phase, ctx) {
+  const req = job.mergeRequest;
+  const attempts = job.attempts.filter((a) => a.purpose === 'merge' && a.mergeRequest === req.seq && !retriedAway(a));
+  if (attempts.some((a) => !a.outcome)) return { type: 'none' };
+  const last = attempts.at(-1) ?? null;
+  if (last?.outcome === 'done') return { type: 'finish-merge', attemptId: last.attemptId, branch: req.branch };
+  if (last && CONSUMING_OUTCOMES.has(last.outcome)) {
+    return stuckAction(phase, null, 'merge-conflict', last, {
+      attemptId: last.attemptId,
+      branch: req.branch,
+      summary: last.summary ?? null,
+      error: last.detail ?? null,
+      conflicts: (last.merge ?? []).map((m) => ({ repo: m.repo, parent: m.parent, files: m.files })),
+    });
+  }
+  if (ctx.liveSessions >= ctx.maxConcurrentSessions) return { type: 'wait', until: null, why: 'concurrency' };
+  const retry = pendingRetry(job, phase.phase, null);
+  const model = req.model ?? job.models.merger ?? {};
+  const feedbackRound = currentRound(job);
+  return {
+    type: 'launch',
+    phase: phase.phase,
+    task: null,
+    role: 'merger',
+    model: model.model ?? null,
+    effort: model.effort ?? null,
+    maxTurns: model.maxTurns ?? null,
+    liveChat: false,
+    liveOnRequest: false,
+    n: attempts.filter((a) => CONSUMING_OUTCOMES.has(a.outcome)).length + 1,
+    recovery: false,
+    previousAttemptId: retry?.fromAttemptId ?? last?.attemptId ?? null,
+    purpose: 'merge',
+    round: null,
+    final: false,
+    taskDef: null,
+    reviewFindings: null,
+    contested: null,
+    handoff: null,
+    openQuestions: null,
+    askedIds: null,
+    ...(retry?.note ? { retryNote: retry.note } : {}),
+    ...(feedbackRound > 0 ? { feedbackRound } : {}),
+    mergeRequest: req.seq,
+  };
+}
+
 // Guard order for one review scope (a review phase, or one task): in-flight,
 // live-ended, loop state, failed-attempt cap, repeated error, back-off,
 // routing, concurrency.
@@ -713,6 +766,7 @@ export function attemptContext(job, attempt) {
     liveOnRequest: kind === 'on-request',
     checkpointRound,
     checkpointBaseline: checkpointNoteFor(job, attempt.phase, checkpointRound, feedbackRound)?.baseline ?? null,
+    merge: attempt.merge ?? null,
     // As on the launch action: absent means round 0 and no report ordinal.
     ...(feedbackRound > 0 ? { feedbackRound } : {}),
     ...(attempt.reportOrdinal != null ? { reportOrdinal: attempt.reportOrdinal } : {}),
@@ -731,6 +785,10 @@ function checkpointAction(job) {
 export function nextAction(job, ctx) {
   if (job.state !== 'running') return { type: 'none' };
   if (job.checkpoint) return checkpointAction(job);
+  if (job.mergeRequest) {
+    const human = job.pipeline.findLast((p) => p.kind === 'human');
+    if (human) return mergeAction(job, human, ctx);
+  }
   const phase = job.pipeline[job.phaseIndex];
   if (!phase) return { type: 'none' };
   if (phase.kind === 'human') {

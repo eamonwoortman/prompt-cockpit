@@ -255,10 +255,32 @@ function purposeFields(job, phase, attempt) {
   };
 }
 
+// A merge worker's card: the folders prepared for it and the tasks' verify
+// commands, none of the workflow's artifacts.
+function mergeCard(job, attempt) {
+  const previous = attempt.previousAttemptId ? job.attempts.find((a) => a.attemptId === attempt.previousAttemptId) : null;
+  return {
+    jobId: job.jobId,
+    phaseId: attempt.phase,
+    taskId: null,
+    attemptId: attempt.attemptId,
+    title: job.title,
+    idea: job.idea,
+    purpose: 'merge',
+    merge: (attempt.merge ?? []).map((m) => ({ repo: m.repo, folder: m.folder, parent: m.parent, branch: m.branch, parentTip: m.parentTip, branchTip: m.branchTip, conflicts: m.files })),
+    tasks: (job.tasks ?? []).map(({ id, title, verify }) => ({ id, title, verify })),
+    attemptDir: attempt.dir,
+    ...(previous?.outcome === 'failed' ? { previousFailure: { reason: previous.reason ?? null, detail: previous.detail ?? null, summary: previous.summary ?? null } } : {}),
+    ...(attempt.retryNote ? { retryNote: attempt.retryNote } : {}),
+  };
+}
+
 export async function buildWorkerPrompt({ role, job, phase, attempt, projectDir }) {
   const template = await loadRoleTemplate(role, projectDir, job.prompts?.[role] ?? null, job.userFolders ?? []);
   if (template == null) throw Object.assign(new Error(`superagent: no prompt template for role ${JSON.stringify(role)}`), { code: 'ERR_NO_TEMPLATE' });
   const contract = await fs.readFile(path.join(templatesDir(), CONTRACT_FILE), 'utf8');
+  const card = (body) => `# Superagent job card\n\n\`\`\`json\n${JSON.stringify(body, null, 2)}\n\`\`\`\n`;
+  if (attempt.purpose === 'merge') return { system: `${template.trimEnd()}\n\n${contract}`, card: card(mergeCard(job, attempt)) };
 
   const paths = artifactPaths(job);
   const resolve = (keys) => Object.fromEntries(keys.filter((k) => k in paths).map((k) => [k, paths[k]]));
@@ -312,7 +334,7 @@ export async function buildWorkerPrompt({ role, job, phase, attempt, projectDir 
   };
   return {
     system: `${template.trimEnd()}\n\n${contract}`,
-    card: `# Superagent job card\n\n\`\`\`json\n${JSON.stringify(body, null, 2)}\n\`\`\`\n`,
+    card: card(body),
   };
 }
 

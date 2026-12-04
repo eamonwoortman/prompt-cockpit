@@ -15,7 +15,7 @@ import { MODES } from './modes.js';
 export const PHASE_KINDS = ['author', 'brainstorm', 'review', 'per-task', 'human'];
 export const STAND_IN_ROLE = 'stand-in';
 // Roles the engine runs itself; their models come from config.json only, never from a workflow file.
-export const ENGINE_ROLES = Object.freeze(['verifier', STAND_IN_ROLE, 'router', 'triage']);
+export const ENGINE_ROLES = Object.freeze(['verifier', STAND_IN_ROLE, 'router', 'triage', 'merger']);
 export const WORKER_PERMISSION_MODES = ['auto', 'acceptEdits', 'bypassPermissions', 'dontAsk'];
 // The router's answer limit; its generation cap adds a thinking allowance on top.
 export const ROUTER_MAX_OUTPUT_TOKENS_CAP = 4000;
@@ -173,6 +173,7 @@ export function defaultConfig() {
       tester: model('claude-sonnet-5-5', 80),
       'task-reviewer': model('claude-sonnet-5-5', 80),
       triage: model('claude-sonnet-5-5', 20),
+      merger: model('claude-sonnet-5-5', 80),
     },
     routerModelAllowlist: ['claude-haiku-5-5'],
     routerMaxInputTokens: 6000,

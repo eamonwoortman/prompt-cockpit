@@ -509,7 +509,7 @@ test('nextAction: author phases of milestone-2 launch as in Plan 2 with purpose 
 });
 
 const contextOf = (job, id) => sequencer.attemptContext(job, job.attempts.find((a) => a.attemptId === id));
-const CONTEXT_EXTRAS = { liveChat: false, liveOnRequest: false, checkpointRound: 0, checkpointBaseline: null };
+const CONTEXT_EXTRAS = { liveChat: false, liveOnRequest: false, checkpointRound: 0, checkpointBaseline: null, merge: null };
 
 test('attemptContext rebuilds taskDef, contested and reviewFindings from the job', () => {
   const T1 = taskCreated('T1', { verify: 'npm test' });

@@ -1120,3 +1120,16 @@ test('hand over, live start and live invalid texts', () => {
   assert.ok(text.startsWith(nudgeText('invalid-result', { dir: '/d/a1', ledger: true, error: 'brief is missing' })));
   assert.ok(text.endsWith('Tell the user what you are fixing.'));
 });
+
+test('a merge card lists the prepared folders and the tasks, none of the workflow artifacts', async () => {
+  const setup = { repo: 'primary', folder: '/wt/x-resolve/primary', parent: 'main', branch: 'feature/x', parentTip: 'p'.repeat(40), branchTip: 'b'.repeat(40), files: ['a.js'] };
+  const { job, attempt, emptyDir } = await fixture({ phase: 'accept', role: 'merger', purpose: 'merge', merge: [setup], retryNote: 'keep ours in a.js' });
+  const { system, card } = await buildWorkerPrompt({ role: 'merger', job, phase: null, attempt, projectDir: emptyDir });
+  assert.match(system, /^# Role: merger/);
+  assert.match(system, /`merge` \(merger\)/);
+  const c = parseCard(card);
+  assert.deepEqual(c.merge, [{ repo: 'primary', folder: setup.folder, parent: 'main', branch: 'feature/x', parentTip: setup.parentTip, branchTip: setup.branchTip, conflicts: ['a.js'] }]);
+  assert.deepEqual([c.purpose, c.phaseId, c.taskId, c.attemptId, c.attemptDir, c.retryNote], ['merge', 'accept', null, 'a2', attempt.dir, 'keep ours in a.js']);
+  assert.equal(c.outputs, undefined);
+  assert.equal(c.inputs, undefined);
+});

@@ -10,7 +10,14 @@
 // The push never prompts (GIT_TERMINAL_PROMPT=0, GCM_INTERACTIVE=never) and is
 // cut off after PUSH_TIMEOUT_MS. A failed push is reported, never undone, and
 // keeps the job's branch and worktree.
-import { rmdir } from 'node:fs/promises';
+//
+// Merge agent (2026-12-04): a conflicting merge is handed to a `merger`
+// worker. prepareResolve gives it a worktree of its own, detached at the
+// parent's tip with the merge of the job branch started and its conflicts left
+// in place, so neither the job branch nor the user's checkout is touched while
+// it works. resolutionErrors is the code's check of what it committed, and
+// accept then merges that commit (a fast-forward unless the parent moved).
+import { mkdir, rm, rmdir } from 'node:fs/promises';
 import path from 'node:path';
 import { defaultGit, identityArgs } from './worktree.js';
 import { operationInProgress } from './inplace.js';
@@ -58,15 +65,17 @@ async function refuseBusy({ git, folder, parent }) {
   if (marker) throw fail('ERR_MERGE_FAILED', `superagent: ${folder} (on ${parent}) has a git operation in progress (${marker}); finish or abort it, then accept again`);
 }
 
-// Merges `branch` into the repo's parent. Returns what undoMerge needs; throws
-// ERR_MERGE_CONFLICT or ERR_MERGE_FAILED with nothing left changed.
-export async function mergeRepo({ git = defaultGit, repo, branch, tempDir }) {
+// Merges `branch` into the repo's parent, or `source` (a merge agent's
+// resolution commit, which already contains `branch`) when given. Returns what
+// undoMerge needs; throws ERR_MERGE_CONFLICT or ERR_MERGE_FAILED with nothing
+// left changed.
+export async function mergeRepo({ git = defaultGit, repo, branch, tempDir, source = null }) {
   const parent = repo.parentBranch;
   const cwd = repo.worktree;
   const before = await git(['rev-parse', '--verify', '--quiet', `refs/heads/${parent}`], { cwd });
   if (before.code !== 0) throw fail('ERR_MERGE_FAILED', `superagent: the parent branch ${parent} of ${repo.id} no longer exists; nothing was merged`);
-  const tip = await git(['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`], { cwd });
-  if (tip.code !== 0) throw fail('ERR_MERGE_FAILED', `superagent: branch ${branch} is not in ${repo.id}; nothing was merged`);
+  const tip = await git(['rev-parse', '--verify', '--quiet', source ? `${source}^{commit}` : `refs/heads/${branch}`], { cwd });
+  if (tip.code !== 0) throw fail('ERR_MERGE_FAILED', source ? `superagent: the resolved merge ${source} is not in ${repo.id}; nothing was merged` : `superagent: branch ${branch} is not in ${repo.id}; nothing was merged`);
   const base = { repo: repo.id, parent, before: out(before) };
   if ((await git(['merge-base', '--is-ancestor', out(tip), base.before], { cwd })).code === 0) {
     return { ...base, after: base.before, how: 'up-to-date', where: 'none', folder: null };
@@ -94,7 +103,7 @@ export async function mergeRepo({ git = defaultGit, repo, branch, tempDir }) {
     if (add.code !== 0) throw fail('ERR_MERGE_FAILED', `superagent: could not check out ${parent} of ${repo.id} to merge into: ${why(add)}`);
   }
 
-  const merged = await git([...(await identityArgs({ git, cwd: folder })), 'merge', '--no-edit', '--ff', branch], { cwd: folder });
+  const merged = await git([...(await identityArgs({ git, cwd: folder })), 'merge', '--no-edit', '--ff', source ?? branch], { cwd: folder });
   if (merged.code !== 0) {
     const conflicted = (await git(['rev-parse', '--verify', '--quiet', 'MERGE_HEAD'], { cwd: folder })).code === 0;
     if (conflicted) await git(['merge', '--abort'], { cwd: folder });
@@ -168,4 +177,103 @@ export async function removeJobBranch({ git = defaultGit, repo, branch, parent, 
   const del = await git(['branch', '-D', branch], { cwd });
   if (del.code !== 0) notes.push(`kept ${branch}: ${why(del)}`);
   return { worktreeRemoved, branchDeleted: del.code === 0, notes };
+}
+
+export const MERGE_STUCK_WHYS = new Set(['merge-conflict', 'merge-failed']);
+
+export const resolveDir = (worktreesRoot, slug, repoId) => path.join(worktreesRoot, `${slug}-resolve`, repoId);
+
+export async function removeResolve({ git = defaultGit, repo, dir }) {
+  const cwd = repo.worktree ?? repo.toplevel ?? repo.origin;
+  await git(['worktree', 'remove', '--force', dir], { cwd });
+  await rm(dir, { recursive: true, force: true });
+  await git(['worktree', 'prune'], { cwd });
+  await rmdir(path.dirname(dir)).catch(() => {});
+}
+
+// Starts merging `branch` into a detached checkout of the parent's tip in
+// `dir`. A conflict is left in place for the worker: { repo, folder, parent,
+// branch, parentTip, branchTip, files }. A merge that goes through cleanly
+// (the parent moved since accept) is thrown away: { repo, clean: true }.
+export async function prepareResolve({ git = defaultGit, repo, branch, dir }) {
+  const cwd = repo.worktree;
+  const parent = repo.parentBranch;
+  const tipOf = async (ref) => {
+    const res = await git(['rev-parse', '--verify', '--quiet', ref], { cwd });
+    return res.code === 0 ? out(res) : null;
+  };
+  const parentTip = await tipOf(`refs/heads/${parent}`);
+  if (!parentTip) throw fail('ERR_MERGE_FAILED', `superagent: the parent branch ${parent} of ${repo.id} no longer exists; nothing was merged`);
+  const branchTip = await tipOf(`refs/heads/${branch}`);
+  if (!branchTip) throw fail('ERR_MERGE_FAILED', `superagent: branch ${branch} is not in ${repo.id}; nothing was merged`);
+  await removeResolve({ git, repo, dir });
+  await mkdir(path.dirname(dir), { recursive: true });
+  const add = await git(['worktree', 'add', '--detach', dir, parentTip], { cwd });
+  if (add.code !== 0) throw fail('ERR_MERGE_FAILED', `superagent: could not check out ${parent} of ${repo.id} to resolve the merge in: ${why(add)}`);
+  const merged = await git([...(await identityArgs({ git, cwd: dir })), 'merge', '--no-ff', '--no-edit', branch], { cwd: dir });
+  if (merged.code === 0) {
+    await removeResolve({ git, repo, dir });
+    return { repo: repo.id, clean: true };
+  }
+  if ((await git(['rev-parse', '--verify', '--quiet', 'MERGE_HEAD'], { cwd: dir })).code !== 0) {
+    await removeResolve({ git, repo, dir });
+    throw fail('ERR_MERGE_FAILED', `superagent: could not merge ${branch} into ${parent} in ${repo.id}: ${why(merged)}`);
+  }
+  const unmerged = await git(['diff', '--name-only', '--diff-filter=U', '-z'], { cwd: dir });
+  const files = unmerged.stdout.split('\0').filter(Boolean);
+  return { repo: repo.id, folder: dir, parent, branch, parentTip, branchTip, files };
+}
+
+// The code's check of a merge worker's commit in every prepared folder:
+// committed, exactly the prepared merge, no conflict markers left in the
+// files that conflicted, nothing tracked left uncommitted. Returns the errors
+// and, when there are none, the resolution commit per repo.
+export async function resolutionErrors({ git = defaultGit, setups }) {
+  const errors = [];
+  const merged = [];
+  for (const s of setups) {
+    const at = (args) => git(args, { cwd: s.folder });
+    if ((await at(['rev-parse', '--verify', '--quiet', 'MERGE_HEAD'])).code === 0) {
+      errors.push(`the merge in ${s.folder} is not committed: resolve every conflict, \`git add\` the files, then \`git commit --no-edit\``);
+      continue;
+    }
+    const line = await at(['rev-list', '--parents', '-n', '1', 'HEAD']);
+    const [head, ...parents] = out(line).split(' ');
+    if (line.code !== 0 || parents.length !== 2 || parents[0] !== s.parentTip || parents[1] !== s.branchTip) {
+      errors.push(`HEAD in ${s.folder} must be one merge commit with parents ${s.parentTip.slice(0, 7)} (${s.parent}) and ${s.branchTip.slice(0, 7)} (${s.branch}); to start over: \`git reset --hard ${s.parentTip}\`, then \`git merge --no-ff ${s.branch}\``);
+      continue;
+    }
+    if (s.files.length > 0) {
+      const markers = await at(['grep', '-n', '-I', '-E', '^(<<<<<<<|>>>>>>>)( |$)', 'HEAD', '--', ...s.files]);
+      if (markers.code === 0) {
+        errors.push(`conflict markers are still in the merge commit in ${s.folder}: ${out(markers).split(/\r?\n/).slice(0, 5).join('; ')}`);
+        continue;
+      }
+    }
+    const dirty = await at(['status', '--porcelain', '--untracked-files=no']);
+    if (dirty.code !== 0 || out(dirty)) {
+      errors.push(`${s.folder} has uncommitted changes to tracked files: amend them into the merge commit (\`git commit --amend --no-edit\`) or restore them`);
+      continue;
+    }
+    merged.push({ repo: s.repo, commit: head });
+  }
+  return { errors, merged };
+}
+
+// What the user runs to merge by hand, per repo: in the folder that has the
+// parent checked out, else in the job's own folder after switching to it.
+export async function manualMergeSteps({ git = defaultGit, job, branch }) {
+  const steps = [];
+  for (const repo of job.repos ?? []) {
+    if (!repo.parentBranch) continue;
+    const cwd = repo.worktree ?? repo.toplevel ?? repo.origin;
+    const folder = await checkedOutAt({ git, cwd, branch: repo.parentBranch }).catch(() => null);
+    steps.push({
+      repo: repo.id,
+      parent: repo.parentBranch,
+      folder: folder ?? repo.toplevel ?? repo.origin,
+      commands: [...(folder ? [] : [`git switch ${repo.parentBranch}`]), `git merge ${branch}`, 'fix the conflicts, `git add` them, then `git commit --no-edit`', 'git push'],
+    });
+  }
+  return steps;
 }

@@ -22,9 +22,10 @@ import { defaultConfig, defaultSuperagentRoot } from './config.js';
 import { feedbackIndexes } from './feedback.js';
 import { checkpointAfter, stageAt } from './modes.js';
 import { ledgerArtifactRoot } from './results.js';
+import { MERGE_STUCK_WHYS } from './merge.js';
 import { LEDGER_LEGACY_ARTIFACTS, LEGACY_ARTIFACTS, substituteArtifacts } from './workflows.js';
 
-export const EVENT_TYPES = ['job-created', 'worktree-created', 'job-provisioned', 'job-failed', 'attempt-started', 'attempt-session', 'attempt-nudged', 'attempt-ended', 'needs-you', 'job-accepted', 'job-stopped', 'precompact', 'tasks-loaded', 'test-routed', 'phase-completed', 'router-decided', 'question-answered', 'folder-restored', 'job-retried', 'job-renamed', 'branch-renamed', 'feedback-given', 'feedback-routed', 'tasks-appended', 'attempt-live', 'attempt-handover', 'checkpoint-continued', 'checkpoint-feedback', 'job-pushed'];
+export const EVENT_TYPES = ['job-created', 'worktree-created', 'job-provisioned', 'job-failed', 'attempt-started', 'attempt-session', 'attempt-nudged', 'attempt-ended', 'needs-you', 'job-accepted', 'job-stopped', 'precompact', 'tasks-loaded', 'test-routed', 'phase-completed', 'router-decided', 'question-answered', 'folder-restored', 'job-retried', 'job-renamed', 'branch-renamed', 'feedback-given', 'feedback-routed', 'tasks-appended', 'attempt-live', 'attempt-handover', 'checkpoint-continued', 'checkpoint-feedback', 'job-pushed', 'merge-requested'];
 
 const NEWLINE = 0x0a;
 
@@ -98,6 +99,7 @@ export function deriveJob(events) {
     mergeOnAccept: first.mergeOnAccept === true,
     finalBranch: null,
     merge: null,
+    mergeRequest: null,
     state: 'provisioning',
     reason: null,
     detail: null,
@@ -219,6 +221,16 @@ export function deriveJob(events) {
           if (m) Object.assign(m, { pushed: r.pushed === true, error: r.error ?? null, worktreeRemoved: r.worktreeRemoved === true, branchDeleted: r.branchDeleted === true, notes: Array.isArray(r.notes) ? [...r.notes] : [] });
         }
         break;
+      // Accept's merge conflicted: a merge worker resolves it in the human
+      // phase (sequencer mergeAction). From ready-to-try, or from a stuck merge
+      // accepted again with merge.
+      case 'merge-requested': {
+        const from = job.state === 'needs-you' && ev.forNeedsYouSeq === job.needsYouSeq && (job.reason === 'ready-to-try' || (job.reason === 'stuck' && MERGE_STUCK_WHYS.has(job.detail?.why)));
+        if (!from || typeof ev.branch !== 'string' || !ev.branch) break;
+        job.mergeRequest = { seq: ev.seq ?? null, branch: ev.branch, model: structuredClone(ev.model ?? null), conflict: ev.conflict ?? null, at: ev.at ?? null };
+        setState('running');
+        break;
+      }
       case 'job-stopped': setState('stopped'); break;
       case 'attempt-started': {
         const pending = job.retries.findLast((r) => r.phase === ev.phase && r.task === (ev.task ?? null) && r.feedbackRound === (ev.feedbackRound ?? 0) && r.consumedBy === null);
@@ -267,6 +279,9 @@ export function deriveJob(events) {
           handedOver: false,
           checkpointRound: ev.checkpointRound ?? 0,
           unchanged: null,
+          merge: Array.isArray(ev.merge) ? structuredClone(ev.merge) : null,
+          mergeRequest: ev.mergeRequest ?? null,
+          merged: null,
         });
         break;
       }
@@ -303,6 +318,7 @@ export function deriveJob(events) {
           tokens: ev.tokens ?? null,
           triage: ev.triage ?? null,
           unchanged: ev.unchanged ?? null,
+          merged: Array.isArray(ev.merged) ? structuredClone(ev.merged) : null,
         });
         const current = job.pipeline[job.phaseIndex];
         const advanced = ev.outcome === 'done' && a.phase === current?.phase && ((current.kind === 'author') || (current.kind === 'brainstorm' && a.purpose === 'ask' && (ev.questions ?? []).length === 0));
@@ -328,6 +344,7 @@ export function deriveJob(events) {
       case 'feedback-given': {
         if (job.state !== 'needs-you' || job.reason !== 'ready-to-try' || ev.forNeedsYouSeq !== job.needsYouSeq || ev.round !== job.feedbackRound + 1) break;
         job.feedbackRound = ev.round;
+        job.mergeRequest = null;
         job.feedbackRounds.push({
           round: ev.round,
           forNeedsYouSeq: ev.forNeedsYouSeq,
