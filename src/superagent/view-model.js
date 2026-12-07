@@ -434,6 +434,28 @@ const usageShape = (usage) => (usage && usage.state !== 'unknown'
   ? { state: usage.state, knownCostUsd: usage.knownCostUsd, tokens: usage.tokens, byModel: usage.byModel, unpricedModels: usage.unpricedModels, complete: usage.complete }
   : null);
 
+const STAGE_STATE = { done: 'done', running: 'active', waiting: 'active', todo: 'pending' };
+
+function homeAttemptState(a, isLive) {
+  if (a.outcome == null && a.sessionId != null && isLive(a.sessionId) === true) return 'active';
+  if (retriedAway(a)) return 'retried';
+  return a.outcome ?? 'interrupted';
+}
+
+export function homeJob(job, { isLive = () => false } = {}) {
+  const summary = jobSummary(job);
+  const base = { jobId: summary.jobId, title: summary.title, status: summary.status, needsYou: summary.needsYou, workflow: summary.workflow };
+  if (isCorrupt(job)) return { ...base, needsYou: null, primaryFolder: null, stages: [], attempts: [] };
+  const repos = job.repos ?? [];
+  const primary = repos.find((r) => r.id === 'primary') ?? repos[0];
+  return {
+    ...base,
+    primaryFolder: primary?.origin ?? null,
+    stages: phaseChips(job).map((c) => ({ phase: c.phase, kind: c.kind, state: STAGE_STATE[c.status] ?? 'pending' })),
+    attempts: (job.attempts ?? []).filter((a) => !gatedOut(a)).map((a) => ({ attemptId: a.attemptId, phase: a.phase, task: a.task ?? null, state: homeAttemptState(a, isLive) })),
+  };
+}
+
 export function jobDetail(job, { isLive = () => false, usageFor = () => null, transcriptFor = () => null, artifactStates = null, liveTurn = null } = {}) {
   const summary = jobSummary(job);
   if (isCorrupt(job)) {
