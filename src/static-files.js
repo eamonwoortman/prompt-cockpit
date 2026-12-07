@@ -15,7 +15,7 @@ const PUBLIC_DIR = path.join(__dirname, '..', 'public');
 // the same code rather than two implementations that drift. attachment-rules.js
 // is the attachment type/size table, so the New job dialog's pre-check and the
 // server's check cannot disagree.
-const SHARED_SRC_FILES = new Set(['permissions.js', 'stream-join.js', 'autopilot-schedule.js', 'notify-dedupe.js', 'attachment-rules.js']);
+const SHARED_SRC_FILES = new Set(['permissions.js', 'stream-join.js', 'autopilot-schedule.js', 'notify-dedupe.js', 'attachment-rules.js', 'command-markup.js']);
 
 const CONTENT_TYPES = {
   '.html': 'text/html; charset=utf-8',
