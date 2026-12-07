@@ -13,7 +13,7 @@ import { readSessionDefaults } from '../session-defaults.js';
 import { CLAUDE_EFFORTS } from '../provider-registry.js';
 import { MODES } from '../superagent/modes.js';
 import { ATTACHMENT_MAX_COUNT, CREATE_BODY_MAX_BYTES, declaredKind, labelFor, refusalText } from '../attachment-rules.js';
-import { artifactWriterEnded, jobSummary, jobDetail } from '../superagent/view-model.js';
+import { artifactWriterEnded, homeJob, jobSummary, jobDetail } from '../superagent/view-model.js';
 import { readArtifact, snapshotDirFor } from '../superagent/artifacts.js';
 import { defaultSuperagentRoot } from '../superagent/config.js';
 import { gatedOut } from '../superagent/sequencer.js';
@@ -23,6 +23,8 @@ const TITLE_WORDS = 8;
 // The folder holding cockpit's package.json.
 const COCKPIT_ROOT = path.resolve(fileURLToPath(new URL('../../', import.meta.url)));
 const RETRO_NAME_TRIES = 20;
+const HOME_JOBS_MAX = 50;
+const HOME_JOB_ID = /^[A-Za-z0-9-]{1,100}$/;
 
 const BAD_REQUEST = new Set([
   'ERR_INVALID_ANSWER', 'ERR_UNKNOWN_ARTIFACT', 'ERR_ARTIFACT_OUTSIDE',
@@ -270,6 +272,19 @@ export function registerSuperagentRoutes(router, { host, registry, readArtifactI
 
   router.get('/api/superagent', async (req, res) => {
     const jobs = host.read((supervisor) => supervisor.listJobs().map(jobSummary)) ?? [];
+    return respondJson(res, 200, { status: host.status(), jobs });
+  });
+
+  // Unknown ids are left out, and an unreadable host answers an empty list.
+  router.get('/api/superagent/home-jobs', async (req, res, url) => {
+    const ids = (url.searchParams.get('ids') ?? '').split(',');
+    if (ids.length > HOME_JOBS_MAX || !ids.every((id) => HOME_JOB_ID.test(id))) {
+      return respondJson(res, 400, { error: 'ids must be 1-50 job ids', code: 'ERR_INVALID_REQUEST' });
+    }
+    const jobs = host.read((supervisor) => [...new Set(ids)]
+      .map((id) => supervisor.getJob(id))
+      .filter(Boolean)
+      .map((job) => homeJob(job, { isLive }))) ?? [];
     return respondJson(res, 200, { status: host.status(), jobs });
   });
 
