@@ -3,30 +3,18 @@ import { readdir, stat } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
+import { CARD_MARKER, readJobCard } from '../job-card.js';
 import { listAllSessionFiles } from '../session-launcher.js';
 import { costForUsage, pricedModelId } from '../usage.js';
 import { primaryRepo } from './results.js';
 
-const CARD_MARKER = '# Superagent job card';
+export { readJobCard };
+
 const MAX_HEAD_LINES = 50;
 const CACHE_LIMIT = 500;
 
 export function projectDirName(cwd) {
   return String(cwd).replace(/[^A-Za-z0-9]/g, '-');
-}
-
-export function readJobCard(text) {
-  if (typeof text !== 'string') return null;
-  const at = text.indexOf(CARD_MARKER);
-  if (at < 0) return null;
-  const fence = /```json[ \t]*\r?\n([\s\S]*?)\r?\n```/.exec(text.slice(at + CARD_MARKER.length));
-  if (!fence) return null;
-  try {
-    const card = JSON.parse(fence[1]);
-    return card && typeof card === 'object' && !Array.isArray(card) ? card : null;
-  } catch {
-    return null;
-  }
 }
 
 const num = (v) => (Number.isFinite(v) ? v : 0);
