@@ -40,11 +40,11 @@ export async function seedSessionDefaults(row, defaults) {
 // session-actions.js's gate.
 export const WATCH_ONLY_REFUSAL = Object.freeze({ error: 'superagent worker sessions are watch only', code: 'ERR_WATCH_ONLY' });
 
-// `isSupervisorOwned(sessionId) => boolean` (auto-pilot or superagent) and
 // `sessionPolicy(sessionId) => 'live' | 'watch-only' | 'normal'` (a superagent
-// worker is one of the first two) are supplied by server.js. Optional so the
+// worker is one of the first two) is supplied by server.js. Optional so the
 // route module stays importable (and testable) without a supervisor; absent,
-// attach-token refuses everything and every session is normal.
+// every session is normal. `isSupervisorOwned` is accepted but no longer used
+// by attach-token.
 export function registerSessionRoutes(router, { isSupervisorOwned, sessionPolicy = () => 'normal' } = {}) {
   const capabilities = (id) => {
     const policy = sessionPolicy(id);
@@ -207,12 +207,12 @@ export function registerSessionRoutes(router, { isSupervisorOwned, sessionPolicy
   // registration silently routes this into session-actions.js instead, which
   // has no 'attach-token' branch and would 404.
   //
-  // Scoped to supervisor-owned (auto-pilot or superagent) sessions. Being
-  // straight about why: this is not a real trust boundary, since anyone
-  // holding the operator token can already create sessions and read
-  // everything - per-session tokens are defense-in-depth against a leaked
-  // session *id*. Restricting it is least-privilege housekeeping costing one
-  // `if`.
+  // Open to every live session, not only supervisor-owned ones: the home
+  // page's "Running now" list opens `/?attach=<id>` for hand-driven sessions
+  // too. Being straight about why this is safe: it is not a real trust
+  // boundary, since anyone holding the operator token can already create
+  // sessions and read everything - per-session tokens are defense-in-depth
+  // against a leaked session *id*, and the Origin/Host checks still apply.
   router.get('/api/sessions/:id/attach-token', async (req, res, url, { id }) => {
     const row = registry.get(id);
     // The `(attach-token)` tag is load-bearing for the regression test above:
@@ -221,9 +221,6 @@ export function registerSessionRoutes(router, { isSupervisorOwned, sessionPolicy
     // marker there is no way to tell from a response whether this handler ran
     // at all or the catch-all shadowed it.
     if (!row) return respondJson(res, 404, { error: `unknown session: ${id} (attach-token)` });
-    if (!isSupervisorOwned || !isSupervisorOwned(id)) {
-      return respondJson(res, 403, { error: 'attach-token is only available for auto-pilot and superagent sessions' });
-    }
     return respondJson(res, 200, { id: row.id, token: row.token, ...capabilities(id) });
   });
 }
