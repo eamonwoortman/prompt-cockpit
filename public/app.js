@@ -2,7 +2,7 @@
 // features' client-side glue. Rendering lives in stream-view.js, input in
 // compose.js/file-picker.js, modals in dir-browser.js/diff-view.js.
 import { getOperatorToken, appendOperatorQuery, initOperatorGate } from '/operator-auth.js';
-import { renderMessage, resetStreamView, prependHistory, isScrolledToBottom, setAutoCollapsePreviousGroup } from '/stream-view.js';
+import { renderMessage, resetStreamView, prependHistory, isScrolledToBottom, setAutoCollapsePreviousGroup, setCommandSource } from '/stream-view.js';
 import { initCompose } from '/compose.js';
 import { initFilePicker } from '/file-picker.js';
 import { initDropTarget } from '/drop-target.js';
@@ -368,6 +368,7 @@ let sessionId = null;
 let sessionToken = null;
 let currentMode = 'default';
 let availableCommands = [];
+setCommandSource(streamEl, () => availableCommands);
 let availableAgents = []; // Query.supportedAgents(), fetched once on connect - see the `if (!reconnect)` block below
 // Sticky "default agent" set by clicking a roster entry (renderAgentsList) -
 // null means no forced delegation. Applied client-side only (see onSend

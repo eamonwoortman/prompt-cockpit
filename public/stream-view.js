@@ -38,6 +38,7 @@ import { resetToolCallStore, createToolCallRecord, completeToolCallRecord, merge
 import { renderMarkdown } from '/markdown.js';
 import { joinStreamText, createFenceTracker } from '/stream-join.js';
 import { createDelegateView } from '/delegate-view.js';
+import { renderCommandText } from '/command-pill.js';
 
 // One tracker per streamed-block body element, so joinStreamText resumes
 // its fence scan instead of rescanning the whole reply on every chunk. A
@@ -86,6 +87,19 @@ const SILENT_SYSTEM_SUBTYPES = new Set([
 // Call once per fresh session view (app.js does this on connect(), right
 // after clearing the container) so stale block references from a previous
 // session don't linger.
+// Known slash-command list per container, so a leading /name the user typed
+// draws as a pill. Containers with none (the history modal) pill markup only.
+const commandSourceByContainer = new WeakMap();
+export function setCommandSource(container, getter) {
+  commandSourceByContainer.set(container, getter);
+}
+
+function userTextRenderer(container, text) {
+  const getter = commandSourceByContainer.get(container);
+  const known = getter ? getter() : null;
+  return (el) => { el.className = 'body'; renderCommandText(el, text, known); };
+}
+
 export function resetStreamView(container) {
   groupsByContainer.set(container, []);
   openGroupByContainer.delete(container);
@@ -628,7 +642,7 @@ function renderUser(container, message, onRewindClick, hasFileCheckpointing, rew
     const delegated = delegateView.delegatedLabelAndText(content);
     const isDelegatedReply = Boolean(delegated && delegated.kind === 'reply');
     const cls = isDelegatedReply ? 'assistant delegated-reply' : 'user';
-    const wrap = appendBlock(container, cls, delegated ? delegated.label : 'You', delegated ? delegated.text : content, actions, container, null, null, timestampMs, isDelegatedReply);
+    const wrap = appendBlock(container, cls, delegated ? delegated.label : 'You', delegated ? delegated.text : content, actions, container, null, null, timestampMs, isDelegatedReply, delegated ? null : userTextRenderer(container, content));
     if (isDelegatedReply) delegateView.registerDelegatedReplyBubble(container, message.queueId, wrap);
     return;
   }
@@ -665,7 +679,7 @@ function renderUser(container, message, onRewindClick, hasFileCheckpointing, rew
         const delegated = delegateView.delegatedLabelAndText(block.text);
         const isDelegatedReply = Boolean(delegated && delegated.kind === 'reply');
         const cls = isDelegatedReply ? 'assistant delegated-reply' : 'user';
-        const wrap = appendBlock(container, cls, delegated ? delegated.label : 'You', delegated ? delegated.text : block.text, [], container, null, null, timestampMs, isDelegatedReply);
+        const wrap = appendBlock(container, cls, delegated ? delegated.label : 'You', delegated ? delegated.text : block.text, [], container, null, null, timestampMs, isDelegatedReply, delegated ? null : userTextRenderer(container, block.text));
         if (isDelegatedReply) delegateView.registerDelegatedReplyBubble(container, message.queueId, wrap);
       }
     }
@@ -1002,7 +1016,7 @@ function appendToLastStreamBlock(container, cls, text, markdown) {
   return true;
 }
 
-function appendBlock(container, cls, roleLabel, text, actions = [], parent = container, hint = null, meta = null, timestampMs = null, markdown = false) {
+function appendBlock(container, cls, roleLabel, text, actions = [], parent = container, hint = null, meta = null, timestampMs = null, markdown = false, renderText = null) {
   const wasAtBottom = isScrolledToBottom(container);
 
   const wrap = document.createElement('div');
@@ -1046,7 +1060,8 @@ function appendBlock(container, cls, roleLabel, text, actions = [], parent = con
 
   const body = document.createElement('div');
   body.className = 'body';
-  renderBody(body, text, hint, markdown);
+  if (renderText) renderText(body);
+  else renderBody(body, text, hint, markdown);
   // Live Grok text chunks re-render markdown from this raw string (see
   // appendToLastStreamBlock). Without it, later tokens would be joined
   // onto the already-rendered visible text and lose the source form.
