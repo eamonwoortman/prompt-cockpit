@@ -121,6 +121,10 @@
     font-size: 14px;
     font-weight: 700;
   }
+  .app-header h1 a {
+    color: inherit;
+    text-decoration: none;
+  }
   .app-header .spacer { flex: 1; }
 
   #operatorGate {
