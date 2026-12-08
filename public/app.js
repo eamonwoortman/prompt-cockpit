@@ -55,6 +55,8 @@ const startClaudeEffortSelect = document.getElementById('startClaudeEffortSelect
 const browseBtn = document.getElementById('browseBtn');
 const recentFoldersSelect = document.getElementById('recentFoldersSelect');
 const resumeListEl = document.getElementById('resumeList');
+const runningNowEl = document.getElementById('runningNow');
+const runningNowListEl = document.getElementById('runningNowList');
 const modeBtn = document.getElementById('modeBtn');
 const stopBtn = document.getElementById('stopBtn');
 const pendingTurnsBadge = document.getElementById('pendingTurnsBadge');
@@ -1874,10 +1876,41 @@ function selectedProvider() {
 
 let resumableGen = 0;
 
+async function loadRunningNow(sessions, gen) {
+  try {
+    const res = await fetch('/api/sessions');
+    if (!res.ok) throw new Error(res.statusText);
+    const rows = await res.json();
+    if (gen !== resumableGen) return;
+    runningNowListEl.innerHTML = '';
+    for (const row of rows) {
+      const match = sessions.find((s) => s.sessionId && s.sessionId === (row.providerSessionId || row.claudeSessionId));
+      const li = document.createElement('li');
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'resume-info';
+      const title = document.createElement('div');
+      title.textContent = row.name || match?.title || match?.label || row.id;
+      const meta = document.createElement('div');
+      meta.className = 'cwd';
+      meta.textContent = `${row.cwd || ''} · ${row.provider} · ${row.state}`;
+      btn.append(title, meta);
+      btn.addEventListener('click', () => { location.href = `/?attach=${encodeURIComponent(row.id)}`; });
+      li.append(btn);
+      runningNowListEl.append(li);
+    }
+    runningNowEl.hidden = rows.length === 0;
+  } catch (err) {
+    runningNowEl.hidden = true;
+    console.error('running-now failed:', err);
+  }
+}
+
 async function loadResumable() {
   const provider = selectedProvider();
   if (!provider) {
     resumeListEl.innerHTML = '';
+    runningNowEl.hidden = true;
     return;
   }
   const gen = ++resumableGen;
@@ -1905,6 +1938,7 @@ async function loadResumable() {
     }
     if (gen !== resumableGen) return;
   }
+  loadRunningNow(sessions, gen);
   renderHomeList(resumeListEl, groupHome(sessions, jobsById), {
     provider,
     onResume: (s) => startSession({ cwd: s.cwd, resume: s.sessionId, provider }),
