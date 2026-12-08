@@ -237,7 +237,10 @@
     <ul id="modelSuggestions" class="dropdown-panel" role="listbox" aria-label="Models"></ul>
     <ul id="historySuggestions" class="dropdown-panel" role="listbox" aria-label="Prompt history"></ul>
     <label class="visually-hidden" for="composeInput">Message</label>
-    <textarea id="composeInput" placeholder="Message... (Enter to send, Shift+Enter for newline, @ for files, / for commands)"></textarea>
+    <div id="composeField">
+      <div id="composeBackdrop" aria-hidden="true"></div>
+      <textarea id="composeInput" placeholder="Message... (Enter to send, Shift+Enter for newline, @ for files, / for commands)"></textarea>
+    </div>
     <div id="composeSendGroup">
       <label class="visually-hidden" for="modeBtn">Permission mode</label>
       <select id="modeBtn" class="session-chrome" title="Pick a mode directly, or press Shift+Tab to cycle"></select>

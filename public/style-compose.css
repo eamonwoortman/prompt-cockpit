@@ -7,13 +7,48 @@
     align-items: stretch;
     margin: 0;
   }
-  #compose textarea {
+  #composeField {
     flex: 1;
+    position: relative;
+    display: flex;
+    min-width: 0;
+  }
+  #composeBackdrop,
+  #compose textarea {
+    box-sizing: border-box;
+    line-height: 1.4;
+    padding: 10px 12px;
+    font-size: 14px;
+    font-family: inherit;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    white-space: pre-wrap;
+    overflow-wrap: break-word;
+    letter-spacing: normal;
+  }
+  #composeBackdrop {
+    position: absolute;
+    inset: 0;
+    background: var(--panel);
+    color: transparent;
+    overflow-y: auto;
+    scrollbar-color: transparent transparent;
+    pointer-events: none;
+  }
+  .compose-cmd-pill {
+    background: var(--user-border);
+    border-radius: 999px;
+    box-shadow: 0 0 0 2px var(--user-border);
+  }
+  #compose textarea {
+    position: relative;
+    flex: 1;
+    min-width: 0;
+    background: transparent;
     resize: none;
     line-height: 1.4;
     min-height: 60px;
     max-height: 50vh;
-    background: var(--panel);
     border: 1px solid var(--border);
     color: var(--text);
     border-radius: 8px;

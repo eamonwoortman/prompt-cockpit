@@ -4,6 +4,7 @@
 import { getOperatorToken, appendOperatorQuery, initOperatorGate } from '/operator-auth.js';
 import { renderMessage, resetStreamView, prependHistory, isScrolledToBottom, setAutoCollapsePreviousGroup, setCommandSource } from '/stream-view.js';
 import { initCompose } from '/compose.js';
+import { initComposePill } from '/command-pill.js';
 import { initFilePicker } from '/file-picker.js';
 import { initDropTarget } from '/drop-target.js';
 import { initCommandPicker } from '/command-picker.js';
@@ -674,6 +675,12 @@ const compose = initCompose({
   },
 });
 compose.setEnabled(false);
+initComposePill({
+  textarea: document.getElementById('composeInput'),
+  backdrop: document.getElementById('composeBackdrop'),
+  getCommands: () => availableCommands,
+  isPickerOpen: isSuggestionPickerOpen,
+});
 
 initFilePicker({
   textarea: document.getElementById('composeInput'),
