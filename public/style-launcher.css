@@ -98,3 +98,51 @@
   #resumeList .cwd { color: var(--muted); font-size: 12px; }
   #resumeList .resume-time { color: var(--muted); font-size: 11px; }
 
+  #resumeList .home-children { list-style: none; padding: 0; margin: 0; }
+  #resumeList li.home-group { display: block; border: none; padding: 0; margin-bottom: 6px; }
+  #resumeList li.home-group:hover { border: none; }
+  #resumeList .home-group-header {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    width: 100%;
+    background: none;
+    border: none;
+    color: inherit;
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
+    padding: 4px 2px;
+  }
+  #resumeList .home-header-text { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; min-width: 0; }
+  #resumeList .home-chevron { display: inline-block; transition: transform 0.12s; color: var(--muted); }
+  #resumeList .home-group.open > .home-group-header .home-chevron { transform: rotate(90deg); }
+  #resumeList .home-day > .home-group-header { font-weight: 600; font-size: 14px; }
+  #resumeList .home-folder > .home-group-header { font-size: 12px; color: var(--muted); }
+  #resumeList .home-folder > .home-children,
+  #resumeList .home-day > .home-children { padding-left: 14px; }
+  #resumeList .home-job { border: 1px solid var(--border); border-radius: 6px; padding: 2px 8px; }
+  #resumeList .home-job > .home-children { padding-left: 14px; }
+  #resumeList .home-count { color: var(--muted); font-size: 11px; font-weight: normal; }
+  #resumeList .home-workflow { color: var(--muted); font-size: 12px; }
+  #resumeList .home-open-job { margin-left: auto; font-size: 12px; color: var(--accent); }
+  #resumeList .home-stage { padding: 4px 0; }
+  #resumeList .home-stage-head { font-size: 12px; font-weight: 600; }
+  #resumeList .home-stage-sessions { list-style: none; padding: 4px 0 0 14px; margin: 0; }
+  #resumeList .home-badge {
+    display: inline-block;
+    padding: 0 6px;
+    border-radius: 999px;
+    font-size: 10px;
+    font-weight: 600;
+    border: 1px solid var(--border);
+    color: var(--muted);
+  }
+  #resumeList .home-badge.stage-done { color: var(--ok); border-color: var(--ok); }
+  #resumeList .home-badge.stage-active { color: var(--accent); border-color: var(--accent); }
+  #resumeList .home-badge.stage-pending { color: var(--muted); }
+  #resumeList .home-badge.attempt-failed,
+  #resumeList .home-badge.job-failed { color: #e5534b; border-color: #e5534b; }
+  #resumeList .home-badge.job-needs-you { color: var(--warn); border-color: var(--warn); }
+  #resumeList .home-badge.job-running { color: var(--accent); border-color: var(--accent); }
+  #resumeList .home-badge.job-done { color: var(--ok); border-color: var(--ok); }

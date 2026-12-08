@@ -32,6 +32,8 @@ import { initHistorySearch } from '/history-search.js';
 import { PERMISSION_MODES } from '/permissions.js';
 import { createProviderCatalog } from '/provider-catalog.js';
 import { createAgentLivenessTracker } from '/agent-liveness.js';
+import { groupHome } from '/home-list.js';
+import { renderHomeList } from '/home-view.js';
 
 // Starts with the two providers understood by older servers. The launcher
 // replaces this with /api/providers metadata once that request completes.
@@ -1866,24 +1868,6 @@ async function onRewindClick(turnIndex) {
   if (newSession) connect(newSession.id, newSession.token);
 }
 
-// Coarse "how long ago" for the resume list (full timestamp lives in the
-// element's title on hover) - buckets rather than exact units past the first
-// couple, since "47 minutes ago" isn't more useful than "47m ago" here and
-// nobody needs second-level precision on a session that's been sitting for
-// a week.
-function formatRelativeTime(ms) {
-  const diffMs = Date.now() - ms;
-  if (diffMs < 0) return 'just now'; // clock skew guard
-  const minutes = Math.floor(diffMs / 60_000);
-  if (minutes < 1) return 'just now';
-  if (minutes < 60) return `${minutes}m ago`;
-  const hours = Math.floor(minutes / 60);
-  if (hours < 24) return `${hours}h ago`;
-  const days = Math.floor(hours / 24);
-  if (days < 7) return `${days}d ago`;
-  return new Date(ms).toLocaleDateString();
-}
-
 function selectedProvider() {
   return providerCatalog.validate(startProviderSelect.value);
 }
@@ -1905,42 +1889,26 @@ async function loadResumable() {
   }
   const sessions = await res.json();
   if (gen !== resumableGen) return;
-  resumeListEl.innerHTML = '';
-  for (const s of sessions) {
-    const li = document.createElement('li');
-    const info = document.createElement('button');
-    info.type = 'button';
-    info.className = 'resume-info';
-    const title = document.createElement('div');
-    // A durable title (session-titles.js, joined server-side into s.title)
-    // takes over the primary line; the transcript-derived label (the old
-    // primary text) drops to the title tooltip instead of disappearing, so
-    // a renamed session doesn't lose the "what was this actually about"
-    // context the first message used to carry.
-    title.textContent = s.title || s.label || s.sessionId;
-    if (s.title && s.label) title.title = s.label;
-    const cwd = document.createElement('div');
-    cwd.className = 'cwd';
-    cwd.textContent = s.cwd || s.projectDirName;
-    info.append(title, cwd);
-    // s.mtimeMs is the transcript file's own last-write time (session-launcher.js),
-    // i.e. when its last message landed - the closest thing to "when this
-    // session stopped" without actually parsing the last entry's timestamp.
-    if (s.mtimeMs) {
-      const time = document.createElement('div');
-      time.className = 'resume-time';
-      time.textContent = formatRelativeTime(s.mtimeMs);
-      time.title = new Date(s.mtimeMs).toLocaleString();
-      info.append(time);
+  const jobIds = [...new Set(sessions.map((s) => s.job?.jobId).filter((id) => typeof id === 'string'))].slice(0, 50);
+  let jobsById = {};
+  if (provider === 'claude' && jobIds.length) {
+    try {
+      const jr = await fetch(`/api/superagent/home-jobs?ids=${encodeURIComponent(jobIds.join(','))}`);
+      if (jr.ok) {
+        const body = await jr.json();
+        jobsById = Object.fromEntries((body.jobs || []).map((j) => [j.jobId, j]));
+      } else {
+        console.error('home-jobs failed:', jr.statusText);
+      }
+    } catch (err) {
+      console.error('home-jobs failed:', err);
     }
-    info.addEventListener('click', () => startSession({ cwd: s.cwd, resume: s.sessionId, provider }));
-    const renameBtn = document.createElement('button');
-    renameBtn.type = 'button';
-    renameBtn.className = 'btn renameResumeBtn';
-    renameBtn.textContent = '✎';
-    renameBtn.title = 'Rename this session';
-    renameBtn.addEventListener('click', async (event) => {
-      event.stopPropagation();
+    if (gen !== resumableGen) return;
+  }
+  renderHomeList(resumeListEl, groupHome(sessions, jobsById), {
+    provider,
+    onResume: (s) => startSession({ cwd: s.cwd, resume: s.sessionId, provider }),
+    onRename: async (s) => {
       const next = prompt('Rename this session:', s.title || '');
       if (next === null) return;
       try {
@@ -1953,25 +1921,15 @@ async function loadResumable() {
       } catch {
         // offline/blocked - the list just keeps showing the old title, not fatal
       }
-    });
-    const viewBtn = document.createElement('button');
-    viewBtn.type = 'button';
-    viewBtn.className = 'btn viewHistoryBtn';
-    viewBtn.textContent = 'View';
-    viewBtn.title = 'Read-only transcript, no live session started';
-    viewBtn.addEventListener('click', (event) => {
-      event.stopPropagation();
-      historyPane.open({
-        sessionId: s.sessionId,
-        cwd: s.cwd,
-        label: s.title || s.label,
-        provider,
-        assistantLabel: providerCatalog.label(provider),
-      });
-    });
-    li.append(info, renameBtn, viewBtn);
-    resumeListEl.append(li);
-  }
+    },
+    onView: (s) => historyPane.open({
+      sessionId: s.sessionId,
+      cwd: s.cwd,
+      label: s.title || s.label,
+      provider,
+      assistantLabel: providerCatalog.label(provider),
+    }),
+  });
 }
 
 const CLAUDE_START_MODELS = [
