@@ -1,3 +1,4 @@
+import { folderLabel } from './home-format.js';
 // Pure grouping and collapse state for the launcher's resumable list:
 // Day > Folder > (session | job group > stage > sessions).
 export const COLLAPSE_KEY = 'cockpit:homeCollapsed';
@@ -87,7 +88,7 @@ export function groupHome(sessions, jobsById = {}, { now = Date.now() } = {}) {
   for (const s of sessions || []) {
     const jobId = s?.job?.jobId;
     const wt = s?.job?.primaryWorktree;
-    if (typeof jobId !== 'string' || !wt) continue;
+    if (typeof jobId !== 'string' || !wt || !folderLabel(wt).worktree) continue;
     const key = folderKeyOf(wt);
     if (!jobsByWorktree.has(key)) jobsByWorktree.set(key, new Set());
     jobsByWorktree.get(key).add(jobId);
