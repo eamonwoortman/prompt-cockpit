@@ -1,6 +1,6 @@
 import { dayKeyOf, isExpanded, toggle, loadCollapsed, saveCollapsed } from '/home-list.js';
 import { renderCommandText } from '/command-pill.js';
-import { folderLabel, jobNeedsYou, stageProgress, sessionOrdinals } from '/home-format.js';
+import { folderLabel, stageProgress, sessionOrdinals } from '/home-format.js';
 import { createStageGroup } from '/stage-group.js';
 
 const el = (tag, className, text) => {
@@ -53,7 +53,9 @@ function sessionRow(item, { onResume, onRename, onView }, inJob) {
   const li = el('li', 'home-session');
   const info = el('button', 'resume-info');
   info.type = 'button';
-  info.title = rowTooltip(s);
+  const tooltip = rowTooltip(s);
+  li.title = tooltip;
+  info.title = tooltip;
   const title = el('span', 'resume-title');
   if (inJob) {
     title.append(el('span', null, item.label));
@@ -157,7 +159,6 @@ function jobCard(entry, handlers, fold) {
   }
   const body = el('ul', 'home-job-body');
   if (entry.stages) {
-    const needsYou = jobNeedsYou(entry);
     let pipelineIndex = 0;
     for (const stage of entry.stages) {
       if (stage.extra) {
@@ -171,9 +172,10 @@ function jobCard(entry, handlers, fold) {
         }));
         continue;
       }
-      const hue = progress?.segments[pipelineIndex]?.colorIndex ?? pipelineIndex % 8;
+      const segment = progress?.segments[pipelineIndex];
+      const hue = segment?.colorIndex ?? pipelineIndex % 8;
       pipelineIndex += 1;
-      const warn = stage.state === 'active' && needsYou;
+      const warn = Boolean(segment?.warn);
       body.append(stageGroup({
         key: `${entry.jobId}|stage|${stage.phase}`,
         name: stage.phase || '(no phase)',

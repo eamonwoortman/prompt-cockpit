@@ -2129,7 +2129,7 @@ function renderProviderToggle(providers) {
 }
 
 startProviderToggle.addEventListener('keydown', (event) => {
-  const step = event.key === 'ArrowRight' ? 1 : event.key === 'ArrowLeft' ? -1 : 0;
+  const step = event.key === 'ArrowRight' || event.key === 'ArrowDown' ? 1 : event.key === 'ArrowLeft' || event.key === 'ArrowUp' ? -1 : 0;
   if (!step) return;
   event.preventDefault();
   const radios = [...startProviderToggle.querySelectorAll('[role=radio]')];
