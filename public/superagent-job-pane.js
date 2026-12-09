@@ -17,6 +17,7 @@
 import { renderMarkdown } from './markdown.js';
 import { feedbackRoundLabel, formatDuration, formatMoney, formatTokens, linkChip, stageColorIndex, statusLabel, workflowLabel } from './superagent-format.js';
 import { modeLabel } from './superagent-mode-picker.js';
+import { createStageGroup } from './stage-group.js';
 
 const FINISHED = new Set(['done', 'stopped', 'failed']);
 const STEP_MARK = { done: '✓', running: '●', waiting: '!' };
@@ -445,37 +446,35 @@ export function createJobPane({ root, onOpenArtifact = () => {}, onInspect = () 
     const rank = (g) => order.get(g.phase) ?? Number.MAX_SAFE_INTEGER;
     for (const g of [...groups.values()].sort((x, y) => rank(x) - rank(y))) {
       const groupKey = JSON.stringify([detail.jobId, g.phase, g.task]);
-      const group = box.appendChild(el('div', 'sa-stage-group'));
-      const head = group.appendChild(el('div', `sa-stage-head ${stageClass(g.phase)}`));
-      const toggle = head.appendChild(el('button', 'sa-stage-toggle'));
-      toggle.type = 'button';
-      toggle.append(el('span', 'sa-stage-name', scopeLabel(g.phase, g.task)));
+      const name = el('span', 'sa-stage-name', scopeLabel(g.phase, g.task));
       const state = stageState(g, detail.phases.find((p) => p.phase === g.phase));
-      toggle.append(' ', el('span', `sa-badge ${state.className}`, state.label));
+      const badge = el('span', `sa-badge ${state.className}`, state.label);
       const counted = g.attempts.filter((a) => !a.pausedBeforeLaunch).length;
-      const facts = toggle.appendChild(el('span', 'sa-stage-facts', ` · ${plural(counted, 'attempt')}`));
+      const facts = el('span', 'sa-stage-facts', ` · ${plural(counted, 'attempt')}`);
       const spent = detail.spend?.byPhase.find((r) => r.phase === g.phase && (r.task ?? null) === g.task);
       if (formatMoney(spent)) {
         facts.append(' · ');
         facts.append(moneySpan('sa-stage-money', spent, 'Part of this stage has no known spend.'));
       }
       const selector = g.task === null ? { phase: g.phase } : { phase: g.phase, task: g.task };
-      head.append(retroControl(detail.jobId, selector, 'Retrospective', "Start a retrospective session on this stage's attempts"));
-      const list = group.appendChild(el('ol', 'sa-attempt-list'));
+      const list = el('ol', 'sa-attempt-list');
       for (const a of g.attempts) list.append(attemptCard(a, detail.jobId));
       // Updated in place, not re-rendered, so the toggle keeps keyboard focus.
-      const show = (open) => {
-        list.hidden = !open;
-        group.classList.toggle('open', open);
-        toggle.setAttribute('aria-expanded', String(open));
-        toggle.title = open ? 'Hide the attempts' : 'Show the attempts';
-      };
-      show(openStages.has(groupKey));
-      toggle.addEventListener('click', () => {
-        if (openStages.has(groupKey)) openStages.delete(groupKey);
-        else openStages.add(groupKey);
-        show(openStages.has(groupKey));
+      const { group } = createStageGroup({
+        groupClass: 'sa-stage-group',
+        headClass: `sa-stage-head ${stageClass(g.phase)}`,
+        toggleClass: 'sa-stage-toggle',
+        toggleContent: [name, ' ', badge, facts],
+        headExtra: [retroControl(detail.jobId, selector, 'Retrospective', "Start a retrospective session on this stage's attempts")],
+        body: list,
+        open: openStages.has(groupKey),
+        titles: { open: 'Hide the attempts', closed: 'Show the attempts' },
+        onToggle: (open) => {
+          if (open) openStages.add(groupKey);
+          else openStages.delete(groupKey);
+        },
       });
+      box.append(group);
     }
     return box;
   }
