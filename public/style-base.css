@@ -10,6 +10,18 @@
     --ok: #5ec98d;
     --success: #3fb950;
     --warn: #e0b34d;
+    /* Stage hues, by position in the pipeline (stageColorIndex). Each is at
+       least 5.2:1 on a 14% tint of itself over --panel and 7.6:1 against --bg,
+       so stage text and filled chips meet WCAG AA. Outcome badges keep --ok,
+       --warn, --error and --accent, so a stage never reads as an outcome. */
+    --sa-stage-0: #6cb6ff;
+    --sa-stage-1: #c0a6f7;
+    --sa-stage-2: #4fd1c5;
+    --sa-stage-3: #f0a35e;
+    --sa-stage-4: #f397c6;
+    --sa-stage-5: #a3d977;
+    --sa-stage-6: #e6c86e;
+    --sa-stage-7: #ff9a85;
     --warning: #d29922;
     --warn-bg: #3a2f12;
     --warn-border: #6a5320;
