@@ -35,6 +35,7 @@ import { createProviderCatalog } from '/provider-catalog.js';
 import { createAgentLivenessTracker } from '/agent-liveness.js';
 import { groupHome } from '/home-list.js';
 import { renderHomeList } from '/home-view.js';
+import { providerPickerKind } from '/home-format.js';
 
 // Starts with the two providers understood by older servers. The launcher
 // replaces this with /api/providers metadata once that request completes.
@@ -50,6 +51,7 @@ const cwdInput = document.getElementById('cwdInput');
 const startNameInput = document.getElementById('startNameInput');
 
 const startProviderSelect = document.getElementById('startProviderSelect');
+const startProviderToggle = document.getElementById('startProviderToggle');
 const startModelSelect = document.getElementById('startModelSelect');
 const startEffortSelect = document.getElementById('startEffortSelect');
 const startClaudeEffortSelect = document.getElementById('startClaudeEffortSelect');
@@ -579,7 +581,7 @@ function rememberRecentFolder(cwd) {
 
 function renderRecentFolders() {
   const list = loadRecentFolders();
-  recentFoldersSelect.innerHTML = '<option value="">…</option>';
+  recentFoldersSelect.innerHTML = '<option value="">🕘</option>';
   for (const cwd of list) {
     const opt = document.createElement('option');
     opt.value = cwd;
@@ -2079,17 +2081,60 @@ function fillStartEffort() {
 }
 
 startProviderSelect.addEventListener('change', () => {
+  syncProviderToggle();
   fillStartModels();
   fillStartEffort();
   loadResumable();
 });
 fillStartModels();
 
+// The toggle is only a view of startProviderSelect, which stays the one
+// value source: picking a radio sets the select and fires its change.
+function chooseProvider(id) {
+  if (startProviderSelect.value === id) return;
+  startProviderSelect.value = id;
+  startProviderSelect.dispatchEvent(new Event('change'));
+}
+
+function syncProviderToggle() {
+  for (const radio of startProviderToggle.querySelectorAll('[role=radio]')) {
+    const checked = radio.dataset.provider === startProviderSelect.value;
+    radio.setAttribute('aria-checked', String(checked));
+    radio.tabIndex = checked ? 0 : -1;
+  }
+}
+
+function renderProviderToggle(providers) {
+  startProviderToggle.replaceChildren();
+  for (const provider of providers) {
+    const radio = document.createElement('button');
+    radio.type = 'button';
+    radio.setAttribute('role', 'radio');
+    radio.dataset.provider = provider.id;
+    radio.textContent = provider.label;
+    radio.addEventListener('click', () => chooseProvider(provider.id));
+    startProviderToggle.append(radio);
+  }
+  syncProviderToggle();
+}
+
+startProviderToggle.addEventListener('keydown', (event) => {
+  const step = event.key === 'ArrowRight' ? 1 : event.key === 'ArrowLeft' ? -1 : 0;
+  if (!step) return;
+  event.preventDefault();
+  const radios = [...startProviderToggle.querySelectorAll('[role=radio]')];
+  if (!radios.length) return;
+  const current = radios.findIndex((radio) => radio.dataset.provider === startProviderSelect.value);
+  const next = radios[(current + step + radios.length) % radios.length];
+  chooseProvider(next.dataset.provider);
+  next.focus();
+});
+
 // Checked once on launch (server caches the result too - see
 // src/provider-availability.js). Strips any <option> for a provider whose
 // CLI isn't installed here (e.g. no `grok` binary), and if that leaves only
-// one provider standing, hides the dropdown entirely rather than showing a
-// pointless single-choice select.
+// one provider standing, hides the picker entirely rather than showing a
+// pointless single choice. 2-4 providers get the toggle, more the dropdown.
 async function applyAvailableProviders() {
   try {
     const res = await fetch('/api/providers');
@@ -2114,7 +2159,10 @@ async function applyAvailableProviders() {
       startProviderSelect.append(option);
     }
     startProviderSelect.value = selected;
-    startProviderSelect.hidden = providers.length <= 1;
+    const pickerKind = providerPickerKind(providers.length);
+    startProviderSelect.hidden = pickerKind !== 'select';
+    startProviderToggle.hidden = pickerKind !== 'toggle';
+    renderProviderToggle(providers);
     fillStartModels();
     fillStartEffort();
     loadResumable();

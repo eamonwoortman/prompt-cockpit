@@ -52,25 +52,23 @@
   <main id="superagentView"></main>
 
   <div id="launcher" class="launcher-chrome">
-    <form id="launcherForm">
-      <label class="visually-hidden" for="startProviderSelect">Provider</label>
-      <select id="startProviderSelect" title="Which coding agent to use">
-        <option value="claude">Claude</option>
-        <option value="grok">Grok</option>
-      </select>
-      <h2>Start a session</h2>
+    <form id="launcherForm" class="start-panel">
+      <label class="start-label" for="cwdInput">Project folder</label>
       <div class="cwd-row">
-        <label class="visually-hidden" for="cwdInput">Project folder</label>
         <input id="cwdInput" type="text" placeholder="/path/to/project" />
         <label class="visually-hidden" for="recentFoldersSelect">Recent folders</label>
         <select id="recentFoldersSelect" title="Pre-fill from a recently used folder">
-          <option value="">…</option>
+          <option value="">🕘</option>
         </select>
         <button type="button" id="browseBtn" class="btn" title="Browse for a project folder">Browse</button>
       </div>
       <div class="start-row">
-        <label class="visually-hidden" for="startNameInput">Session name</label>
-        <input id="startNameInput" type="text" placeholder="Name (e.g. Claude)" title="Lets another session /ask this one by name" />
+        <div id="startProviderToggle" class="provider-toggle" role="radiogroup" aria-label="Provider" hidden></div>
+        <label class="visually-hidden" for="startProviderSelect">Provider</label>
+        <select id="startProviderSelect" title="Which coding agent to use">
+          <option value="claude">Claude</option>
+          <option value="grok">Grok</option>
+        </select>
         <label class="visually-hidden" for="startModelSelect">Model</label>
         <select id="startModelSelect">
           <option value="">Default model</option>
@@ -82,8 +80,13 @@
         <select id="startClaudeEffortSelect" title="Claude's reasoning effort for this session" hidden></select>
         <label class="visually-hidden" for="startEffortSelect">Reasoning effort</label>
         <select id="startEffortSelect" title="Reasoning effort for this session"></select>
-        <button type="submit" id="startBtn" class="btn btn-primary" title="Start a new session">Start</button>
+        <button type="submit" id="startBtn" class="btn btn-primary" title="Start a new session">Start ▸</button>
       </div>
+      <details id="startNameDetails">
+        <summary>Session name</summary>
+        <label class="visually-hidden" for="startNameInput">Session name</label>
+        <input id="startNameInput" type="text" placeholder="Name (e.g. Claude)" title="Lets another session /ask this one by name" />
+      </details>
     </form>
 
     <section id="runningNow" hidden>
