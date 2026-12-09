@@ -32,7 +32,7 @@ function stageLabel(job) {
   return `${job.phaseId}${job.taskId ? ` · ${job.taskId}` : ''}`;
 }
 
-function buildJobEntry(jobId, sessions, info) {
+function buildJobEntry(jobId, sessions, info, own = []) {
   const sorted = [...sessions].sort((a, b) => b.mtimeMs - a.mtimeMs);
   const card = sorted.find((s) => s.job?.title)?.job ?? sorted[0].job;
   const folder = info?.primaryFolder
@@ -43,13 +43,15 @@ function buildJobEntry(jobId, sessions, info) {
   const entry = {
     type: 'job',
     jobId,
-    time: sorted[0].mtimeMs,
+    time: Math.max(sorted[0].mtimeMs, ...own.map((s) => s.mtimeMs)),
     folder,
     key: `job:${jobId}`,
     title: info?.title || card?.title || jobId,
     sessionCount: sorted.length,
     known: !!info,
     info: info || null,
+    ownSessions: [...own].sort((a, b) => a.mtimeMs - b.mtimeMs)
+      .map((s) => ({ session: s, attempt: null, label: s.title || s.label })),
   };
   if (!info) {
     entry.stages = null;
@@ -81,11 +83,28 @@ function buildJobEntry(jobId, sessions, info) {
 export function groupHome(sessions, jobsById = {}, { now = Date.now() } = {}) {
   const entries = [];
   const byJob = new Map();
+  const jobsByWorktree = new Map();
+  for (const s of sessions || []) {
+    const jobId = s?.job?.jobId;
+    const wt = s?.job?.primaryWorktree;
+    if (typeof jobId !== 'string' || !wt) continue;
+    const key = folderKeyOf(wt);
+    if (!jobsByWorktree.has(key)) jobsByWorktree.set(key, new Set());
+    jobsByWorktree.get(key).add(jobId);
+  }
+  const ownByJob = new Map();
   for (const s of sessions || []) {
     const jobId = s?.job?.jobId;
     if (typeof jobId === 'string') {
       if (!byJob.has(jobId)) byJob.set(jobId, []);
       byJob.get(jobId).push(s);
+      continue;
+    }
+    const owners = s.cwd ? jobsByWorktree.get(folderKeyOf(s.cwd)) : null;
+    if (owners?.size === 1) {
+      const [owner] = owners;
+      if (!ownByJob.has(owner)) ownByJob.set(owner, []);
+      ownByJob.get(owner).push(s);
     } else {
       entries.push({
         type: 'session',
@@ -96,7 +115,7 @@ export function groupHome(sessions, jobsById = {}, { now = Date.now() } = {}) {
       });
     }
   }
-  for (const [jobId, list] of byJob) entries.push(buildJobEntry(jobId, list, jobsById?.[jobId] ?? null));
+  for (const [jobId, list] of byJob) entries.push(buildJobEntry(jobId, list, jobsById?.[jobId] ?? null, ownByJob.get(jobId) ?? []));
 
   const nowDate = new Date(now);
   const todayKey = dayKeyOf(now);
