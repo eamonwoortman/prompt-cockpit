@@ -1,5 +1,7 @@
 import { dayKeyOf, isExpanded, toggle, loadCollapsed, saveCollapsed } from '/home-list.js';
 import { renderCommandText } from '/command-pill.js';
+import { folderLabel, jobNeedsYou, stageProgress, sessionOrdinals } from '/home-format.js';
+import { createStageGroup } from '/stage-group.js';
 
 const el = (tag, className, text) => {
   const node = document.createElement(tag);
@@ -35,49 +37,160 @@ function stateBadge(state, map) {
   return badge(map[state] || 'attempt-other', state);
 }
 
-function sessionRow(item, { onResume, onRename, onView, provider }, inJob) {
+const openStageGroups = new Set();
+
+function rowTooltip(s) {
+  const lines = [];
+  if (s.mtimeMs) lines.push(new Date(s.mtimeMs).toLocaleString());
+  const path = s.cwd || s.projectDirName;
+  if (path) lines.push(path);
+  if (s.title && s.label) lines.push(s.label);
+  return lines.join('\n');
+}
+
+function sessionRow(item, { onResume, onRename, onView }, inJob) {
   const s = item.session;
   const li = el('li', 'home-session');
   const info = el('button', 'resume-info');
   info.type = 'button';
-  const title = el('div', 'resume-title');
+  info.title = rowTooltip(s);
+  const title = el('span', 'resume-title');
   if (inJob) {
     title.append(el('span', null, item.label));
     const b = stateBadge(item.attempt?.state, ATTEMPT_CLASS);
     if (b) title.append(' ', b);
     if (s.title) title.append(' ', el('span', 'resume-renamed', s.title));
-    if (s.label) title.title = s.label;
   } else if (s.title) {
     title.textContent = s.title;
-    if (s.label) title.title = s.label;
   } else if (s.command) {
     renderCommandText(title, `/${s.command.name}${s.command.args ? ` ${s.command.args}` : ''}`, [{ name: s.command.name, aliases: [] }]);
   } else {
     title.textContent = s.label || s.sessionId;
   }
-  const cwd = el('div', 'cwd', s.cwd || s.projectDirName);
-  info.append(title, cwd);
-  if (s.mtimeMs) {
-    const time = el('div', 'resume-time', formatRelativeTime(s.mtimeMs));
-    time.title = new Date(s.mtimeMs).toLocaleString();
-    info.append(time);
-  }
+  info.append(title);
   info.addEventListener('click', () => onResume(s));
+  const actions = el('span', 'home-row-actions');
   const renameBtn = el('button', 'btn renameResumeBtn', '✎');
   renameBtn.type = 'button';
   renameBtn.title = 'Rename this session';
-  renameBtn.addEventListener('click', (event) => {
-    event.stopPropagation();
-    onRename(s);
-  });
+  renameBtn.addEventListener('click', () => onRename(s));
   const viewBtn = el('button', 'btn viewHistoryBtn', 'View');
   viewBtn.type = 'button';
   viewBtn.title = 'Read-only transcript, no live session started';
-  viewBtn.addEventListener('click', (event) => {
-    event.stopPropagation();
-    onView(s);
+  viewBtn.addEventListener('click', () => onView(s));
+  actions.append(renameBtn, viewBtn);
+  li.append(info, actions);
+  if (s.mtimeMs) li.append(el('span', 'resume-time', formatRelativeTime(s.mtimeMs)));
+  return li;
+}
+
+function stageGroup({ key, name, groupClass, badgeEl, items, emptyText, dimmed, rows }) {
+  const newest = Math.max(0, ...items.map((item) => item.session.mtimeMs || 0));
+  const facts = items.length
+    ? `${plural(items.length, 'session')}${newest ? ` · ${formatRelativeTime(newest)}` : ''}`
+    : emptyText;
+  const toggleContent = [el('span', 'home-stage-name', name)];
+  if (badgeEl) toggleContent.push(badgeEl);
+  toggleContent.push(el('span', 'home-stage-facts', facts));
+  const body = items.length ? el('ul', 'home-stage-sessions') : null;
+  if (body) body.append(...rows());
+  const { group } = createStageGroup({
+    groupClass: `home-stage-group ${groupClass}`,
+    headClass: `home-stage-head${items.length ? '' : ' static'}${dimmed ? ' dimmed' : ''}`,
+    toggleClass: 'home-stage-toggle',
+    toggleContent,
+    body,
+    open: openStageGroups.has(key),
+    toggleable: items.length > 0,
+    onToggle: (open) => (open ? openStageGroups.add(key) : openStageGroups.delete(key)),
   });
-  li.append(info, renameBtn, viewBtn);
+  const li = el('li', 'home-stage-item');
+  li.append(group);
+  return li;
+}
+
+function ownGroup(entry, handlers) {
+  return stageGroup({
+    key: `${entry.jobId}|own`,
+    name: 'Your sessions in this worktree',
+    groupClass: 'dashed',
+    items: entry.ownSessions,
+    rows: () => entry.ownSessions.map((item) => sessionRow(item, handlers, false)),
+  });
+}
+
+function stageRows(stage, handlers) {
+  const labels = sessionOrdinals(stage.sessions);
+  return () => stage.sessions.map((item, i) => sessionRow({ ...item, label: labels[i] }, handlers, true));
+}
+
+function jobCard(entry, handlers, fold) {
+  const li = el('li', 'home-job');
+  const head = el('div', 'home-job-head');
+  const button = el('button', 'home-job-toggle');
+  button.type = 'button';
+  button.append(el('span', 'home-chevron', '▸'), el('span', 'home-job-title', entry.title));
+  const progress = entry.known ? stageProgress(entry) : null;
+  const ownCount = entry.ownSessions?.length || 0;
+  if (entry.known) {
+    if (entry.info.workflow?.name) button.append(el('span', 'home-job-meta', entry.info.workflow.name));
+    if (entry.info.status) button.append(badge(`job-${entry.info.status}`, entry.info.status.replace(/-/g, ' ')));
+    if (progress) button.append(el('span', 'home-job-meta', `stage ${progress.current} of ${progress.total}`));
+  } else {
+    button.append(el('span', 'home-job-meta', plural(entry.sessionCount, 'session')));
+  }
+  if (ownCount) button.append(el('span', 'home-job-meta', `· ${ownCount} of your sessions`));
+  const link = el('a', 'home-open-job', 'Open job ↗');
+  link.href = `/?view=superagent&job=${encodeURIComponent(entry.jobId)}`;
+  link.target = '_blank';
+  link.rel = 'noopener';
+  head.append(button, link);
+  li.append(head);
+  if (progress) {
+    const bar = el('div', 'home-stage-bar');
+    for (const seg of progress.segments) {
+      const part = el('span', `home-bar-seg home-hue-${seg.colorIndex} ${seg.state}${seg.warn ? ' warn' : ''}`);
+      part.title = `${seg.phase}: ${seg.state}`;
+      bar.append(part);
+    }
+    li.append(bar);
+  }
+  const body = el('ul', 'home-job-body');
+  if (entry.stages) {
+    const needsYou = jobNeedsYou(entry);
+    let pipelineIndex = 0;
+    for (const stage of entry.stages) {
+      if (stage.extra) {
+        body.append(stageGroup({
+          key: `${entry.jobId}|extra|${stage.phase}`,
+          name: stage.phase || '(no phase)',
+          groupClass: 'dashed',
+          items: stage.sessions,
+          emptyText: 'no sessions listed',
+          rows: stageRows(stage, handlers),
+        }));
+        continue;
+      }
+      const hue = progress?.segments[pipelineIndex]?.colorIndex ?? pipelineIndex % 8;
+      pipelineIndex += 1;
+      const warn = stage.state === 'active' && needsYou;
+      body.append(stageGroup({
+        key: `${entry.jobId}|stage|${stage.phase}`,
+        name: stage.phase || '(no phase)',
+        groupClass: `home-hue-${hue}`,
+        badgeEl: warn ? badge('warn', stage.state) : stateBadge(stage.state, STAGE_CLASS),
+        items: stage.sessions,
+        emptyText: stage.state === 'pending' ? 'not started' : 'no sessions listed',
+        dimmed: stage.state === 'pending' && !stage.sessions.length,
+        rows: stageRows(stage, handlers),
+      }));
+    }
+  } else {
+    for (const item of entry.sessions) body.append(sessionRow(item, handlers, true));
+  }
+  if (ownCount) body.append(ownGroup(entry, handlers));
+  li.append(body);
+  fold(entry.key, li, button, body);
   return li;
 }
 
@@ -86,77 +199,45 @@ export function renderHomeList(listEl, days, handlers = {}, { storage = globalTh
   let state = loadCollapsed(storage);
   listEl.innerHTML = '';
 
-  const group = (key, headerContent, extraClass) => {
-    const li = el('li', `home-group ${extraClass}`);
-    const header = el('button', 'home-group-header');
-    header.type = 'button';
-    const chevron = el('span', 'home-chevron', '▸');
-    header.append(chevron, headerContent);
-    const body = el('ul', 'home-children');
+  const fold = (key, li, button, body) => {
     const apply = (open) => {
-      header.setAttribute('aria-expanded', String(open));
+      button.setAttribute('aria-expanded', String(open));
       li.classList.toggle('open', open);
       body.hidden = !open;
     };
     apply(isExpanded(state, key, { today }));
-    header.addEventListener('click', () => {
-      const current = header.getAttribute('aria-expanded') === 'true';
+    button.addEventListener('click', () => {
+      const current = button.getAttribute('aria-expanded') === 'true';
       state = saveCollapsed(storage, toggle(state, key, current), { today });
       apply(!current);
     });
+  };
+
+  const group = (key, extraClass, ...headerContent) => {
+    const li = el('li', `home-group ${extraClass}`);
+    const header = el('button', 'home-group-header');
+    header.type = 'button';
+    header.append(el('span', 'home-chevron', '▸'), ...headerContent);
+    const body = el('ul', 'home-children');
     li.append(header, body);
+    fold(key, li, header, body);
     return { li, body, header };
   };
 
-  const headerBox = (label, count, ...extra) => {
-    const box = el('span', 'home-header-text');
-    box.append(el('span', 'home-label', label), el('span', 'home-count', count), ...extra);
-    return box;
-  };
-
   for (const day of days) {
-    const dayGroup = group(day.collapseKey, headerBox(day.label, plural(day.count, 'item')), 'home-day');
+    const dayGroup = group(day.collapseKey, 'home-day', el('span', 'home-day-label', day.label), el('span', 'home-count', String(day.count)));
     for (const folder of day.folders) {
-      const fg = group(folder.collapseKey, headerBox(folder.path || '(unknown folder)', plural(folder.entries.length, 'item')), 'home-folder');
+      const label = folderLabel(folder.path);
+      const content = [el('span', 'home-folder-icon', label.worktree ? '🌿' : '📁'), el('span', 'home-folder-name', label.name)];
+      if (label.worktree) content.push(el('span', 'home-worktree-tag', 'worktree'));
+      if (label.parent) content.push(el('span', 'home-folder-parent', label.parent));
+      content.push(el('span', 'home-count', String(folder.entries.length)));
+      const fg = group(folder.collapseKey, 'home-folder', ...content);
+      if (label.full) fg.header.title = label.full;
       for (const entry of folder.entries) {
-        if (entry.type === 'session') {
-          fg.body.append(sessionRow({ session: entry.session }, handlers, false));
-          continue;
-        }
-        const extra = [];
-        if (entry.known) {
-          extra.push(el('span', 'home-workflow', entry.info.workflow?.name || ''));
-          if (entry.info.status) extra.push(badge(`job-${entry.info.status}`, entry.info.status));
-          if (entry.stageCount) extra.push(el('span', 'home-count', `stage ${entry.stagesDone} of ${entry.stageCount}`));
-        } else {
-          extra.push(el('span', 'home-count', plural(entry.sessionCount, 'session')));
-        }
-        const link = el('a', 'home-open-job', 'Open job');
-        link.href = `/?view=superagent&job=${encodeURIComponent(entry.jobId)}`;
-        link.target = '_blank';
-        link.rel = 'noopener';
-        link.addEventListener('click', (event) => event.stopPropagation());
-        extra.push(link);
-        const jg = group(entry.key, headerBox(entry.title, '', ...extra), 'home-job');
-        if (entry.stages) {
-          for (const stage of entry.stages) {
-            const row = el('li', 'home-stage');
-            const head = el('div', 'home-stage-head');
-            head.append(el('span', 'home-stage-name', stage.phase || '(no phase)'));
-            const b = stateBadge(stage.state, STAGE_CLASS);
-            if (b) head.append(' ', b);
-            row.append(head);
-            if (stage.sessions.length) {
-              const ul = el('ul', 'home-stage-sessions');
-              for (const item of stage.sessions) ul.append(sessionRow(item, handlers, true));
-              row.append(ul);
-            }
-            jg.body.append(row);
-          }
-        } else {
-          for (const item of entry.sessions) jg.body.append(sessionRow(item, handlers, true));
-        }
-        fg.body.append(jg.li);
+        fg.body.append(entry.type === 'session'
+          ? sessionRow({ session: entry.session }, handlers, false)
+          : jobCard(entry, handlers, fold));
       }
       dayGroup.body.append(fg.li);
     }
