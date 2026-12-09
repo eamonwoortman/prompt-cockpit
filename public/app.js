@@ -35,7 +35,7 @@ import { createProviderCatalog } from '/provider-catalog.js';
 import { createAgentLivenessTracker } from '/agent-liveness.js';
 import { groupHome } from '/home-list.js';
 import { renderHomeList } from '/home-view.js';
-import { providerPickerKind } from '/home-format.js';
+import { providerPickerKind, runningDot, folderLabel } from '/home-format.js';
 
 // Starts with the two providers understood by older servers. The launcher
 // replaces this with /api/providers metadata once that request completes.
@@ -1898,13 +1898,23 @@ async function loadRunningNow(sessions, gen) {
       const li = document.createElement('li');
       const btn = document.createElement('button');
       btn.type = 'button';
-      btn.className = 'resume-info';
-      const title = document.createElement('div');
+      btn.className = 'running-card';
+      btn.title = row.cwd || '';
+      const dot = document.createElement('span');
+      dot.className = `running-dot ${runningDot(row.state)}`;
+      const text = document.createElement('span');
+      text.className = 'running-text';
+      const title = document.createElement('span');
+      title.className = 'running-title';
       title.textContent = row.name || match?.title || match?.label || row.id;
-      const meta = document.createElement('div');
-      meta.className = 'cwd';
-      meta.textContent = `${row.cwd || ''} · ${row.provider} · ${row.state}`;
-      btn.append(title, meta);
+      const meta = document.createElement('span');
+      meta.className = 'running-meta';
+      meta.textContent = `${folderLabel(row.cwd).name} · ${providerCatalog.label(row.provider)} · ${row.state}`;
+      text.append(title, meta);
+      const rejoin = document.createElement('span');
+      rejoin.className = 'running-rejoin';
+      rejoin.textContent = 'Rejoin →';
+      btn.append(dot, text, rejoin);
       btn.addEventListener('click', () => { location.href = `/?attach=${encodeURIComponent(row.id)}`; });
       li.append(btn);
       runningNowListEl.append(li);
