@@ -16,7 +16,7 @@ import { initDirBrowser } from '/dir-browser.js';
 import { initNotificationsPanel, requestBrowserNotifications, SUPERAGENT_TAB, SUPERAGENT_SELECT_MESSAGE } from '/notifications-panel.js';
 import { initHistoryPane } from '/history-pane.js';
 import { ARTIFACT_STATE, artifactErrorText, artifactFileName, artifactMimeType, createJobPane, modeBadge, renderArtifactBody, renderRouterLog } from '/superagent-job-pane.js';
-import { buildCompanionBlock, buildLiveTurnCard } from '/superagent-live-turn.js';
+import { buildCompanionBlock, buildLiveTurnCard, replyDraftKey } from '/superagent-live-turn.js';
 import { createHandoff } from '/superagent-handoff.js';
 import { readyInputLabel, statusLabel, workflowLabel } from '/superagent-format.js';
 import { initPaneResizers } from '/superagent-panes.js';
@@ -54,6 +54,17 @@ function button(text, className, onClick) {
   b.type = 'button';
   b.addEventListener('click', onClick);
   return b;
+}
+
+// A dialog.modal fills the viewport, so a press and release both on the dialog itself
+// is a backdrop click; a drag that starts inside the box and ends outside is not.
+function closeOnBackdropClick(dialog) {
+  let pressedBackdrop = false;
+  dialog.addEventListener('pointerdown', (e) => { pressedBackdrop = e.target === dialog; });
+  dialog.addEventListener('click', (e) => {
+    if (pressedBackdrop && e.target === dialog) dialog.close();
+    pressedBackdrop = false;
+  });
 }
 
 async function getJson(url, init) {
@@ -207,6 +218,7 @@ export function initSuperagentView() {
   formError.hidden = true;
   const createBtn = document.getElementById('superagentNewJobCreate');
   document.getElementById('superagentNewJobCancel').addEventListener('click', () => newJobModal.close());
+  closeOnBackdropClick(newJobModal);
 
   const field = (label, ...controls) => {
     const row = el('label', 'sa-field');
@@ -976,6 +988,22 @@ export function initSuperagentView() {
     }
   }
 
+  async function replyLive(jobId, turn, text) {
+    showError(rightError, null);
+    const draftKey = replyDraftKey(jobId, turn.attemptId);
+    try {
+      await postJson(`/api/superagent/jobs/${encodeURIComponent(jobId)}/attempts/${encodeURIComponent(turn.attemptId)}/reply`, { waitId: turn.waitId, text });
+      liveDrafts.delete(draftKey);
+      return true;
+    } catch (err) {
+      if (err?.code === 'ERR_REQUEST_GONE') showError(rightError, { message: 'Already answered in the session' });
+      else showError(rightError, err);
+      return false;
+    } finally {
+      refresh();
+    }
+  }
+
   // --- Rename (a dialog: the middle pane is rebuilt on every poll) ---
 
   const renameModal = document.getElementById('superagentRenameModal');
@@ -1019,6 +1047,7 @@ export function initSuperagentView() {
   const settingsAdd = document.getElementById('superagentSettingsAdd');
   const settingsBrowse = document.getElementById('superagentSettingsBrowse');
   document.getElementById('superagentSettingsClose').addEventListener('click', () => settingsModal.close());
+  closeOnBackdropClick(settingsModal);
   // null until a load succeeds: no edit is posted from an empty or stale list.
   let settingsLoaded = null;
   let settingsRaw = null;
@@ -1446,7 +1475,7 @@ export function initSuperagentView() {
   const rightError = right.appendChild(el('div', 'sa-error'));
   rightError.hidden = true;
   const liveBox = right.appendChild(el('div'));
-  const companionBox = right.appendChild(el('div'));
+  const companionBox = right.appendChild(el('div', 'sa-companion-slot'));
   const needsYouBox = right.appendChild(el('div'));
   const routerBox = right.appendChild(el('div', 'sa-router'));
   let needsYouShown = null;
@@ -1460,7 +1489,7 @@ export function initSuperagentView() {
   function renderLive() {
     const turn = detail?.jobId === selectedId ? detail.yourTurn : null;
     const shown = turn
-      ? [detail.jobId, turn.attemptId, turn.status, turn.waitId, (turn.requests || []).length, turn.handedOver].join('|')
+      ? [detail.jobId, turn.attemptId, turn.status, turn.waitId, (turn.requests || []).length, turn.handedOver, turn.companion?.state].join('|')
       : 'none';
     if (shown !== liveShown) {
       liveShown = shown;
@@ -1474,6 +1503,7 @@ export function initSuperagentView() {
           onOpenSession: (t) => window.open(`/?attach=${encodeURIComponent(t.sessionId)}`, '_blank'),
           onHandOver: (id, t) => handOver(id, t),
           onDecide: (body) => decideLive(jobId, turn, body),
+          onReply: (text) => replyLive(jobId, turn, text),
           onDraft: (requestId, state) => liveDrafts.set(requestId, state),
         }));
       }

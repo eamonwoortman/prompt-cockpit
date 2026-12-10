@@ -477,6 +477,17 @@ export function registerSuperagentRoutes(router, { host, registry, readArtifactI
     }
   });
 
+  router.post('/api/superagent/jobs/:id/attempts/:attemptId/reply', async (req, res, url, { id, attemptId }) => {
+    try {
+      const body = await readJsonBody(req);
+      if (typeof body?.text !== 'string') return respondJson(res, 400, { error: 'text must be text', code: 'ERR_INVALID_REQUEST' });
+      if (typeof body.waitId !== 'string') return respondJson(res, 400, { error: 'waitId is required: the wait this reply was written for', code: 'ERR_INVALID_REQUEST' });
+      return respondJson(res, 200, await host.admit((supervisor) => supervisor.replyLive(id, attemptId, body)));
+    } catch (err) {
+      return respondError(res, err);
+    }
+  });
+
   router.post('/api/superagent/jobs/:id/attempts/:attemptId/approval-decision', async (req, res, url, { id, attemptId }) => {
     try {
       const body = await readJsonBody(req);

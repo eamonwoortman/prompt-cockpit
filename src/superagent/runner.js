@@ -849,6 +849,23 @@ export function createRunner({
     return true;
   }
 
+  // 'gone' when the wait this reply was written for has ended. awaitingUser is
+  // cleared before the send so a second reply to the same wait is refused.
+  async function reply(jobId, attemptId, waitId, text) {
+    const live = lives.get(jobId);
+    if (!live || live.attemptId !== attemptId || !isLiveChat(live.sessionId)) return 'refused';
+    const turn = liveTurn(live.sessionId);
+    if (turn?.status !== 'reply' || turn.waitId !== waitId) return 'gone';
+    live.awaitingUser = false;
+    try {
+      await registry.sendInput(live.sessionId, text);
+    } catch (err) {
+      live.awaitingUser = true;
+      throw err;
+    }
+    return 'sent';
+  }
+
   function onSessionRemoved({ id, reason }) {
     ownedPhaseKinds.delete(id);
     const live = bySession.get(id);
@@ -868,6 +885,7 @@ export function createRunner({
     onApprovalRequest,
     onSessionRemoved,
     handOver,
+    reply,
     ownsSession: (sessionId) => ownedPhaseKinds.has(sessionId),
     isLiveChat,
     liveTurn,

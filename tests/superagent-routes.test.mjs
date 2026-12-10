@@ -396,6 +396,30 @@ test('hand-over route returns alreadyRequested', async (t) => {
   assert.deepEqual([res.status, res.body.code], [503, 'ERR_SUPERAGENT_UNAVAILABLE']);
 });
 
+test('reply route checks the body before the supervisor and maps a gone wait to 409', async (t) => {
+  const calls = [];
+  const supervisor = {
+    replyLive: async (jobId, attemptId, body) => {
+      calls.push([jobId, attemptId, body]);
+      if (body.waitId === 'stale') throw Object.assign(new Error('gone'), { code: 'ERR_REQUEST_GONE' });
+      if (body.text === '') throw Object.assign(new Error('empty'), { code: 'ERR_INVALID_ANSWER' });
+      return { sent: true };
+    },
+  };
+  const api = await serve(t, { host: fakeHost({ supervisor }) });
+  const post = (body) => api('/api/superagent/jobs/job-1/attempts/a1/reply', { method: 'POST', body });
+  assert.deepEqual(await post({ waitId: 't:3', text: 'B' }), { status: 200, body: { sent: true } });
+  const noText = await post({ waitId: 't:3', text: 7 });
+  assert.deepEqual([noText.status, noText.body.code], [400, 'ERR_INVALID_REQUEST']);
+  const noWait = await post({ text: 'B' });
+  assert.deepEqual([noWait.status, noWait.body.code], [400, 'ERR_INVALID_REQUEST']);
+  const empty = await post({ waitId: 't:3', text: '' });
+  assert.deepEqual([empty.status, empty.body.code], [400, 'ERR_INVALID_ANSWER']);
+  const stale = await post({ waitId: 'stale', text: 'B' });
+  assert.deepEqual([stale.status, stale.body.code], [409, 'ERR_REQUEST_GONE']);
+  assert.deepEqual(calls.map(([j, a, b]) => `${j}/${a}/${b.waitId}`), ['job-1/a1/t:3', 'job-1/a1/t:3', 'job-1/a1/stale']);
+});
+
 test('rename passes the title through, refuses a non-text title before the supervisor, and maps refusals', async (t) => {
   const calls = [];
   const supervisor = {

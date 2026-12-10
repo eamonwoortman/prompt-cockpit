@@ -1685,6 +1685,25 @@ export function createSuperagent({
     return { resolved: true };
   }
 
+  // A typed reply to a live worker waiting in its chat (status 'reply'). Not on
+  // the job chain: it appends nothing, and the runner refuses a second reply to
+  // the same wait.
+  async function replyLive(jobId, attemptId, body) {
+    const job = await requireJob(jobId);
+    const attempt = job.attempts.find((a) => a.attemptId === attemptId);
+    if (!attempt || attempt.outcome || !attempt.liveChat || !attempt.sessionId) {
+      throw fail('ERR_INVALID_STATE', `superagent: attempt ${attemptId} of job ${jobId} is not a live chat in flight`);
+    }
+    if (typeof body?.waitId !== 'string') throw fail('ERR_INVALID_ANSWER', 'superagent: a reply needs the waitId it was written for');
+    if (typeof body.text !== 'string') throw fail('ERR_INVALID_ANSWER', 'superagent: a reply must be text');
+    const text = body.text.trim();
+    if (!text || text.length > ANSWER_MAX_CHARS) throw fail('ERR_INVALID_ANSWER', `superagent: a reply must be 1-${ANSWER_MAX_CHARS} characters`);
+    const outcome = await runner.reply(jobId, attemptId, body.waitId, text);
+    if (outcome === 'gone') throw fail('ERR_REQUEST_GONE', 'superagent: already answered or no longer waiting');
+    if (outcome !== 'sent') throw fail('ERR_INVALID_STATE', `superagent: attempt ${attemptId} of job ${jobId} is not a live chat in flight`);
+    return { sent: true };
+  }
+
   // Sends first, then records: a failed send records nothing and may be
   // pressed again. One per attempt.
   function handOver(jobId, attemptId) {
@@ -1849,5 +1868,5 @@ export function createSuperagent({
     return listOrphanWorktrees({ git, repos, knownBranches });
   }
 
-  return { start, stop, dispose, ownsSession: runner.ownsSession, isLiveChat: runner.isLiveChat, liveOf: runner.liveOf, liveTurn, companionFor, companionForSession, decideLive, tick, drain, createJob, listWorkflows, settings, setUserFolders, promptHistory, listJobTemplates, createJobTemplate, updateJobTemplate, deleteJobTemplate, accept, giveFeedback, answerQuestion, answerCheckpoint, handOver, retryJob, renameJob, stopJob, listJobs, getJob, orphanWorktrees, usageForJob, transcriptFor, artifactStates, jobDir: store.jobDir };
+  return { start, stop, dispose, ownsSession: runner.ownsSession, isLiveChat: runner.isLiveChat, liveOf: runner.liveOf, liveTurn, companionFor, companionForSession, decideLive, replyLive, tick, drain, createJob, listWorkflows, settings, setUserFolders, promptHistory, listJobTemplates, createJobTemplate, updateJobTemplate, deleteJobTemplate, accept, giveFeedback, answerQuestion, answerCheckpoint, handOver, retryJob, renameJob, stopJob, listJobs, getJob, orphanWorktrees, usageForJob, transcriptFor, artifactStates, jobDir: store.jobDir };
 }

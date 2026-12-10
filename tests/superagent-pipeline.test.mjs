@@ -1921,6 +1921,32 @@ test('hand over sends first and records once', { timeout: TEST_TIMEOUT_MS }, asy
   } finally { registry._reset(); }
 });
 
+test('a typed reply reaches a live worker waiting in its chat, once per wait', { timeout: TEST_TIMEOUT_MS }, async () => {
+  try {
+    const h = await harness({ handlers: handlersWith({ 'brainstorm:ask': () => IDLE }) });
+    const job = await createFeature(h, { mode: 'semi-automatic' });
+    await h.drive(job.jobId, launchedIn('brainstorm'));
+    const [{ attemptId }] = h.started(job.jobId, 'brainstorm');
+    await h.drive(job.jobId, () => h.sa.liveTurn(job.jobId)?.status === 'reply');
+    const { waitId } = h.sa.liveTurn(job.jobId);
+    const sent = [];
+    const send = h.factory.registry.sendInput;
+    h.factory.registry.sendInput = async (id, text) => { sent.push(text); return send(id, text); };
+
+    await rejectsWith(h.sa.replyLive(job.jobId, attemptId, { waitId, text: '   ' }), 'ERR_INVALID_ANSWER');
+    await rejectsWith(h.sa.replyLive(job.jobId, attemptId, { waitId, text: 'x'.repeat(4001) }), 'ERR_INVALID_ANSWER');
+    await rejectsWith(h.sa.replyLive(job.jobId, attemptId, { text: 'B' }), 'ERR_INVALID_ANSWER');
+    await rejectsWith(h.sa.replyLive(job.jobId, attemptId, { waitId: 't:stale', text: 'B' }), 'ERR_REQUEST_GONE');
+    assert.deepEqual(sent, [], 'nothing sent for a refused reply');
+    assert.deepEqual(await h.sa.replyLive(job.jobId, attemptId, { waitId, text: '  B, grouped  ' }), { sent: true });
+    assert.deepEqual(sent, ['B, grouped']);
+    await rejectsWith(h.sa.replyLive(job.jobId, attemptId, { waitId, text: 'B' }), 'ERR_REQUEST_GONE');
+    await rejectsWith(h.sa.replyLive(job.jobId, 'no-such-attempt', { waitId, text: 'B' }), 'ERR_INVALID_STATE');
+    await rejectsWith(h.sa.replyLive('no-such-job', attemptId, { waitId, text: 'B' }), 'ERR_UNKNOWN_JOB');
+    await h.sa.stop();
+  } finally { registry._reset(); }
+});
+
 test('hand over refuses an attempt that is not a live chat in flight', { timeout: TEST_TIMEOUT_MS }, async () => {
   try {
     const { h, job } = await guidedAtSpecCheckpoint();

@@ -2132,6 +2132,36 @@ test('liveCount excludes live chats', async () => {
   } finally { registry._reset(); }
 });
 
+test('reply answers the current reply wait once, and refuses a stale or ended one', async () => {
+  registry._reset();
+  try {
+    let refuse = false;
+    const refusing = (reg) => ({ ...reg, sendInput: (id, text) => (refuse ? Promise.reject(new Error('queue closed')) : reg.sendInput(id, text)) });
+    const { store, job, factory, runner } = await liveSetup({ registry: refusing });
+    scriptedWorker({ factory, handlers: { 'spec:author': () => IDLE }, onMessage: () => IDLE });
+    await runner.launch(job, liveAction());
+    const attempt = lastAttempt(store, job.jobId);
+    const impl = factory.impls.get(attempt.sessionId);
+    assert.equal(await runner.reply(job.jobId, attempt.attemptId, 't:0', 'B'), 'gone', 'still working');
+    await runner.review(job);
+    await runner.drain();
+    const turn = runner.liveTurn(attempt.sessionId);
+    assert.equal(turn.status, 'reply');
+    assert.equal(await runner.reply(job.jobId, 'other', turn.waitId, 'B'), 'refused', 'another attempt');
+    assert.equal(await runner.reply(job.jobId, attempt.attemptId, 'r:nope', 'B'), 'gone', 'another wait');
+    refuse = true;
+    await assert.rejects(runner.reply(job.jobId, attempt.attemptId, turn.waitId, 'B'), /queue closed/);
+    assert.equal(runner.liveTurn(attempt.sessionId).status, 'reply', 'a failed send keeps the wait');
+    refuse = false;
+    assert.equal(await runner.reply(job.jobId, attempt.attemptId, turn.waitId, 'B'), 'sent');
+    assert.equal(impl.lastInput, 'B');
+    assert.equal(await runner.reply(job.jobId, attempt.attemptId, turn.waitId, 'B again'), 'gone', 'one reply per wait');
+    await runner.stopAttempt(job.jobId);
+    await runner.drain();
+    assert.equal(await runner.reply(job.jobId, attempt.attemptId, turn.waitId, 'B'), 'refused', 'ended');
+  } finally { registry._reset(); }
+});
+
 test('handOver sends once asked and reports a missing chat', async () => {
   registry._reset();
   try {

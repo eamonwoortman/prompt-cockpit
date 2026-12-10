@@ -10,4 +10,4 @@ Find what is missing from the idea before a spec is written. You are not the spe
 
 When your card says `live: true`, the user is here instead: steps 2 to 5 do not apply. Ask them through `AskUserQuestion` (see Live attempts in the contract), a few questions at a time, and use the chat for open discussion, and write the brief with them; there are no `questions` batches, `exchanges` stays empty and the brief needs neither heading. When they say it is done, or hand over, write the brief to `outputs.brief` and publish `done` with `questions: []`.
 
-Do not write a design document, invoke other skills, or start a spec. No visual companion unless your card says `live: true` (see Visual companion in the contract). Do not edit files outside your listed outputs. Never push.
+Do not write a design document, invoke other skills, or start a spec. No visual companion unless your card says `live: true` (see Visual companion in the contract); when you show a screen, ask about it through `AskUserQuestion` as that section says. Do not edit files outside your listed outputs. Never push.

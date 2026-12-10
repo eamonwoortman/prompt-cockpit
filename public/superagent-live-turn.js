@@ -99,7 +99,40 @@ function approvalBody(request, onDecide) {
   return box;
 }
 
-export function buildLiveTurnCard(turn, { jobId, drafts = new Map(), handOverState = new Map(), onOpenSession = () => {}, onHandOver = async () => false, onDecide = () => {}, onDraft = () => {} } = {}) {
+export const replyDraftKey = (jobId, attemptId) => `reply:${jobId}|${attemptId}`;
+
+const COMPANION_HINT = 'What you picked in the visual companion reaches the worker with your reply.';
+
+function replyBody(turn, { jobId, drafts, onReply, onDraft }) {
+  const box = el('div', 'sa-turn-reply');
+  const key = replyDraftKey(jobId, turn.attemptId);
+  const field = box.appendChild(el('textarea', 'sa-answer'));
+  field.placeholder = 'Reply to the worker…';
+  field.value = drafts.get(key) ?? '';
+  if (turn.companion?.state === 'running') box.append(el('div', 'sa-note', COMPANION_HINT));
+  const row = box.appendChild(el('div', 'sa-actions'));
+  const send = row.appendChild(el('button', 'btn btn-primary', 'Send'));
+  send.type = 'button';
+  const paint = () => { send.disabled = !field.value.trim(); };
+  paint();
+  field.addEventListener('input', () => { onDraft(key, field.value); paint(); });
+  const submit = async () => {
+    const text = field.value.trim();
+    if (!text || send.disabled) return;
+    send.disabled = true;
+    field.disabled = true;
+    let ok = false;
+    try { ok = await onReply(text); } catch { ok = false; }
+    if (!ok) { field.disabled = false; paint(); }
+  };
+  send.addEventListener('click', submit);
+  field.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); submit(); }
+  });
+  return box;
+}
+
+export function buildLiveTurnCard(turn, { jobId, drafts = new Map(), handOverState = new Map(), onOpenSession = () => {}, onHandOver = async () => false, onDecide = () => {}, onReply = async () => false, onDraft = () => {} } = {}) {
   const waiting = turn.waiting !== undefined ? Boolean(turn.waiting) : turn.status !== 'working';
   const box = el('section', waiting ? 'sa-card sa-your-turn' : 'sa-card sa-working');
   const head = box.appendChild(el('header', 'sa-card-head'));
@@ -114,8 +147,11 @@ export function buildLiveTurnCard(turn, { jobId, drafts = new Map(), handOverSta
   } else if (waiting && first && turn.status === 'approval') {
     if (requests.length > 1) box.append(el('div', 'sa-note sa-turn-count', `1 of ${requests.length}`));
     box.append(approvalBody(first, onDecide));
+  } else if (waiting && turn.status === 'reply') {
+    box.append(el('div', 'sa-note', REPLY_TEXT));
+    box.append(replyBody(turn, { jobId, drafts, onReply, onDraft }));
   } else {
-    box.append(el('div', 'sa-note', turn.status === 'reply' ? REPLY_TEXT : waiting ? (turn.text || REPLY_TEXT) : WORKING_TEXT));
+    box.append(el('div', 'sa-note', waiting ? (turn.text || REPLY_TEXT) : WORKING_TEXT));
   }
 
   const row = box.appendChild(el('div', 'sa-actions'));

@@ -95,6 +95,7 @@ This section applies only when `companion` on your card is not null and your car
 - Read `companion.guide` for how to write screens and read events.
 - Start it in the background with `bash "<companion.scripts>/start-server.sh" --project-dir "<primary worktree>"`. Never pass `--open` or `--host`.
 - Do not hand the user the URL: Cockpit shows the page itself.
+- After you push a screen, ask about it through `AskUserQuestion` in the same turn, with one option per choice on the screen and the same labels (for example `A. Flat list`). Do not end your turn with a plain-text "take a look and let me know"; this replaces the guide's "respond in the terminal" step. A click in the companion does not reach you by itself: read `state_dir/events` after the answer, and when the two disagree, the answer wins.
 - Stop it with `bash "<companion.scripts>/stop-server.sh" <session_dir>` before you publish.
 - Never stage anything under `.superpowers/`.
 
