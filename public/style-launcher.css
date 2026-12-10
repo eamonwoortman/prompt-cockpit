@@ -1,10 +1,10 @@
   #launcher {
     width: 100%;
-    max-width: 640px;
+    max-width: 740px;
     margin: 40px auto;
     padding: 0 16px;
   }
-  #launcher h2 { font-size: 15px; color: var(--muted); font-weight: 600; margin: 24px 0 8px; }
+  #launcher h2 { font-size: 18px; font-weight: 600; margin: 24px 0 9px; }
   #launcher .start-panel {
     padding: 14px;
     background: var(--panel);
@@ -56,7 +56,9 @@
   #recentFoldersSelect option { text-align: left; background: var(--panel); }
   #recentFoldersSelect:not([data-has-options]) { display: none; }
 
-  #launcher .start-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 10px; }
+  #launcher .start-row { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 8px 12px; margin-top: 10px; }
+  #launcher .start-setting { display: grid; gap: 3px; color: var(--muted); font-size: 12px; }
+  #launcher .start-setting:has(select[hidden]) { display: none; }
   #startProviderToggle {
     display: flex;
     flex: none;
@@ -89,21 +91,30 @@
   #startClaudeEffortSelect {
     flex: none;
     max-width: 11rem;
-    padding: 5px 8px;
-    background: var(--bg);
+    appearance: none;
+    padding: 5px 28px 5px 10px;
+    background: var(--bg) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' viewBox='0 0 10 6'%3E%3Cpath d='m1 1 4 4 4-4' fill='none' stroke='%23c8cbd0' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") no-repeat right 10px center;
     border: 1px solid var(--border);
     color: var(--text);
     border-radius: 6px;
     font-size: 12px;
   }
+  @media (forced-colors: active) {
+    #launcher .start-row select { appearance: auto; background-image: none; padding-right: 8px; }
+  }
   #startProviderSelect { font-weight: 600; }
   #startBtn { margin-left: auto; padding: 7px 18px; font-size: 13px; font-weight: 600; white-space: nowrap; }
 
-  #startNameDetails { margin-top: 10px; font-size: 12px; }
-  #startNameDetails > summary { width: max-content; color: var(--muted); cursor: pointer; }
-  #startNameDetails > summary:hover { color: var(--text); }
-  #startNameDetails[open] > summary { margin-bottom: 6px; }
-  #startNameInput { width: 100%; }
+  #launcher .start-options { margin-top: 10px; font-size: 12px; }
+  #launcher .start-options summary { width: fit-content; max-width: 100%; overflow-wrap: anywhere; color: var(--muted); cursor: pointer; }
+  #launcher .start-options[open] #startNameSummary { display: none; }
+  #launcher .start-options summary:hover { color: var(--text); }
+  #launcher #startNameInput { margin-top: 6px; width: 100%; }
+  #launcher .home-history-heading { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; margin: 24px 0 9px; }
+  #launcher .home-history-heading h2 { margin: 0; }
+  #homeHistorySearch { width: 13rem; max-width: 100%; padding: 6px 9px; color: var(--text); background: var(--bg); border: 1px solid var(--border); border-radius: 6px; font: inherit; font-size: 13px; }
+  #homeSearchStatus { color: var(--muted); font-size: 13px; }
+  #homeSearchStatus:empty { margin: 0; }
   #resumeList { list-style: none; padding: 0; margin: 0; font-size: 13px; }
   #resumeList ul { list-style: none; padding: 0; margin: 0; }
   #resumeList .home-chevron { display: inline-block; flex: none; width: 12px; color: var(--muted); transition: transform 0.12s; }
@@ -128,22 +139,23 @@
   }
   #resumeList .home-group-header:hover .home-chevron { color: var(--text); }
   #resumeList .home-day > .home-group-header {
-    margin-top: 12px;
-    font-size: 11px;
+    margin-top: 16px;
+    font-size: 13px;
     font-weight: 600;
-    letter-spacing: 0.06em;
-    text-transform: uppercase;
-    color: var(--muted);
+    color: var(--text);
   }
   #resumeList .home-day:first-child > .home-group-header { margin-top: 0; }
   #resumeList .home-day > .home-group-header .home-count { margin-left: 0; letter-spacing: 0; text-transform: none; }
-  #resumeList .home-day > .home-group-header::after { content: ''; flex: 1; height: 1px; background: var(--border); }
+  #resumeList .home-day > .home-group-header::after { content: ''; flex: 1; height: 1px; background: color-mix(in srgb, var(--border) 65%, transparent); }
+  #resumeList .home-day > .home-children { padding-left: 12px; }
+  #resumeList .home-folder + .home-folder { margin-top: 8px; }
   #resumeList .home-folder > .home-group-header { font-weight: 600; }
-  #resumeList .home-folder-icon { flex: none; color: var(--muted); }
+  #resumeList .home-folder-icon { flex: none; position: relative; width: 14px; height: 10px; border: 1px solid var(--muted); border-radius: 2px; }
+  #resumeList .home-folder-icon::before { content: ''; position: absolute; left: 0; top: -4px; width: 6px; height: 3px; border: 1px solid var(--muted); border-bottom: 0; border-radius: 2px 2px 0 0; }
   #resumeList .home-folder-name { flex: 0 1 auto; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  #resumeList .home-folder-parent { flex: 1 1 0; min-width: 0; color: var(--muted); font-size: 11px; font-weight: 400; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #resumeList .home-folder-parent { flex: 1 1 0; min-width: 0; color: var(--muted); font-size: 12px; font-weight: 400; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   #resumeList .home-worktree-tag { flex: none; padding: 0 6px; border: 1px dashed var(--border); border-radius: 999px; color: var(--muted); font-size: 10px; font-weight: 600; }
-  #resumeList .home-folder > .home-children { padding-left: 22px; }
+  #resumeList .home-folder > .home-children { margin-left: 10px; padding-left: 6px; border-left: 1px solid var(--border); }
 
   #resumeList .home-session { display: flex; align-items: center; gap: 10px; padding-right: 10px; border-radius: 6px; }
   #resumeList .home-session:hover,
@@ -160,12 +172,17 @@
     cursor: pointer;
   }
   #resumeList .resume-title { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #launcher .home-command, #launcher .command-only { font-family: ui-monospace, Consolas, monospace; }
+  #launcher .home-command { display: block; margin-top: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; color: var(--muted); }
   #resumeList .resume-renamed { color: var(--muted); }
-  #resumeList .resume-time { flex: none; color: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; white-space: nowrap; }
-  #resumeList .home-row-actions { display: flex; flex: none; gap: 6px; opacity: 0; }
-  #resumeList .home-session:hover .home-row-actions,
-  #resumeList .home-session:focus-within .home-row-actions { opacity: 1; }
-  #resumeList .home-row-actions .btn { padding: 0 6px; font-size: 11px; }
+  #resumeList .resume-time { flex: none; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  #resumeList .home-row-actions { flex: none; position: relative; }
+  #resumeList .home-row-actions summary { display: grid; place-items: center; width: 30px; height: 30px; color: var(--muted); border-radius: 5px; font-size: 18px; cursor: pointer; list-style: none; }
+  #resumeList .home-row-actions summary::-webkit-details-marker { display: none; }
+  #resumeList .home-row-actions summary:hover, #resumeList .home-row-actions[open] summary { color: var(--text); background: var(--border); }
+  #resumeList .home-action-menu { position: absolute; z-index: var(--z-dropdown); top: 100%; right: 0; width: max-content; padding: 4px; background: var(--panel); border: 1px solid var(--border); border-radius: 6px; }
+  #resumeList .home-action-menu button { display: block; width: 100%; background: transparent; color: var(--text); border: 0; padding: 7px 12px; font: inherit; text-align: left; cursor: pointer; border-radius: 4px; }
+  #resumeList .home-action-menu button:is(:hover, :focus-visible) { background: var(--border); }
 
   #resumeList .home-job { margin: 4px 0; padding: 8px 10px; background: var(--panel); border: 1px solid var(--border); border-radius: 8px; }
   #resumeList .home-job .home-session:hover,
@@ -175,6 +192,7 @@
     display: flex;
     flex: 1;
     align-items: center;
+    flex-wrap: wrap;
     gap: 8px;
     min-width: 0;
     padding: 0;
@@ -186,7 +204,7 @@
     cursor: pointer;
   }
   #resumeList .home-job-toggle:hover .home-chevron { color: var(--text); }
-  #resumeList .home-job-title { min-width: 0; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #resumeList .home-job-title { min-width: 0; max-width: 100%; font-weight: 600; overflow-wrap: anywhere; }
   #resumeList .home-job-meta { flex: none; color: var(--muted); font-size: 11px; white-space: nowrap; }
   #resumeList .home-open-job { flex: none; color: var(--accent); font-size: 11px; white-space: nowrap; }
   #resumeList .home-stage-bar { display: flex; gap: 3px; margin: 7px 0 2px; }
@@ -258,7 +276,10 @@
   #resumeList .home-badge.attempt-failed,
   #resumeList .home-badge.job-failed { color: var(--error); border-color: var(--error); }
   #resumeList .home-badge.job-running { color: var(--accent); border-color: var(--accent); }
-  #resumeList .home-badge.job-done { color: var(--ok); border-color: var(--ok); }
+  #resumeList .home-badge.job-done { color: var(--muted); border: 0; font-size: 12px; font-weight: 400; text-transform: capitalize; }
+  #resumeList .home-badge.job-done::before { content: '✓ '; }
+  #resumeList .home-job.completed:not(.open) .home-job-meta,
+  #resumeList .home-job.completed:not(.open) > .home-stage-bar { display: none; }
   #resumeList [hidden] { display: none; }
 
   #runningNowList { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
@@ -267,7 +288,7 @@
     align-items: center;
     gap: 10px;
     width: 100%;
-    padding: 8px 12px;
+    padding: 12px 16px;
     background: var(--panel);
     border: 1px solid var(--border);
     border-radius: 8px;
@@ -284,6 +305,16 @@
   #runningNowList .running-dot.idle { background: var(--muted); }
   #runningNowList .running-dot.error { background: var(--error); }
   #runningNowList .running-text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
-  #runningNowList .running-title { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  #runningNowList .running-meta { color: var(--muted); font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #runningNowList .running-title { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; overflow-wrap: anywhere; font-weight: 600; }
+  #runningNowList .running-meta { color: var(--muted); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #runningNowList .running-dot { display: inline-block; margin-right: 6px; }
   #runningNowList .running-rejoin { flex: none; color: var(--accent); font-size: 11px; white-space: nowrap; }
+  @media (hover: none), (pointer: coarse) {
+    #resumeList .home-row-actions summary { width: 44px; height: 44px; }
+    #resumeList .home-action-menu button { min-height: 44px; }
+  }
+  @media (max-width: 480px) {
+    #launcher { padding: 0 10px; margin: 20px auto; }
+    #launcher .cwd-row #cwdInput { flex-basis: 100%; }
+    #resumeList .home-day > .home-children { padding-left: 4px; }
+  }

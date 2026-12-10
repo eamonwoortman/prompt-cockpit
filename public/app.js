@@ -34,7 +34,7 @@ import { PERMISSION_MODES } from '/permissions.js';
 import { createProviderCatalog } from '/provider-catalog.js';
 import { createAgentLivenessTracker } from '/agent-liveness.js';
 import { groupHome } from '/home-list.js';
-import { renderHomeList } from '/home-view.js';
+import { appendSessionTitle, renderHomeList } from '/home-view.js';
 import { providerPickerKind, runningDot, folderLabel } from '/home-format.js';
 
 // Starts with the two providers understood by older servers. The launcher
@@ -58,6 +58,8 @@ const startClaudeEffortSelect = document.getElementById('startClaudeEffortSelect
 const browseBtn = document.getElementById('browseBtn');
 const recentFoldersSelect = document.getElementById('recentFoldersSelect');
 const resumeListEl = document.getElementById('resumeList');
+const homeSearch = document.getElementById('homeHistorySearch');
+const homeSearchStatus = document.getElementById('homeSearchStatus');
 const runningNowEl = document.getElementById('runningNow');
 const runningNowListEl = document.getElementById('runningNowList');
 const modeBtn = document.getElementById('modeBtn');
@@ -1885,6 +1887,19 @@ function selectedProvider() {
 }
 
 let resumableGen = 0;
+let homeHistory = null;
+
+function showHomeHistory() {
+  const query = homeSearch.value.trim();
+  homeSearchStatus.textContent = '';
+  if (!homeHistory) {
+    resumeListEl.replaceChildren();
+    return;
+  }
+  renderHomeList(resumeListEl, homeHistory.days, homeHistory.handlers, { query });
+  if (query && !resumeListEl.childElementCount) homeSearchStatus.textContent = 'No matching sessions.';
+}
+homeSearch.addEventListener('input', showHomeHistory);
 
 async function loadRunningNow(sessions, gen) {
   try {
@@ -1904,17 +1919,16 @@ async function loadRunningNow(sessions, gen) {
       dot.className = `running-dot ${runningDot(row.state)}`;
       const text = document.createElement('span');
       text.className = 'running-text';
-      const title = document.createElement('span');
-      title.className = 'running-title';
-      title.textContent = row.name || match?.title || match?.label || row.id;
       const meta = document.createElement('span');
       meta.className = 'running-meta';
       meta.textContent = `${folderLabel(row.cwd).name} · ${providerCatalog.label(row.provider)} · ${row.state}`;
-      text.append(title, meta);
+      meta.prepend(dot);
+      text.append(meta);
+      appendSessionTitle(text, 'running-title', match || { sessionId: row.id }, row.name);
       const rejoin = document.createElement('span');
       rejoin.className = 'running-rejoin';
       rejoin.textContent = 'Rejoin →';
-      btn.append(dot, text, rejoin);
+      btn.append(text, rejoin);
       btn.addEventListener('click', () => { location.href = `/?attach=${encodeURIComponent(row.id)}`; });
       li.append(btn);
       runningNowListEl.append(li);
@@ -1928,12 +1942,15 @@ async function loadRunningNow(sessions, gen) {
 
 async function loadResumable() {
   const provider = selectedProvider();
+  const gen = ++resumableGen;
+  if (homeHistory?.provider !== provider) {
+    homeHistory = null;
+    showHomeHistory();
+  }
   if (!provider) {
-    resumeListEl.innerHTML = '';
     runningNowEl.hidden = true;
     return;
   }
-  const gen = ++resumableGen;
   const res = await fetch(`/api/resumable?provider=${encodeURIComponent(provider)}`);
   if (gen !== resumableGen) return;
   if (!res.ok) {
@@ -1959,8 +1976,7 @@ async function loadResumable() {
     if (gen !== resumableGen) return;
   }
   loadRunningNow(sessions, gen);
-  renderHomeList(resumeListEl, groupHome(sessions, jobsById), {
-    provider,
+  const handlers = {
     onResume: (s) => startSession({ cwd: s.cwd, resume: s.sessionId, provider }),
     onRename: async (s) => {
       const next = prompt('Rename this session:', s.title || '');
@@ -1983,11 +1999,13 @@ async function loadResumable() {
       provider,
       assistantLabel: providerCatalog.label(provider),
     }),
-  });
+  };
+  homeHistory = { provider, days: groupHome(sessions, jobsById), handlers };
+  showHomeHistory();
 }
 
 const CLAUDE_START_MODELS = [
-  { value: '', label: 'Default model' },
+  { value: '', label: 'Default (Sonnet)' },
   // Marked default (same convention as THINKING_BUDGET_PRESETS/
   // CLAUDE_EFFORT_OPTIONS below): Sonnet is what the CLI actually resolves
   // '' to today, not just "a reasonable pick".
@@ -2025,6 +2043,12 @@ function launchModels(provider) {
   return [{ value: '', label: 'Default model' }];
 }
 
+function updateStartNameSummary() {
+  const name = startNameInput.value.trim();
+  document.getElementById('startNameSummary').textContent = name ? ' · ' + name : '';
+}
+startNameInput.addEventListener('input', updateStartNameSummary);
+
 function fillStartModels() {
   const list = launchModels(selectedProvider());
   startModelSelect.innerHTML = '';
@@ -2060,18 +2084,11 @@ function fillStartEffort() {
     ? `${providerCatalog.label(provider)} reasoning effort for this session.`
     : "Claude's thinking budget for this session - tokens it can spend reasoning before answering. Default lets the model decide (adaptive thinking on Opus 5/Sonnet 5/Fable 5); Off explicitly disables it.";
   startEffortSelect.innerHTML = '';
-  // GROK_EFFORT_OPTIONS has no '' entry (Grok's spawn-time effort flag is
-  // always a concrete value, unlike Claude's optional one), so this override
-  // only ever fires for Claude. THINKING_BUDGET_PRESETS' '' label ("Default
-  // *") reads fine in the Settings modal, which has an adjacent "Thinking
-  // budget" span to disambiguate it - but this launcher row has no such
-  // label, and sits right next to startClaudeEffortSelect's own bare
-  // "Default" option, so a plain "Default" here read as ambiguous between
-  // the two dials. Spelled out here only, not in the shared preset list.
+  document.getElementById('startEffortLabel').textContent = claude ? 'Thinking budget' : 'Effort';
   for (const item of list) {
     const opt = document.createElement('option');
     opt.value = item.value;
-    opt.textContent = (claude && item.value === '') ? 'Default Thinking *' : item.label;
+    opt.textContent = (claude && item.value === '') ? 'Model default' : item.label;
     startEffortSelect.append(opt);
   }
   // Claude's dedicated effort dial - a real, separate SDK option (not the
@@ -2084,7 +2101,7 @@ function fillStartEffort() {
     for (const opt of CLAUDE_EFFORT_OPTIONS) {
       const option = document.createElement('option');
       option.value = opt.value;
-      option.textContent = opt.value === '' ? 'Default effort' : opt.label;
+      option.textContent = opt.value === '' ? 'Default (High)' : opt.label;
       startClaudeEffortSelect.append(option);
     }
   }

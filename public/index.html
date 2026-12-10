@@ -61,6 +61,7 @@
           <option value="">🕘</option>
         </select>
         <button type="button" id="browseBtn" class="btn" title="Browse for a project folder">Browse</button>
+        <button type="submit" id="startBtn" class="btn btn-primary" title="Start a new session">Start →</button>
       </div>
       <div class="start-row">
         <div id="startProviderToggle" class="provider-toggle" role="radiogroup" aria-label="Provider" hidden></div>
@@ -69,33 +70,34 @@
           <option value="claude">Claude</option>
           <option value="grok">Grok</option>
         </select>
-        <label class="visually-hidden" for="startModelSelect">Model</label>
-        <select id="startModelSelect">
-          <option value="">Default model</option>
-          <option value="sonnet">Sonnet</option>
-          <option value="opus">Opus</option>
-          <option value="haiku">Haiku</option>
-        </select>
-        <label class="visually-hidden" for="startClaudeEffortSelect">Claude reasoning effort</label>
-        <select id="startClaudeEffortSelect" title="Claude's reasoning effort for this session" hidden></select>
-        <label class="visually-hidden" for="startEffortSelect">Reasoning effort</label>
-        <select id="startEffortSelect" title="Reasoning effort for this session"></select>
-        <button type="submit" id="startBtn" class="btn btn-primary" title="Start a new session">Start ▸</button>
+        <label class="start-setting">Model
+          <select id="startModelSelect"><option value="">Default model</option></select>
+        </label>
+        <label class="start-setting">Effort
+          <select id="startClaudeEffortSelect" title="Claude's reasoning effort for this session" hidden></select>
+        </label>
+        <label class="start-setting"><span id="startEffortLabel">Thinking budget</span>
+          <select id="startEffortSelect" hidden></select>
+        </label>
       </div>
-      <details id="startNameDetails">
-        <summary>Session name</summary>
+      <details class="start-options">
+        <summary>Session name<span id="startNameSummary"></span></summary>
         <label class="visually-hidden" for="startNameInput">Session name</label>
-        <input id="startNameInput" type="text" placeholder="Name (e.g. Claude)" title="Lets another session /ask this one by name" />
+        <input id="startNameInput" type="text" placeholder="Session name (optional)" title="Lets another session /ask this one by name" />
       </details>
     </form>
 
     <section id="runningNow" hidden>
-      <h2>Running now</h2>
+      <h2>Open sessions</h2>
       <ul id="runningNowList"></ul>
     </section>
 
-    <h2>Click to resume</h2>
+    <div class="home-history-heading">
+      <h2>Session history</h2>
+      <input type="search" id="homeHistorySearch" aria-label="Search session history" aria-controls="resumeList" placeholder="Search history…" />
+    </div>
     <ul id="resumeList"></ul>
+    <p id="homeSearchStatus" role="status"></p>
   </div>
 
   <div id="loadHistoryBar" class="session-chrome" hidden>
