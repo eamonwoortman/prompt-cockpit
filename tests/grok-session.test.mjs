@@ -18,7 +18,7 @@ function flush() {
   return new Promise((resolve) => setImmediate(resolve));
 }
 
-function fakeConnect({ failInit = false, sessionId = 'grok-sess-1', hangPrompt = null, promptResult = { stopReason: 'end_turn' } } = {}) {
+function fakeConnect({ failInit = false, sessionId = 'grok-sess-1', hangPrompt = null, promptResult = { stopReason: 'end_turn' }, billingResult = null } = {}) {
   const proc = new EventEmitter();
   const requests = [];
   const permissionHandler = { fn: null };
@@ -45,6 +45,7 @@ function fakeConnect({ failInit = false, sessionId = 'grok-sess-1', hangPrompt =
         };
       }
       if (method === 'session/prompt') return promptResult;
+      if (method === '_x.ai/billing') return billingResult;
       if (method === '_x.ai/rewind/points') return { rewind_points: [{ prompt_index: 0 }, { prompt_index: 2 }] };
       if (method === '_x.ai/rewind/execute') return { success: true, target_prompt_index: params.target_prompt_index };
       if (method === 'session/set_model' || method === '_x.ai/session/set_model') return { modelId: params.modelId };
@@ -96,6 +97,23 @@ function startFake(overrides = {}, connectOpts = {}) {
   return { session, messages, states, errors, approvals, fake };
 }
 
+test('query.grokRateLimits reads the weekly pool and does not invent a 5-hour window', async () => {
+  const billingResult = {
+    config: {
+      creditUsagePercent: 1,
+      currentPeriod: { type: 'USAGE_PERIOD_TYPE_WEEKLY', end: '2026-11-28T23:08:31.604947+00:00' },
+    },
+    subscription_tier: 'SuperGrok',
+  };
+  const { session, fake } = startFake({}, { billingResult });
+  const limits = await session.query.grokRateLimits();
+  assert.equal(fake.requests.some((request) => request.method === '_x.ai/billing'), true);
+  assert.deepEqual(limits, {
+    seven_day: { utilization: 1, resets_at: Date.parse('2026-11-28T23:08:31.604947+00:00') },
+  });
+  assert.equal(Object.hasOwn(limits, 'five_hour'), false);
+});
+
 test('startGrokSession inits, creates a session, and emits system/init', async () => {
   const { messages, states, errors, fake } = startFake();
   await flush();
@@ -107,6 +125,35 @@ test('startGrokSession inits, creates a session, and emits system/init', async (
   const init = messages.find((m) => m.type === 'system' && m.subtype === 'init');
   assert.ok(init);
   assert.equal(init.session_id, 'grok-sess-1');
+});
+
+test('cockpitMcp adds the cockpit HTTP server to session/new; absent keeps []', async () => {
+  const withMcp = startFake({ cockpitMcp: { url: 'http://127.0.0.1:4317/mcp/abc', token: 'tok' } });
+  await flush();
+  await flush();
+  const created = withMcp.fake.requests.find((r) => r.method === 'session/new');
+  assert.deepEqual(created.params.mcpServers, [
+    {
+      type: 'http',
+      name: 'cockpit',
+      url: 'http://127.0.0.1:4317/mcp/abc',
+      headers: [{ name: 'Authorization', value: 'Bearer tok' }],
+    },
+  ]);
+
+  const without = startFake();
+  await flush();
+  await flush();
+  assert.deepEqual(without.fake.requests.find((r) => r.method === 'session/new').params.mcpServers, []);
+});
+
+test('cockpitMcp is also passed on session/load (resume)', async () => {
+  const { fake } = startFake({ resume: 'old-sess', cockpitMcp: { url: 'http://x/mcp/1', token: 't' } });
+  await flush();
+  await flush();
+  const loaded = fake.requests.find((r) => r.method === 'session/load');
+  assert.equal(loaded.params.mcpServers[0].name, 'cockpit');
+  assert.equal(loaded.params.mcpServers[0].headers[0].value, 'Bearer t');
 });
 
 test('pushInput echoes the user turn and sends session/prompt', async () => {
@@ -320,6 +367,57 @@ test('forceIdle skips a prompt that was still queued on promptTail', async () =>
   assert.equal(prompts[0].params.prompt[0].text, 'first');
 });
 
+// 2026-09-02 review, finding #4: listQueue() used to be hardcoded [],
+// hiding a real turn still waiting behind an in-flight one instead of
+// reporting it like session.js's/codex-session.js's own listQueue do.
+test('listQueue reports a prompt still waiting behind an in-flight one, not just []', async () => {
+  const hangPrompt = {};
+  const { session } = startFake({}, { hangPrompt });
+  await flush();
+  await flush();
+  session.pushInput('first');
+  await flush();
+  await flush();
+  assert.deepEqual(session.listQueue(), [], 'first is the one actually running now, not queued');
+  const secondId = session.pushInput('second');
+  await flush();
+  await flush();
+  assert.deepEqual(session.listQueue(), [{ id: secondId, text: 'second' }]);
+  hangPrompt.resolve();
+  await flush();
+  await flush();
+});
+
+// 2026-09-02 review, finding #4: interrupt() (the Stop button) used to only
+// cancel the in-flight turn, leaving anything already chained on
+// promptTail (a burst of messages sent before the first one even started)
+// to fire on its own once the cancelled turn's own request settled -
+// "Stop" did not actually stop everything. It now drains the same way
+// forceIdle already did.
+test('interrupt (Stop) drains a prompt still queued on promptTail, matching forceIdle', async () => {
+  const hangPrompt = {};
+  const { session, fake, states } = startFake({}, { hangPrompt });
+  await flush();
+  await flush();
+  session.pushInput('first');
+  await flush();
+  await flush();
+  session.pushInput('second');
+  await flush();
+  await flush();
+
+  await session.interrupt();
+  assert.equal(states[states.length - 1], 'idle');
+  assert.deepEqual(session.listQueue(), [], 'interrupt must drain anything still queued, not just cancel what is running');
+
+  hangPrompt.resolve({ stopReason: 'cancelled' });
+  await flush();
+  await flush();
+  const prompts = fake.requests.filter((r) => r.method === 'session/prompt');
+  assert.equal(prompts.length, 1, 'the still-queued second prompt must never be sent after interrupt');
+  assert.equal(prompts[0].params.prompt[0].text, 'first');
+});
+
 test('a new pushInput while a prompt is in flight cancels the current turn', async () => {
   const hangPrompt = {};
   const { session, fake } = startFake({}, { hangPrompt });
@@ -377,6 +475,23 @@ test('bypassPermissions auto-allows without asking the client', async () => {
   });
   assert.equal(approvals.length, 0);
   assert.equal(result.outcome.optionId, 'allow-once');
+});
+
+test('auto mode survives initialization and allows tools without asking the client', async () => {
+  const { session, messages, approvals, fake } = startFake({ permissionMode: 'auto' });
+  await flush();
+  await flush();
+  assert.equal(session.getMode(), 'auto');
+  assert.equal(messages.find((msg) => msg.subtype === 'init').permissionMode, 'auto');
+  for (const kind of ['edit', 'execute']) {
+    const result = await fake.permissionHandler.fn({
+      toolCall: { toolCallId: kind, kind },
+      options: [{ optionId: 'allow-once', kind: 'allow_once' }],
+    });
+    assert.equal(result.outcome.optionId, 'allow-once');
+  }
+  assert.equal(approvals.length, 0);
+  session.close();
 });
 
 test('acceptEdits auto-allows edits only; bash is asked', async () => {

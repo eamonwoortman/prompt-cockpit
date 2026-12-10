@@ -9,15 +9,57 @@ import { listGrokSessions } from './grok-launcher.js';
 import { fetchSessionHistory } from './session-history.js';
 import { fetchGrokSessionHistory } from './grok-history.js';
 import { isGrokAvailable } from './grok-cli.js';
+import { listCodexModels } from './codex-models.js';
+import { listClaudeModels } from './claude-models.js';
+import { fetchClaudeRateLimits, claudeAccountUsageKey, readClaudeAccountLimits } from './claude-rate-limits.js';
+import { fetchCodexRateLimits, codexAccountUsageKey } from './codex-rate-limits.js';
+import { fetchGrokRateLimits, grokAccountUsageKey } from './grok-rate-limits.js';
 import { startCodexSession } from './codex-session.js';
 import { listCodexSessions, fetchCodexSessionHistory } from './codex-history.js';
 import { isCodexAvailable } from './codex-app-server.js';
 import { forkConversation, rewindFiles as rewindFilesSdk, resolveTurnUuid } from './rewind.js';
 import { resolveGrokPromptIndex } from './grok-rewind.js';
+import path from 'node:path';
+import { safeListClaudeSubscriptions, resolveClaudeSubscription } from './claude-subscriptions.js';
 
 export const CLAUDE_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
 export const GROK_EFFORTS = ['low', 'medium', 'high', 'xhigh'];
 export const CODEX_EFFORTS = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
+
+// Static launch-time catalogs - what the launcher's model/effort
+// dropdowns show before a session exists. Codex and Claude both discover
+// their models dynamically (see listClaudeModels/listCodexModels); Grok is
+// the only provider still on a hand-maintained list here. This is the one
+// place a new static model or effort tier gets added; providerDetails()
+// below is the one place it rides to the browser.
+const GROK_START_MODELS = [
+  { value: '', label: 'Default model' },
+  { value: 'grok-4.5', label: 'Grok 4.5' },
+  { value: 'grok-build', label: 'Grok Build' },
+  { value: 'grok-4.6', label: 'Grok 4.6' },
+  { value: 'grok-4.7', label: 'Grok 4.7' },
+];
+
+const GROK_EFFORT_OPTIONS = [
+  { value: 'low', label: 'Low' },
+  { value: 'medium', label: 'Medium' },
+  { value: 'high', label: 'High' },
+  { value: 'xhigh', label: 'Extra high' },
+];
+// Claude's effort ladder (Agent SDK's EffortLevel) is one level wider
+// than Grok's ('max') and needs a blank "Default" option since effort
+// is optional for Claude (unset = Claude Code picks), unlike Grok's
+// always-concrete spawn-time flag. No tier is starred: Claude Code's
+// default varies per model (medium on Opus 5.5 / Sonnet 5.5 / Haiku 5.5,
+// xhigh on Opus 4.7, high elsewhere) and user settings can override it.
+const CLAUDE_EFFORT_OPTIONS = [
+  { value: '', label: 'Default (model decides)' },
+  { value: 'low', label: 'Low' },
+  { value: 'medium', label: 'Medium' },
+  { value: 'high', label: 'High' },
+  { value: 'xhigh', label: 'Extra high' },
+  { value: 'max', label: 'Max' },
+];
 
 const PROVIDERS = Object.freeze({
   claude: Object.freeze({
@@ -25,22 +67,28 @@ const PROVIDERS = Object.freeze({
     label: 'Claude',
     isAvailable: async () => true,
     startSession: startSession,
-    listResumableSessions,
+    listSubscriptions: safeListClaudeSubscriptions,
+    resolveSubscription: resolveClaudeSubscription,
+    listResumableSessions: ({ subscription } = {}) => listResumableSessions(path.join(resolveClaudeSubscription(subscription).configDir, 'projects')),
     fetchHistory: fetchSessionHistory,
     efforts: CLAUDE_EFFORTS,
-    // Moved out of session-registry.js's rewind() (formerly an
-    // if (provider === 'grok') {...} else {...this...} branch) so a third
-    // conversation-fork-capable provider doesn't fall through to Claude's
-    // implementation by default the way Codex almost did.
+    listModels: listClaudeModels,
+    accountLimits: fetchClaudeRateLimits,
+    accountLimitsKey: claudeAccountUsageKey,
+    readAccountLimits: readClaudeAccountLimits,
+    supportsLiveAccountLimits: (query) => typeof query?.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET === 'function',
+    effortOptions: CLAUDE_EFFORT_OPTIONS,
+    // Rewind lives on the descriptor so a new provider cannot silently fall
+    // through to Claude's fork implementation.
     rewind: async (row, turnIndex, { dryRun } = {}) => {
-      const userMessageId = await resolveTurnUuid(row.providerSessionId, row.cwd, turnIndex);
+      const userMessageId = await resolveTurnUuid(row.providerSessionId, row.cwd, turnIndex, row.subscription);
       let filesResult = null;
       if (row.hasFileCheckpointing) {
         filesResult = await rewindFilesSdk(row.handle.query, userMessageId, { dryRun });
       }
       let fork = null;
       if (!dryRun) {
-        fork = await forkConversation(row.providerSessionId, userMessageId);
+        fork = await forkConversation(row.providerSessionId, userMessageId, row.cwd, row.subscription);
       }
       return { filesResult, forkedSessionId: fork ? fork.sessionId : null };
     },
@@ -53,6 +101,7 @@ const PROVIDERS = Object.freeze({
       pluginToggleViaHandle: false,
       pluginToggleViaFile: true,
       conversationFork: true,
+      rewindIncludesSelectedTurn: false,
       projectPersistentApprovals: true,
     }),
   }),
@@ -62,8 +111,14 @@ const PROVIDERS = Object.freeze({
     isAvailable: isGrokAvailable,
     startSession: startGrokSession,
     listResumableSessions: listGrokSessions,
-    fetchHistory: fetchGrokSessionHistory,
+    fetchHistory: (id, cwd) => fetchGrokSessionHistory(id, cwd),
     efforts: GROK_EFFORTS,
+    models: GROK_START_MODELS,
+    effortOptions: GROK_EFFORT_OPTIONS,
+    accountLimits: fetchGrokRateLimits,
+    accountLimitsKey: grokAccountUsageKey,
+    readAccountLimits: (query) => query.grokRateLimits(),
+    supportsLiveAccountLimits: (query) => typeof query?.grokRateLimits === 'function',
     rewind: async (row, turnIndex, { dryRun } = {}) => {
       const points = await row.handle.listRewindPoints();
       const promptIndex = resolveGrokPromptIndex(points, turnIndex);
@@ -88,6 +143,7 @@ const PROVIDERS = Object.freeze({
       pluginToggleViaHandle: true,
       pluginToggleViaFile: false,
       conversationFork: true,
+      rewindIncludesSelectedTurn: false,
       // Grok's ACP permission responses have no scope concept beyond the
       // single decision for this request (grok-session.js's resolveApproval
       // ignores decision.alwaysAllow entirely) - "always in this project"
@@ -101,50 +157,48 @@ const PROVIDERS = Object.freeze({
     isAvailable: isCodexAvailable,
     startSession: startCodexSession,
     listResumableSessions: listCodexSessions,
-    fetchHistory: fetchCodexSessionHistory,
+    fetchHistory: (id, cwd) => fetchCodexSessionHistory(id, cwd),
     efforts: CODEX_EFFORTS,
-    // CODEX_EFFORTS above is the advertised superset (what the launcher
-    // shows before a session/model is chosen) - not every model supports
-    // every value in it (some don't support 'none'/'minimal', others don't
-    // support 'ultra'). Once a live session exists, routes/session-actions.js's
-    // effort route calls this instead of trusting the static list, so a
-    // choice the current model can't actually honor is rejected immediately
-    // rather than accepted here and only failing when the next turn starts.
-    // Best-effort: falls back to the static list if the live model catalog
-    // can't be fetched (app-server hiccup, unknown model) rather than
-    // blocking every effort change on it.
+    listModels: () => listCodexModels(),
+    accountLimits: fetchCodexRateLimits,
+    accountLimitsKey: codexAccountUsageKey,
+    readAccountLimits: (query) => query.codexRateLimits(),
+    supportsLiveAccountLimits: (query) => typeof query?.codexRateLimits === 'function',
+    rewind: (row, turnIndex, options) => row.handle.rewindConversation(turnIndex, options),
+    // CODEX_EFFORTS is the advertised superset - not every model supports
+    // every value. session-actions.js's effort route calls this to
+    // validate against the live model rather than trusting the static
+    // list: no supportedEfforts on the model means trust the superset;
+    // a catalog fetch failure returns null so the caller 503s instead.
     resolveEfforts: async (row) => {
+      let models;
       try {
-        const models = await row.handle.query.supportedModels();
-        const entry = row.model
-          ? models.find((m) => m.value === row.model || m.resolvedModel === row.model)
-          : models[0];
-        if (entry?.supportedEfforts?.length) return entry.supportedEfforts;
+        models = await row.handle.query.supportedModels();
       } catch {
-        // fall through to the static list below
+        return null;
       }
-      return CODEX_EFFORTS;
+      const entry = row.model
+        ? models.find((m) => m.value === row.model || m.resolvedModel === row.model)
+        : models.find((m) => m.isDefault) || models[0];
+      return entry?.supportedEfforts?.length ? entry.supportedEfforts : CODEX_EFFORTS;
     },
     capabilities: Object.freeze({
       fileRewind: false,
       thinkingBudget: false,
       effort: true,
-      autoContinue: false,
-      mcpToggle: false,
-      pluginToggleViaHandle: false,
-      // Codex has no plugin concept at all (query.reloadPlugins() is a
-      // stub returning an empty list) - distinct from pluginToggleViaHandle
-      // being false, which used to mean "assume Claude's file-based
-      // fallback" and would otherwise route a Codex plugin toggle into
-      // .claude/settings.local.json, a store that isn't Codex's.
+      autoContinue: true,
+      mcpToggle: true,
+      pluginToggleViaHandle: true,
+      // Codex's app-server owns both MCP/plugin configuration. These are
+      // handle-backed controls, not Claude's settings.local.json fallback.
       pluginToggleViaFile: false,
-      conversationFork: false,
-      // Per the app-server's documented approval-decision shapes (accept/
-      // acceptForSession/decline/cancel), there is no project-level grant -
-      // only turn-scoped (default) or session-scoped. codex-session.js's
-      // resolveApproval already only ever produces 'acceptForSession';
-      // this capability is what stops the UI from offering "always in this
-      // project" as if it would be honored.
+      conversationFork: true,
+      rewindIncludesSelectedTurn: true,
+      // Per the app-server's approval-decision shapes (accept/
+      // acceptForSession/decline/cancel), there's no project-level grant -
+      // only turn-scoped or session-scoped. codex-session.js's resolveApproval
+      // only ever produces 'acceptForSession'; this capability stops the UI
+      // from offering "always in this project" as if it would be honored.
       projectPersistentApprovals: false,
     }),
   }),
@@ -170,6 +224,12 @@ export function getProvider(id) {
   return parseProvider(id);
 }
 
+export function resolveProviderSubscription(provider, subscription) {
+  if (provider.resolveSubscription) return provider.resolveSubscription(subscription);
+  if (subscription != null) throw new Error(`${provider.label} does not support subscription selection`);
+  return null;
+}
+
 export function listProviders() {
   return Object.values(PROVIDERS);
 }
@@ -182,6 +242,16 @@ export function providerDetails(provider) {
     capabilities: { ...descriptor.capabilities },
     launch: {
       efforts: [...descriptor.efforts],
+      ...(descriptor.listSubscriptions ? (({ subscriptions, error }) => ({ subscriptions, ...(error ? { subscriptionsError: error } : {}) }))(descriptor.listSubscriptions()) : {}),
+      ...(descriptor.listModels ? { dynamicModels: true } : {}),
+      ...(descriptor.accountLimits ? { accountLimits: true } : {}),
+      // Static launch-time catalogs are omitted entirely for a provider
+      // that doesn't define one (e.g. Codex today) rather than serialized
+      // as an empty array, so the client's generic fallback
+      // (provider-catalog.js/app.js) can tell "no static catalog" apart
+      // from "catalog is empty".
+      ...(descriptor.models ? { models: descriptor.models.map((m) => ({ ...m })) } : {}),
+      ...(descriptor.effortOptions ? { effortOptions: descriptor.effortOptions.map((o) => ({ ...o })) } : {}),
     },
   };
 }

@@ -4,10 +4,15 @@
 // Cross-session delegation/handshake tests live in tests/delegation.test.mjs
 // now (mirrors the src/delegation.js split) - fakeWs/fakeStartSession are
 // shared with that file via test-helpers.mjs rather than duplicated.
-import { test } from 'node:test';
+import { test, mock } from 'node:test';
 import assert from 'node:assert/strict';
 import * as registry from '../src/session-registry.js';
-import { fakeWs, fakeStartSession } from './test-helpers.mjs';
+import { codexNotificationToMessages } from '../src/codex-messages.js';
+import { fakeWs, fakeStartSession, pendingTurnCount, frontDelegationTag } from './test-helpers.mjs';
+import { useTestSubscriptionSettings } from './helpers/subscription-settings.mjs';
+import { getProvider } from '../src/provider-registry.js';
+
+useTestSubscriptionSettings([{ id: 'gmail', label: 'Gmail', configDir: '~/.claudegmail' }]);
 
 test('createSession issues a token that checkToken accepts, and only that token', () => {
   registry._reset();
@@ -15,6 +20,39 @@ test('createSession issues a token that checkToken accepts, and only that token'
   assert.equal(registry.checkToken(row.id, row.token), true);
   assert.equal(registry.checkToken(row.id, 'wrong-token'), false);
   assert.equal(registry.checkToken('unknown-id', row.token), false);
+});
+
+test('resetSession creates a fresh row with the old live model, effort, thinking, and mode', () => {
+  registry._reset();
+  const oldImpl = fakeStartSession();
+  const old = registry.createSession({
+    cwd: '/tmp',
+    provider: 'claude',
+    subscription: 'gmail',
+    model: 'claude-sonnet-5',
+    effort: 'xhigh',
+    permissionMode: 'plan',
+    maxThinkingTokens: 10000,
+    thinkingDisplay: 'summarized',
+    autoContinue: true,
+    startSessionImpl: oldImpl,
+  });
+  const replacementImpl = fakeStartSession();
+  const replacement = registry.resetSession(old.id, { startSessionImpl: replacementImpl });
+
+  assert.notEqual(replacement.id, old.id);
+  assert.equal(replacement.model, 'claude-sonnet-5');
+  assert.equal(replacement.effort, 'xhigh');
+  assert.equal(replacement.maxThinkingTokens, 10000);
+  assert.equal(replacement.thinkingDisplay, 'summarized');
+  assert.equal(replacement.autoContinue, true);
+  assert.equal(replacement.mode, 'plan');
+  assert.equal(replacement.subscription, 'gmail');
+  assert.equal(replacementImpl.lastOpts.subscription, 'gmail');
+  assert.equal(registry.toSummary(replacement).subscriptionLabel, 'Gmail');
+  assert.equal(replacementImpl.lastOpts.model, 'claude-sonnet-5');
+  assert.equal(replacementImpl.lastOpts.effort, 'xhigh');
+  assert.equal(replacementImpl.lastOpts.maxThinkingTokens, 10000);
 });
 
 test('attachClient sends hello then replays buffered messages', () => {
@@ -51,15 +89,32 @@ test('notifyClients sends to attached clients and refuses non-cockpit frames', (
   assert.equal(ws.sent.length, 1);
 });
 
-test('providerSessionId tracks message.session_id and preserves the legacy alias', () => {
+test('providerSessionId tracks message.session_id; toSummary derives the legacy claudeSessionId alias from it for a Claude row', () => {
   registry._reset();
   const startSessionImpl = fakeStartSession();
   const row = registry.createSession({ cwd: '/tmp', startSessionImpl });
   startSessionImpl.emitMessage({ type: 'system', subtype: 'init', session_id: 'sess-1' });
   assert.equal(registry.get(row.id).providerSessionId, 'sess-1');
-  assert.equal(registry.get(row.id).claudeSessionId, 'sess-1');
   assert.equal(registry.toSummary(row).providerSessionId, 'sess-1');
   assert.equal(registry.toSummary(row).claudeSessionId, 'sess-1');
+});
+
+test('toSummary derives claudeSessionId as null for a non-Claude row - it never held that provider\'s own id', () => {
+  registry._reset();
+  const startSessionImpl = fakeStartSession();
+  const row = registry.createSession({ cwd: '/tmp', provider: 'grok', startSessionImpl });
+  startSessionImpl.emitMessage({ type: 'system', subtype: 'init', session_id: 'grok-sess-1' });
+  assert.equal(registry.toSummary(row).providerSessionId, 'grok-sess-1');
+  assert.equal(registry.toSummary(row).claudeSessionId, null);
+});
+
+test('Codex system/init propagates the resolved model onto the session summary', () => {
+  registry._reset();
+  const startSessionImpl = fakeStartSession();
+  const row = registry.createSession({ cwd: '/tmp', provider: 'codex', resume: 'codex-thread', startSessionImpl });
+  startSessionImpl.emitMessage({ type: 'system', subtype: 'init', session_id: 'codex-thread', model: 'gpt-5.3-codex' });
+  assert.equal(registry.get(row.id).model, 'gpt-5.3-codex');
+  assert.equal(registry.toSummary(row).model, 'gpt-5.3-codex');
 });
 
 test('an assistant message with usage broadcasts cockpit:usage with running cost/token totals', () => {
@@ -80,6 +135,232 @@ test('an assistant message with usage broadcasts cockpit:usage with running cost
   assert.equal(last.usage.inputTokens, 1000);
   assert.equal(last.usage.outputTokens, 500);
   assert.ok(last.usage.costUsd > 0);
+});
+
+test('Codex cumulative token updates add only the new total delta and price cached input once', (t) => {
+  registry._reset();
+  const startSessionImpl = fakeStartSession();
+  const row = registry.createSession({ cwd: '/tmp', provider: 'codex', startSessionImpl });
+  const ws = fakeWs();
+  registry.attachClient(row.id, ws);
+
+  // scheduleUsageBroadcast (session-registry.js) throttles/coalesces
+  // cockpit:usage broadcasts that land within its window - fake the clock so
+  // this test's two updates still land as two distinct broadcasts.
+  mock.timers.enable({ apis: ['Date', 'setTimeout'] });
+  t.after(() => mock.timers.reset());
+
+  const notification = (last, total) => codexNotificationToMessages('thread/tokenUsage/updated', {
+    threadId: 'codex-thread', turnId: `turn-${total.totalTokens}`,
+    tokenUsage: { last, total },
+  }, 'codex-thread', { model: 'gpt-5.3-codex' })[0];
+  startSessionImpl.emitMessage(notification(
+    { inputTokens: 1000, cachedInputTokens: 400, outputTokens: 100, reasoningOutputTokens: 20, totalTokens: 1100 },
+    { inputTokens: 1000, cachedInputTokens: 400, outputTokens: 100, reasoningOutputTokens: 20, totalTokens: 1100 },
+  ));
+  mock.timers.tick(150);
+  startSessionImpl.emitMessage(notification(
+    { inputTokens: 500, cachedInputTokens: 200, outputTokens: 80, reasoningOutputTokens: 10, totalTokens: 580 },
+    { inputTokens: 1500, cachedInputTokens: 600, outputTokens: 180, reasoningOutputTokens: 30, totalTokens: 1680 },
+  ));
+
+  const usage = ws.sent.filter((message) => message.type === 'cockpit:usage').at(-1).usage;
+  assert.equal(usage.inputTokens, 900);
+  assert.equal(usage.outputTokens, 180);
+  assert.equal(usage.cacheReadTokens, 600);
+  // 900 uncached * $1.75/M + 600 cached * $0.175/M + 180 output * $14/M.
+  assert.equal(usage.costUsd, 0.001575 + 0.000105 + 0.00252);
+});
+
+test('resumed Codex sessions baseline the thread lifetime total before counting new usage', (t) => {
+  registry._reset();
+  const startSessionImpl = fakeStartSession();
+  const row = registry.createSession({
+    cwd: '/tmp', provider: 'codex', resume: 'codex-thread', history: [], startSessionImpl,
+  });
+  const ws = fakeWs();
+  registry.attachClient(row.id, ws);
+
+  // Same throttle-bypass as the test above - see its comment.
+  mock.timers.enable({ apis: ['Date', 'setTimeout'] });
+  t.after(() => mock.timers.reset());
+
+  const notification = (last, total) => codexNotificationToMessages('thread/tokenUsage/updated', {
+    threadId: 'codex-thread', turnId: `turn-${total.totalTokens}`,
+    tokenUsage: { last, total },
+  }, 'codex-thread', { model: 'gpt-5.3-codex' })[0];
+  startSessionImpl.emitMessage(notification(
+    { inputTokens: 600, outputTokens: 100, totalTokens: 700 },
+    { inputTokens: 600, outputTokens: 100, totalTokens: 700 },
+  ));
+  assert.equal(ws.sent.filter((message) => message.type === 'cockpit:usage').at(-1).usage.inputTokens, 0);
+
+  mock.timers.tick(150);
+  startSessionImpl.emitMessage(notification(
+    { inputTokens: 200, outputTokens: 40, totalTokens: 240 },
+    { inputTokens: 800, outputTokens: 140, totalTokens: 940 },
+  ));
+  const usage = ws.sent.filter((message) => message.type === 'cockpit:usage').at(-1).usage;
+  assert.equal(usage.inputTokens, 200);
+  assert.equal(usage.outputTokens, 40);
+});
+
+test('scheduleUsageBroadcast coalesces rapid assistant-message usage updates into one immediate + one trailing broadcast', (t) => {
+  registry._reset();
+  const startSessionImpl = fakeStartSession();
+  const row = registry.createSession({ cwd: '/tmp', startSessionImpl });
+  const ws = fakeWs();
+  registry.attachClient(row.id, ws);
+
+  mock.timers.enable({ apis: ['Date', 'setTimeout'] });
+  t.after(() => mock.timers.reset());
+
+  // attachClient itself sends one cockpit:usage baseline snapshot on connect
+  // - excluded from the counts below, which only care about broadcasts
+  // triggered by the chunks emitted here.
+  const baselineCount = ws.sent.filter((m) => m.type === 'cockpit:usage').length;
+
+  const chunk = (outputTokens) => ({
+    type: 'assistant',
+    message: { model: 'claude-sonnet-5', usage: { input_tokens: 100, output_tokens: outputTokens } },
+  });
+
+  startSessionImpl.emitMessage(chunk(10));
+  // Five more chunks land inside the throttle window (session-registry.js's
+  // USAGE_BROADCAST_MIN_INTERVAL_MS) - real Grok/Claude token-streaming
+  // behavior, which is exactly what scheduleUsageBroadcast exists to
+  // collapse rather than firing a cockpit:usage per chunk.
+  for (let i = 1; i <= 5; i++) startSessionImpl.emitMessage(chunk(10 + i));
+
+  const usageBroadcastsBeforeFlush = ws.sent.filter((m) => m.type === 'cockpit:usage').length - baselineCount;
+  assert.equal(usageBroadcastsBeforeFlush, 1, 'only the leading-edge broadcast should have fired synchronously');
+
+  mock.timers.tick(150); // let the trailing flush's setTimeout fire
+
+  const usageBroadcasts = ws.sent.filter((m) => m.type === 'cockpit:usage').slice(baselineCount);
+  assert.equal(usageBroadcasts.length, 2, 'exactly one trailing flush, not one broadcast per coalesced chunk');
+  // The trailing flush must reflect the accumulated total through the LAST
+  // chunk, not an intermediate one dropped mid-window.
+  assert.equal(usageBroadcasts.at(-1).usage.outputTokens, 10 + 11 + 12 + 13 + 14 + 15);
+});
+
+test('Codex token usage updates populate the context meter from the latest context size', () => {
+  registry._reset();
+  const startSessionImpl = fakeStartSession();
+  const row = registry.createSession({ cwd: '/tmp', provider: 'codex', startSessionImpl });
+  const ws = fakeWs();
+  registry.attachClient(row.id, ws);
+
+  const [message] = codexNotificationToMessages('thread/tokenUsage/updated', {
+    threadId: 'codex-thread',
+    turnId: 'turn-1',
+    tokenUsage: {
+      last: { inputTokens: 100, cachedInputTokens: 10, outputTokens: 40, totalTokens: 140 },
+      total: { inputTokens: 100, cachedInputTokens: 10, outputTokens: 40, totalTokens: 140 },
+      modelContextWindow: 200000,
+    },
+  }, 'codex-thread', { model: 'gpt-5.3-codex' });
+  startSessionImpl.emitMessage(message);
+
+  const last = ws.sent.filter((entry) => entry.type === 'cockpit:usage').at(-1);
+  assert.equal(last.context.totalTokens, 140);
+  assert.equal(last.context.maxTokens, 200000);
+  assert.ok(Math.abs(last.context.percentage - 0.07) < 1e-12);
+  assert.equal(last.context.autoCompact.enabled, false);
+});
+
+test('a Grok turn fetches the weekly pool and broadcasts it without a 5-hour window', async () => {
+  registry._reset();
+  const startSessionImpl = fakeStartSession({
+    grokRateLimits: async () => ({
+      seven_day: { utilization: 1, resets_at: Date.parse('2026-11-28T23:08:31.604947+00:00') },
+    }),
+  });
+  const row = registry.createSession({ cwd: '/tmp', provider: 'grok', startSessionImpl });
+  const ws = fakeWs();
+  registry.attachClient(row.id, ws);
+
+  startSessionImpl.emitMessage({ type: 'result', num_turns: 1 });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+
+  const last = ws.sent.filter((message) => message.type === 'cockpit:usage').at(-1);
+  assert.equal(last.rateLimits.seven_day.utilization, 1);
+  assert.equal(Object.hasOwn(last.rateLimits, 'five_hour'), false);
+  assert.equal(startSessionImpl.grokRateLimitsCalls, 1);
+  assert.deepEqual(row.rateLimits, last.rateLimits);
+});
+
+test('a Codex turn fetches native account rate limits and broadcasts the shared stats shape', async () => {
+  registry._reset();
+  const startSessionImpl = fakeStartSession({
+    codexRateLimits: async () => ({
+      five_hour: { utilization: 14, resets_at: 1788796894000 },
+      seven_day: { utilization: 18, resets_at: 1789335920000 },
+    }),
+  });
+  const row = registry.createSession({ cwd: '/tmp', provider: 'codex', startSessionImpl });
+  const ws = fakeWs();
+  registry.attachClient(row.id, ws);
+
+  startSessionImpl.emitMessage({ type: 'result', num_turns: 1 });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+
+  const last = ws.sent.filter((message) => message.type === 'cockpit:usage').at(-1);
+  assert.equal(last.rateLimits.five_hour.utilization, 14);
+  assert.equal(last.rateLimits.seven_day.utilization, 18);
+  assert.equal(startSessionImpl.codexRateLimitsCalls, 1);
+});
+
+test('Codex auto-continue schedules when quota arrives after a rejected turn', async () => {
+  registry._reset();
+  let resolveLimits;
+  const limits = new Promise((resolve) => { resolveLimits = resolve; });
+  const impl = fakeStartSession({ codexRateLimits: () => limits });
+  const row = registry.createSession({ cwd: '/tmp', provider: 'codex', autoContinue: true, startSessionImpl: impl });
+  impl.emitMessage({ type: 'result', is_error: true, codex_error_info: 'usageLimitExceeded', error: 'limit' });
+  assert.equal(row.rateLimitHit.resetsAt, null);
+  assert.ok(row.autoContinueTimer, 'retry quota lookup while reset is unknown');
+  const reset = Date.now() + 3600_000;
+  resolveLimits({ five_hour: { utilization: 100, resets_at: reset } });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(row.rateLimitHit.resetsAt, reset + 60_000);
+  assert.ok(row.autoContinueTimer, 'resume timer is armed after quota arrives');
+  impl.emitMessage({ type: 'result', is_error: false });
+  assert.equal(row.autoContinueTimer, null, 'successful turn cancels the pending resume');
+  registry._reset();
+});
+
+test('a Codex rate-limit failure backs off the account, then a replacement handle can refresh it', async () => {
+  registry._reset();
+  const failing = fakeStartSession({
+    codexRateLimits: async () => { throw new Error('temporary app-server failure'); },
+  });
+  const first = registry.createSession({ cwd: '/tmp', provider: 'codex', startSessionImpl: failing });
+  registry.attachClient(first.id, fakeWs());
+  failing.emitMessage({ type: 'result', num_turns: 1 });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  failing.emitMessage({ type: 'result', num_turns: 1 });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(failing.codexRateLimitsCalls, 1, 'the failed query is backed off briefly');
+
+  const replacement = fakeStartSession({
+    codexRateLimits: async () => ({ five_hour: { utilization: 5, resets_at: 123 } }),
+  });
+  const second = registry.createSession({ cwd: '/tmp', provider: 'codex', startSessionImpl: replacement });
+  const ws = fakeWs();
+  registry.attachClient(second.id, ws);
+  replacement.emitMessage({ type: 'result', num_turns: 1 });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(replacement.codexRateLimitsCalls || 0, 0, 'new sessions share the account backoff');
+  const now = Date.now;
+  const future = now() + 60_001;
+  Date.now = () => future;
+  try {
+    replacement.emitMessage({ type: 'result', num_turns: 1 });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  } finally { Date.now = now; }
+  assert.equal(replacement.codexRateLimitsCalls, 1, 'a replacement handle retries after the account backoff');
+  assert.equal(ws.sent.filter((message) => message.type === 'cockpit:usage').at(-1).rateLimits.five_hour.utilization, 5);
 });
 
 test('attachClient sends a zeroed cockpit:usage snapshot even before any assistant message arrives', () => {
@@ -115,13 +396,61 @@ test('a finished turn fetches plan rate limits via the experimental usage API an
   assert.equal(startSessionImpl.usageExperimentalCalls, 1);
 });
 
-// This one must run after the success case above and not be followed by
-// another test relying on a fresh rate-limits fetch - the "broken" flag it
-// trips is process-wide (module-level in session-registry.js, not reset by
-// registry._reset()), same as the real thing: the experimental method
-// either exists on this SDK build or it doesn't, so one failure means every
-// session's calls fail identically for the rest of this process's life.
-test('a rejected rate-limits call is flagged broken permanently, and does not affect cost/token tracking', async () => {
+for (const provider of ['claude', 'codex']) {
+  test(`${provider} sessions share account quotas and completed turns respect the 60-second cache`, async (t) => {
+    registry._reset();
+    let reads = 0;
+    const limits = () => ({ five_hour: { utilization: 40 + ++reads } });
+    const makeSession = () => fakeStartSession(provider === 'claude'
+      ? { usageExperimental: async () => ({ rate_limits_available: true, rate_limits: limits() }) }
+      : { codexRateLimits: async () => limits() });
+    const firstImpl = makeSession();
+    const secondImpl = makeSession();
+    const first = registry.createSession({ cwd: '/tmp', provider, startSessionImpl: firstImpl });
+    const second = registry.createSession({ cwd: '/tmp/other', provider, startSessionImpl: secondImpl });
+    const firstWs = fakeWs();
+    const secondWs = fakeWs();
+    registry.attachClient(first.id, firstWs);
+    registry.attachClient(second.id, secondWs);
+    firstImpl.emitMessage({ type: 'result', num_turns: 1 });
+    secondImpl.emitMessage({ type: 'result', num_turns: 1 });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(reads, 1);
+    assert.equal(first.rateLimits.five_hour.utilization, 41);
+    assert.equal(second.rateLimits, first.rateLimits);
+    assert.deepEqual(secondWs.sent.filter((message) => message.type === 'cockpit:usage').at(-1).rateLimits, first.rateLimits);
+    const snapshot = await getProvider(provider).accountLimits();
+    assert.deepEqual(snapshot.rateLimits, first.rateLimits, 'launcher reads the same snapshot without querying');
+    const joined = registry.createSession({ cwd: '/tmp/joined', provider, startSessionImpl: fakeStartSession() });
+    assert.equal(joined.rateLimits, first.rateLimits, 'new sessions inherit cached quota immediately');
+    secondImpl.emitMessage({ type: 'result', num_turns: 1 });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(reads, 1, 'another session completing a turn reuses the fresh value');
+    const originalNow = Date.now;
+    Date.now = () => snapshot.fetchedAtMs + 60_000;
+    t.after(() => { Date.now = originalNow; });
+    secondImpl.emitMessage({ type: 'result', num_turns: 1 });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(reads, 2);
+    assert.equal(first.rateLimits.five_hour.utilization, 42);
+    assert.equal(joined.rateLimits, first.rateLimits);
+  });
+}
+
+test('Claude account quota updates never overwrite another subscription', async () => {
+  registry._reset();
+  const defaults = fakeStartSession({ usageExperimental: async () => ({ rate_limits_available: true, rate_limits: { five_hour: { utilization: 12 } } }) });
+  const gmail = fakeStartSession({ usageExperimental: async () => ({ rate_limits_available: true, rate_limits: { five_hour: { utilization: 84 } } }) });
+  const defaultRow = registry.createSession({ cwd: '/tmp', subscription: 'default', startSessionImpl: defaults });
+  const gmailRow = registry.createSession({ cwd: '/tmp', subscription: 'gmail', startSessionImpl: gmail });
+  defaults.emitMessage({ type: 'result', num_turns: 1 });
+  gmail.emitMessage({ type: 'result', num_turns: 1 });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(defaultRow.rateLimits.five_hour.utilization, 12);
+  assert.equal(gmailRow.rateLimits.five_hour.utilization, 84);
+});
+
+test('a rejected rate-limits call backs off its account without affecting cost/token tracking', async () => {
   registry._reset();
   const startSessionImpl = fakeStartSession({
     usageExperimental: async () => {
@@ -137,10 +466,10 @@ test('a rejected rate-limits call is flagged broken permanently, and does not af
   assert.equal(startSessionImpl.usageExperimentalCalls, 1);
   assert.equal(ws.sent.filter((m) => m.type === 'cockpit:usage').at(-1).rateLimits, null);
 
-  // A second finished turn must not retry the now-known-broken API.
+  // A second finished turn shares the account's brief failure backoff.
   startSessionImpl.emitMessage({ type: 'result', num_turns: 1 });
   await new Promise((resolve) => setTimeout(resolve, 0));
-  assert.equal(startSessionImpl.usageExperimentalCalls, 1); // still 1 - short-circuited, not retried
+  assert.equal(startSessionImpl.usageExperimentalCalls, 1);
 
   // Cost/token tracking is a separate code path (usage.js's accumulator,
   // fed directly off the message stream) and keeps working regardless.
@@ -167,6 +496,8 @@ test('an unpriced model accumulates tokens but is flagged rather than silently c
 
   const last = ws.sent.filter((m) => m.type === 'cockpit:usage').at(-1);
   assert.equal(last.usage.costUsd, 0);
+  assert.equal(last.usage.inputTokens, 10);
+  assert.equal(last.usage.outputTokens, 5);
   assert.deepEqual(last.usage.unpriced, ['some-future-model']);
 });
 
@@ -207,16 +538,16 @@ test('forceIdle resets the handle and flips row.state back to idle even with no 
   assert.equal(row.state, 'idle');
 });
 
-test('forceIdle clears pendingResultTags and fails any delegation still waiting on this row, same as closeSession does', async () => {
+test('forceIdle clears the in-flight turn count and fails any delegation still waiting on this row, same as closeSession does', async () => {
   registry._reset();
   const originImpl = fakeStartSession();
   const origin = registry.createSession({ cwd: '/tmp', startSessionImpl: originImpl });
   const targetImpl = fakeStartSession();
   const target = registry.createSession({ cwd: '/tmp', name: 'Target', startSessionImpl: targetImpl });
   registry.delegateTask(origin.id, 'Target', 'do the thing');
-  assert.equal(target.pendingResultTags.length, 1);
+  assert.equal(pendingTurnCount(target), 1);
   await registry.forceIdle(target.id);
-  assert.equal(target.pendingResultTags.length, 0);
+  assert.equal(pendingTurnCount(target), 0);
   const relayed = originImpl.allInputs.find((t) => t.includes('ERROR:') && t.includes('was manually unstuck'));
   assert.ok(relayed, 'origin should have received a failure relay instead of waiting forever');
 });
@@ -228,7 +559,8 @@ test('forceIdle on an unknown session id rejects instead of throwing synchronous
 
 // Residual after the 2026-08-24 FIFO fix: forceIdle fails/clears tags, but
 // the abandoned turn can still emit a `result`. A newly pushed/delegated
-// turn sitting at pendingResultTags[0] used to be shift()'d off by that
+// turn sitting at the front of the registry's own copy of the turn list
+// used to be shift()'d off by that
 // late result and relayed to the wrong origin.
 test('a late result after forceIdle does not steal a newly pushed delegation tag', async () => {
   registry._reset();
@@ -240,25 +572,25 @@ test('a late result after forceIdle does not steal a newly pushed delegation tag
   const target = registry.createSession({ cwd: '/tmp/proj', name: 'Target', startSessionImpl: targetImpl });
 
   registry.delegateTask(originA.id, 'Target', 'task from A');
-  assert.equal(target.pendingResultTags.length, 1);
+  assert.equal(pendingTurnCount(target), 1);
   await registry.forceIdle(target.id);
-  assert.equal(target.pendingResultTags.length, 0);
+  assert.equal(pendingTurnCount(target), 0);
   assert.match(originAImpl.lastInput, /ERROR:.*manually unstuck/);
 
   registry.delegateTask(originB.id, 'Target', 'task from B');
-  assert.equal(target.pendingResultTags.length, 1);
-  assert.equal(target.pendingResultTags[0].tag.fromId, originB.id);
+  assert.equal(pendingTurnCount(target), 1);
+  assert.equal(frontDelegationTag(target).fromId, originB.id);
 
   // Late result for A's abandoned turn - must not pop B's tag or relay to B.
   targetImpl.emitMessage({ type: 'assistant', message: { content: [{ type: 'text', text: 'late reply meant for A' }] } });
   targetImpl.emitMessage({ type: 'result' });
-  assert.equal(target.pendingResultTags.length, 1, 'B\'s tag must still be waiting for B\'s own result');
-  assert.equal(target.pendingResultTags[0].tag.fromId, originB.id);
+  assert.equal(pendingTurnCount(target), 1, 'B\'s turn must still be waiting for B\'s own result');
+  assert.equal(frontDelegationTag(target).fromId, originB.id);
   assert.equal(originBImpl.lastInput, undefined, 'B must not receive A\'s late reply as its delegated answer');
 
   targetImpl.emitMessage({ type: 'assistant', message: { content: [{ type: 'text', text: 'reply to B' }] } });
   targetImpl.emitMessage({ type: 'result' });
-  assert.equal(target.pendingResultTags.length, 0);
+  assert.equal(pendingTurnCount(target), 0);
   assert.match(originBImpl.lastInput, /reply to B/);
   assert.doesNotMatch(originBImpl.lastInput, /late reply meant for A/);
 });
@@ -379,7 +711,7 @@ test('hasFileCheckpointing is true only for a freshly-started session, not a res
   const resumed = registry.createSession({ cwd: '/tmp', resume: 'some-claude-session-id', startSessionImpl: fakeStartSession() });
   assert.equal(resumed.hasFileCheckpointing, false);
   assert.equal(resumed.providerSessionId, 'some-claude-session-id');
-  assert.equal(resumed.claudeSessionId, 'some-claude-session-id');
+  assert.equal(registry.toSummary(resumed).claudeSessionId, 'some-claude-session-id');
 });
 
 test('createSession defaults provider to claude; grok disables file checkpointing', () => {
@@ -429,15 +761,21 @@ test('rewind() on grok forks a new session and leaves the original running', asy
   assert.equal(registry.get(row.id), row);
 });
 
-test('rewind() rejects providers without conversation-fork capability before Claude-specific work', async () => {
+test('rewind() on Codex routes preview and fork through its session handle', async () => {
   registry._reset();
   const impl = fakeStartSession();
-  const row = registry.createSession({ cwd: '/tmp', provider: 'codex', startSessionImpl: impl });
-
-  await assert.rejects(
-    () => registry.rewind(row.id, 1),
-    /Codex sessions do not support conversation rewind/,
-  );
+  const row = registry.createSession({ cwd: '/tmp', provider: 'codex', resume: 'codex-source', history: [], startSessionImpl: impl });
+  const calls = [];
+  row.handle.rewindConversation = async (turnIndex, options) => {
+    calls.push([turnIndex, options]);
+    return { filesResult: { conversationOnly: true }, forkedSessionId: options.dryRun ? null : 'codex-child' };
+  };
+  assert.equal((await registry.rewind(row.id, 2, { dryRun: true })).forkedSessionId, null);
+  assert.equal((await registry.rewind(row.id, 2)).forkedSessionId, 'codex-child');
+  assert.deepEqual(calls, [[2, { dryRun: true }], [2, { dryRun: false }]]);
+  assert.equal(row.providerSessionId, 'codex-source');
+  assert.equal(impl.closed, undefined);
+  registry._reset();
 });
 
 test('setHandlePluginEnabled passes through to the grok handle', async () => {
@@ -496,7 +834,7 @@ test('rewind() refuses to run on a session flagged turnIndexUnreliable, rather t
   registry._reset();
   const impl = fakeStartSession();
   const row = registry.createSession({ cwd: '/tmp', resume: 'some-id', history: null, startSessionImpl: impl });
-  impl.emitMessage({ type: 'system', subtype: 'init', session_id: 'some-id' }); // sets row.claudeSessionId, same as a real init would
+  impl.emitMessage({ type: 'system', subtype: 'init', session_id: 'some-id' }); // sets row.providerSessionId, same as a real init would
   assert.equal(row.turnIndexUnreliable, true);
 
   await assert.rejects(() => registry.rewind(row.id, 1), /turn numbering cannot be trusted/);
@@ -621,6 +959,25 @@ test('two overlapping approval requests both survive attach and resolve independ
   assert.deepEqual(await second, { behavior: 'deny' });
   assert.equal(registry.getDebugInfo(row.id).pendingApprovalCount, 0);
   assert.equal(registry.getDebugInfo(row.id).hasPendingApproval, false);
+});
+
+test('a provider-cleared approval is removed and broadcast to every attached tab', () => {
+  registry._reset();
+  const startSessionImpl = fakeStartSession();
+  const row = registry.createSession({ cwd: '/tmp', startSessionImpl });
+  const first = fakeWs();
+  const second = fakeWs();
+  registry.attachClient(row.id, first);
+  registry.attachClient(row.id, second);
+
+  startSessionImpl.emitApprovalRequest({ plan: 'stale plan' });
+  const request = first.sent.find((message) => message.type === 'cockpit:approval-request').request;
+  startSessionImpl.emitApprovalResolved(request.requestId);
+
+  assert.equal(registry.getDebugInfo(row.id).pendingApprovalCount, 0);
+  for (const ws of [first, second]) {
+    assert.deepEqual(ws.sent.at(-1), { type: 'cockpit:approval-resolved', requestId: request.requestId });
+  }
 });
 
 test('resolveApproval on an unknown request id or session returns false rather than throwing', () => {
@@ -1188,23 +1545,16 @@ test('setSessionRemovedListener fires with reason "closed" when the handle ends 
   }
 });
 
-test('setSessionRemovedListener fires with reason "error" for both error paths', () => {
+test('setSessionRemovedListener fires once with reason "error" for a crash', () => {
   registry._reset();
   const seen = [];
   registry.setSessionRemovedListener((e) => seen.push(e));
   try {
-    const viaState = fakeStartSession();
-    const a = registry.createSession({ cwd: '/tmp', name: 'A', startSessionImpl: viaState });
-    viaState.emitState('error');
-
-    const viaError = fakeStartSession();
-    const b = registry.createSession({ cwd: '/tmp', name: 'B', startSessionImpl: viaError });
-    viaError.emitError(new Error('CLI died'));
-
-    assert.deepEqual(seen, [
-      { id: a.id, reason: 'error' },
-      { id: b.id, reason: 'error' },
-    ]);
+    // emitError mirrors production: onStateChange('error') then onError.
+    const impl = fakeStartSession();
+    const row = registry.createSession({ cwd: '/tmp', name: 'A', startSessionImpl: impl });
+    impl.emitError(new Error('CLI died'));
+    assert.deepEqual(seen, [{ id: row.id, reason: 'error' }]);
   } finally {
     registry._reset();
   }
@@ -1449,8 +1799,8 @@ test('addRateLimitListener fires on a rejected rate_limit_event and on its clear
     impl.emitMessage({ type: 'rate_limit_event', rate_limit_info: { status: 'allowed' } });
     impl.emitMessage({ type: 'rate_limit_event', rate_limit_info: { status: 'allowed' } });
     assert.deepEqual(seen, [
-      { id: row.id, provider: row.provider, cwd: '/tmp', rateLimitHit: { resetsAt: 1900000000 * 1000, rateLimitType: 'five_hour' } },
-      { id: row.id, provider: row.provider, cwd: '/tmp', rateLimitHit: null },
+      { id: row.id, provider: row.provider, subscription: 'default', cwd: '/tmp', rateLimitHit: { resetsAt: 1900000000 * 1000, rateLimitType: 'five_hour' } },
+      { id: row.id, provider: row.provider, subscription: 'default', cwd: '/tmp', rateLimitHit: null },
     ]);
   } finally { registry._reset(); }
 });
@@ -1500,4 +1850,52 @@ test('createSession leaves no row behind when the start function throws', () => 
     assert.equal(registry.list().length, 0);
     assert.deepEqual(removed, []);
   } finally { registry._reset(); }
+});
+
+// 2026-09-02 review, finding #1: production always calls
+// onStateChange('error') immediately before onError(err) (session.js/
+// grok-session.js/codex-session.js). setState used to reap the row on
+// 'error' too, so by the time onError's handleError ran, sessions.get(id)
+// already came back empty and silently skipped its cleanup - the crash
+// still "worked" (row ends up gone, state was briefly 'error') but every
+// connected client missed the cockpit:error broadcast and any in-flight
+// turn tracking was never abandoned. fakeStartSession's emitError now fires
+// both callbacks in production's order (test-helpers.mjs), so this would
+// have failed before the setState fix.
+test('a crash (onStateChange(\'error\') then onError) still broadcasts cockpit:error and reaps the row', () => {
+  registry._reset();
+  const impl = fakeStartSession();
+  const row = registry.createSession({ cwd: '/tmp', startSessionImpl: impl });
+  const ws = fakeWs();
+  registry.attachClient(row.id, ws);
+  ws.sent.length = 0; // drop the hello/replay noise from attach
+
+  impl.emitError(new Error('CLI crashed'));
+
+  const errorBroadcasts = ws.sent.filter((m) => m.type === 'cockpit:error');
+  assert.equal(errorBroadcasts.length, 1, 'handleError must still run and broadcast cockpit:error');
+  assert.match(errorBroadcasts[0].error, /CLI crashed/);
+  assert.equal(registry.get(row.id), undefined, 'the row is still reaped once handleError has finished with it');
+});
+
+test('a crash broadcasts readable text without a stack trace, and explains an exhausted balance', () => {
+  registry._reset();
+  const impl = fakeStartSession();
+  const row = registry.createSession({ cwd: '/tmp', startSessionImpl: impl });
+  const ws = fakeWs();
+  registry.attachClient(row.id, ws);
+  ws.sent.length = 0;
+
+  const origError = console.error;
+  console.error = () => {}; // handleError logs the stack for the operator
+  try {
+    impl.emitError(new Error('Internal error: API error (status 402 Payment Required): Grok Build usage balance exhausted'));
+  } finally {
+    console.error = origError;
+  }
+
+  const [broadcast] = ws.sent.filter((m) => m.type === 'cockpit:error');
+  assert.match(broadcast.error, /usage balance is exhausted/i);
+  assert.match(broadcast.error, /Grok Build usage balance exhausted/);
+  assert.ok(!/\n\s+at /.test(broadcast.error), 'no stack frames reach the browser');
 });

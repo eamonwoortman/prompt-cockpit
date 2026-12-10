@@ -1,71 +1,89 @@
-// Renders the SDK message stream: assistant text, tool calls, tool
-// results, thinking blocks. Whole-message rendering (no token-level
-// partials - out of scope for now). Hook/thinking-token/rate-limit chatter
-// and repeat init messages are dropped entirely rather than dumped as raw
-// JSON. Per-tool approval (accept-this-once / no) is a banner driven by
-// cockpit:approval-request, handled in app.js - not part of this module.
-//
-// Tool calls render Trajectory-style (docs/deepseek.jpg): each tool_use gets
-// one fixed-height one-line row (name + brief args + inline usage/duration),
-// not a click-to-expand block - see appendToolCallRow. Its matching
-// tool_result patches that same row in place (duration, status glyph)
-// instead of appending a second block, so a call/result pair merges into one
-// line. Full payload/result/timing for a row lives in tool-call-store.js and
-// is surfaced by the docked detail pane (detail-pane.js, wired in app.js via
-// the onSelectToolCall/onToolCallStarted/onToolResultArrived callbacks
-// threaded through renderMessage) - click a row to pin it there, or leave it
-// on "follow the most recent call" by default. Thinking blocks always render
-// fully expanded now too (plain appendBlock, no collapse state) - the whole
-// click-to-collapse/Ctrl+O-to-expand interaction this app used to have is
-// gone, not just narrowed to tool calls.
-//
-// Consecutive tool calls are still folded into one "group" block (e.g.
-// "3 tool calls: Bash → Read → Edit") rather than each getting its own
-// top-level row - that's what actually made a multi-tool turn noisy, more
-// than any single row's verbosity, and is a deliberately-kept exception to
-// the no-collapse rule above (a locked-in design decision, not an oversight -
-// folding a long tool-call run to one line is worth keeping even though
-// per-block collapse wasn't). A group stays open across tool calls and their
-// results and closes the moment real Claude text or a thinking block
-// appears, or the turn ends - see closeGroup call sites. Groups render
-// expanded as they accumulate; by default (settings-panel toggle,
-// autoCollapsePreviousGroup below) the previous group auto-folds the moment
-// the next one opens, so only the run currently in flight stays open. Only a
-// direct click toggles a group now (no keyboard shortcut, no "expand/collapse
-// all" button - both were removed along with the rest of the old interaction).
+// Renders the SDK message stream. Tool calls render one fixed-height row
+// (see appendToolCallRow); a matching tool_result patches that row in place
+// rather than appending a second block. Consecutive tool calls fold into
+// one "group" summary row ("3 tool calls: Bash -> Read -> Edit") that stays
+// open until real text/thinking or turn end (see closeGroup call sites).
 
-import { resetToolCallStore, createToolCallRecord, completeToolCallRecord, mergeToolCallStore, recordOrphanResult, popOrphanResult } from '/tool-call-store.js';
+import { resetToolCallStore, createToolCallRecord, completeToolCallRecord, appendToolOutput, mergeToolCallStore, recordOrphanResult, popOrphanResult } from '/tool-call-store.js';
 import { renderMarkdown } from '/markdown.js';
 import { joinStreamText, createFenceTracker } from '/stream-join.js';
 import { createDelegateView } from '/delegate-view.js';
 import { renderCommandText } from '/command-pill.js';
+import { diffLines, countDiff, diffSummaryText } from '/diff-lines.js';
+import { langFromPath, langFromInput, unwrapLauncher } from '/lang-from.js';
+
+export { langFromPath };
 
 // One tracker per streamed-block body element, so joinStreamText resumes
-// its fence scan instead of rescanning the whole reply on every chunk. A
-// fresh `body` is created per stream block (appendToLastStreamBlock only
-// ever appends onto the current one), so keying on it doubles as the
-// "reset on a new run" behavior grok-messages.js/session-registry.js also
-// need - no explicit cleanup required since it's a WeakMap.
+// its fence scan instead of rescanning the whole reply on every chunk.
+// WeakMap keyed on `body` needs no explicit cleanup and naturally resets on
+// a new stream block (a fresh `body` per block).
 const fenceTrackerByBody = new WeakMap();
+
+// Grok streams one word (sometimes one token) at a time - re-parsing and
+// re-diffing the whole markdown body on every single chunk visibly janks a
+// long reply. Batched instead: `dataset.rawText` (the source of truth) is
+// always updated immediately, but the markdown re-render itself is
+// throttled to this interval and coalesced onto a single rAF per body, so a
+// burst of chunks between two paints costs one re-render, not N. Same
+// no-explicit-cleanup WeakMap pattern as fenceTrackerByBody above.
+const MARKDOWN_RENDER_MIN_INTERVAL_MS = 80;
+const renderStateByBody = new WeakMap(); // body -> { lastRenderMs, rafHandle }
+
+// The scroll-to-bottom pin has to happen right alongside the actual DOM
+// mutation, not at chunk-arrival time - scrollHeight doesn't grow until the
+// render lands, and by the time a deferred (rAF) render fires the user's
+// scroll position may have moved anyway, so isScrolledToBottom is (re)read
+// here rather than passed in stale from the caller.
+function flushMarkdownRender(container, body, text) {
+  const wasAtBottom = isScrolledToBottom(container);
+  renderBody(body, text, null, true);
+  if (wasAtBottom) container.scrollTop = container.scrollHeight;
+}
+
+// `forceNow` is set whenever the just-arrived chunk carries a fence
+// delimiter, so an opening/closing ``` never sits stale mid-throttle-window
+// (a fence rendering as escaped text until the next flush reads as broken,
+// not just late).
+function scheduleMarkdownRender(container, body, text, forceNow) {
+  let state = renderStateByBody.get(body);
+  if (!state) {
+    state = { lastRenderMs: 0, rafHandle: null };
+    renderStateByBody.set(body, state);
+  }
+  const now = performance.now();
+  if (forceNow || now - state.lastRenderMs >= MARKDOWN_RENDER_MIN_INTERVAL_MS) {
+    if (state.rafHandle != null) {
+      cancelAnimationFrame(state.rafHandle);
+      state.rafHandle = null;
+    }
+    state.lastRenderMs = now;
+    flushMarkdownRender(container, body, text);
+    return;
+  }
+  if (state.rafHandle != null) return; // a flush is already queued for this body
+  state.rafHandle = requestAnimationFrame(() => {
+    state.rafHandle = null;
+    state.lastRenderMs = performance.now();
+    // Re-read dataset.rawText rather than closing over `text` - later chunks
+    // may have arrived (and updated it) before this frame fires, and this
+    // way the queued flush always paints the latest buffer, not a stale one.
+    flushMarkdownRender(container, body, body.dataset.rawText ?? text);
+  });
+}
 
 const seenInitByContainer = new WeakMap();
 const groupsByContainer = new WeakMap(); // container -> group[]
 const openGroupByContainer = new WeakMap(); // container -> the currently-accumulating group, if any
-// Cross-session delegation ('/ask') message rendering lives in
-// delegate-view.js now - see that module's own comment for why it takes
-// appendBlock/closeGroup as constructor params instead of importing this
-// module back (would be a cycle). Both are function DECLARATIONS further
-// down this file - fully hoisted before any top-level statement (this one
-// included) runs, so referencing them here is safe regardless of textual
-// order.
+// delegate-view.js takes appendBlock/closeGroup as constructor params
+// instead of importing this module back (would be a cycle). Both are
+// function declarations further down, fully hoisted before this runs.
 const delegateView = createDelegateView({ appendBlock, closeGroup });
 
-// Settings-panel toggle (default on - see settings.js). When true, the
-// moment a new top-level tool-call group opens, the immediately preceding
-// one auto-folds to its one-line summary instead of sitting there expanded
-// forever - a long turn's tool history reads like a list of past runs, not
-// a wall of them all still open. Off just restores the old always-expanded
-// behavior; either way a click on the group's own header still re-expands it.
+// When true, a new top-level tool-call group opening auto-folds the
+// immediately preceding one to its summary line, so a long turn's tool
+// history reads as a list of past runs rather than a wall of open ones. A
+// click on a group's header always re-expands it either way.
 let autoCollapsePreviousGroup = true;
 export function setAutoCollapsePreviousGroup(enabled) {
   autoCollapsePreviousGroup = enabled;
@@ -108,34 +126,59 @@ export function resetStreamView(container) {
   resetToolCallStore(container);
 }
 
+// A "Load earlier history" click on a long session (tens of MB, thousands
+// of messages - confirmed on real transcripts) used to build the whole
+// fragment in one synchronous loop, freezing the tab for as long as that
+// took. Rendered in chunks of this size across successive animation frames
+// instead - big enough that the chunking overhead is negligible, small
+// enough that no single frame does more than a fraction of the total work.
+const HISTORY_RENDER_CHUNK_SIZE = 150;
+
 // Renders `messages` (oldest-first) into a detached fragment, then inserts
-// them all at once above whatever's already in `container` - used for the
-// "Load earlier history" button (app.js) so a resumed session's older
-// turns land above its initial tail in one DOM operation, in the right
-// order. Historical entries have no `turnIndex` (that's minted only for
-// this session's own live pushInput calls - see session.js), so their
-// rewind buttons don't appear; a real limitation, not an oversight.
+// them all at once above `container`'s existing content in one DOM
+// operation, in order. Historical entries have no `turnIndex` (minted only
+// for this session's own live pushInput calls), so their rewind buttons
+// don't appear - a real limitation, not an oversight. Returns a promise
+// that resolves once the fragment has actually landed in `container` - the
+// single caller (app.js's loadEarlierHistory) awaits it so the "Loading..."
+// state doesn't clear early.
 export function prependHistory(container, messages, options = {}) {
   if (!groupsByContainer.has(container)) resetStreamView(container);
 
   const fragment = document.createDocumentFragment();
-  for (const message of messages) {
-    // Forced true regardless of what the caller passed - this whole function
-    // is by definition a batch of already-past messages rendered in one
-    // synchronous loop, so Date.now()-based tool-call timing would be
-    // meaningless here (see appendToolCallRow's historical branch).
-    renderMessage(fragment, message, { ...options, historical: true });
-  }
 
-  // Groups built into the fragment registered themselves under the
-  // fragment's own WeakMap entry (renderMessage's container param) - merge
-  // them into the real container's list. The fragment's own dangling open
-  // group (if the history slice ends mid-run) is discarded, not merged - it
-  // belongs to a different DOM subtree and can never accept another tool
-  // call now that it's sealed. Each group's `container` field also gets
-  // re-pointed at the real container - it was stamped `fragment` during
-  // creation, and fragment is discarded below, so anything still
-  // referencing it would look up an empty list.
+  return new Promise((resolve) => {
+    let i = 0;
+    function renderChunk() {
+      const end = Math.min(i + HISTORY_RENDER_CHUNK_SIZE, messages.length);
+      for (; i < end; i++) {
+        // Forced true regardless of what the caller passed - this whole
+        // function is by definition a batch of already-past messages, so
+        // Date.now()-based tool-call timing would be meaningless here (see
+        // appendToolCallRow's historical branch).
+        renderMessage(fragment, messages[i], { ...options, historical: true });
+      }
+      if (i < messages.length) {
+        requestAnimationFrame(renderChunk);
+      } else {
+        finish();
+      }
+    }
+    renderChunk();
+
+    function finish() {
+      insertRenderedHistory(container, fragment);
+      resolve();
+    }
+  });
+}
+
+function insertRenderedHistory(container, fragment) {
+  // Groups registered under the fragment's own WeakMap entry get merged
+  // into the real container's list, with `container` re-pointed on each
+  // (it was stamped `fragment` at creation). Any dangling open group (the
+  // history slice ending mid-run) is discarded, not merged - it belongs to
+  // a different DOM subtree and can't accept another tool call once sealed.
   const fragmentGroups = groupsByContainer.get(fragment) || [];
   const containerGroups = groupsByContainer.get(container) || [];
   fragmentGroups.forEach((g) => { g.container = container; });
@@ -144,19 +187,15 @@ export function prependHistory(container, messages, options = {}) {
   groupsByContainer.delete(fragment);
   openGroupByContainer.delete(fragment);
 
-  // Tool-call records built during the fragment render (see tool-call-store.js's
-  // mergeToolCallStore doc comment) need the same fold-in, so a click on a
-  // just-prepended historical row still resolves to its record.
+  // Tool-call records need the same fold-in, so a click on a just-prepended
+  // historical row still resolves to its record.
   const mergedIds = mergeToolCallStore(fragment, container);
 
   container.prepend(fragment);
 
   // A tool_use that just arrived via this merge might be the match an
-  // earlier orphan result (rendered before this history page ever loaded -
-  // see appendOrphanResultRow/renderUser's tool_result handling) has been
-  // waiting for. Resolve it now instead of leaving that row pending forever:
-  // complete the record and patch its row exactly like a live result
-  // arriving would, then drop the now-redundant orphan placeholder row.
+  // earlier orphan result has been waiting for - resolve it now rather than
+  // leaving that row pending forever, and drop the redundant orphan row.
   for (const id of mergedIds) {
     const orphan = popOrphanResult(container, id);
     if (!orphan) continue;
@@ -168,35 +207,26 @@ export function prependHistory(container, messages, options = {}) {
   }
 }
 
-// receivedAtMs: the cockpit's own receive-time (Date.now() at the moment
-// app.js got this message over the websocket), used whenever the SDK's own
-// message.timestamp is absent (older emitters, or the Grok provider, which
-// has no timestamp field at all - see src/grok-messages.js). The SDK's own
-// field is "for display only, do not order messages by this field" per its
-// doc comment, which is exactly the use made of it here. history-pane.js
-// passes no receivedAtMs, so a transcript with no recorded timestamp simply
-// shows none rather than a fabricated "just now".
+// receivedAtMs: the cockpit's own receive-time, used whenever the SDK's own
+// message.timestamp is absent (older emitters, or Grok, which has no
+// timestamp field at all). history-pane.js passes no receivedAtMs, so a
+// transcript with no recorded timestamp shows none rather than a
+// fabricated "just now".
 export function renderMessage(container, message, { onRewindClick, hasFileCheckpointing = true, turnIndexUnreliable = false, turnPointIndex = null, assistantLabel = 'Claude', rewindLabel, receivedAtMs = null, historical = false, onSelectToolCall, onOpenAgentTab, onToolCallStarted, onToolResultArrived, onShowDelegatedTrace } = {}) {
   if (!groupsByContainer.has(container)) resetStreamView(container);
 
   const parsed = message.timestamp ? Date.parse(message.timestamp) : NaN;
   const timestampMs = Number.isFinite(parsed) ? parsed : receivedAtMs;
-  // Detail-pane hooks (all optional, default no-ops via `?.()` at every call
-  // site below) - threaded through the same way onRewindClick already is,
-  // rather than a global event bus, so app.js stays the only place that
-  // knows the detail-pane instance exists. `historical` (forced true by
-  // prependHistory/history-pane.js, false for the one live-streaming call
-  // site in app.js) tells appendToolCallRow/renderUser's tool_result handler
-  // whether Date.now() is a real per-block timestamp (live) or would just be
-  // "whenever this synchronous render loop happened to run" (a batch of
-  // already-past messages, rendered in one tick with no real elapsed time
-  // between them) - see the Timing-tab honesty note this drives in
-  // detail-pane.js.
+  // Detail-pane hooks (all optional, default no-ops via `?.()`) - threaded
+  // through like onRewindClick rather than a global event bus. `historical`
+  // tells appendToolCallRow/renderUser's tool_result handler whether
+  // Date.now() is a real per-block timestamp (live) or meaningless
+  // ("whenever this batch render loop happened to run").
   const toolOpts = { historical, onSelectToolCall, onOpenAgentTab, onToolCallStarted, onToolResultArrived };
 
   switch (message.type) {
     case 'system':
-      return renderSystem(container, message, timestampMs);
+      return renderSystem(container, message, timestampMs, toolOpts);
     case 'assistant':
       return renderAssistant(container, message, turnPointIndex, assistantLabel, timestampMs, toolOpts);
     case 'user':
@@ -214,8 +244,17 @@ export function renderMessage(container, message, { onRewindClick, hasFileCheckp
   }
 }
 
-function renderSystem(container, message, timestampMs = null) {
+function renderSystem(container, message, timestampMs = null, toolOpts = {}) {
   if (SILENT_SYSTEM_SUBTYPES.has(message.subtype)) return;
+
+  if (message.subtype === 'tool_output') {
+    // Streamed output for a running command: lands on its record for the
+    // detail pane's Result tab, no transcript block (and no group close).
+    if (appendToolOutput(container, message.tool_use_id, message.delta)) {
+      toolOpts.onToolOutput?.(container, message.tool_use_id);
+    }
+    return;
+  }
 
   if (message.subtype === 'init') {
     if (seenInitByContainer.get(container)) return; // priming sentinel causes a harmless second init
@@ -230,12 +269,25 @@ function renderSystem(container, message, timestampMs = null) {
     appendBlock(container, 'error', `${message.tool_name} Denied`, message.decision_reason || message.message || 'permission denied', [], container, null, null, timestampMs);
     return;
   }
+  if (message.subtype === 'codex_error') {
+    appendBlock(container, 'error', message.will_retry ? 'Codex error (retrying)' : 'Codex error', message.message || 'unknown error', [], container, null, null, timestampMs);
+    return;
+  }
   // other system subtypes: silent by default, see module comment
 }
 
 function renderAssistant(container, message, turnPointIndex = null, assistantLabel = 'Claude', timestampMs = null, toolOpts = {}) {
   const blocks = message.message && message.message.content;
-  if (!Array.isArray(blocks)) return;
+  // Grok stamps the bill on a later turn_completed with empty content.
+  // Claude puts usage on the same assistant message as the blocks. Either
+  // way, a usage-only envelope still has to land on the turn the user just
+  // watched, not disappear because there were no blocks to hang it on.
+  if (!Array.isArray(blocks) || blocks.length === 0) {
+    if (message._usageInfo) {
+      applyLateUsage(container, message._usageInfo, turnPointIndex, assistantLabel, timestampMs);
+    }
+    return;
+  }
   // One API call produced every block below - the SDK doesn't sub-divide
   // cost/tokens per tool call, so all of them (the reply text, a thinking
   // block, every tool_use) honestly share this same figure rather than
@@ -270,45 +322,30 @@ function renderAssistant(container, message, turnPointIndex = null, assistantLab
       if (appendToLastStreamBlock(container, 'thinking', block.thinking, false)) continue;
       appendBlock(container, 'thinking', 'Thinking', block.thinking, [], container, null, usage, timestampMs); // always fully rendered now, no collapse/expand affordance (see module comment)
     } else if (block.type === 'tool_use') {
-      // Same live-vs-historical split as appendToolCallRow's own startedAtMs
-      // below: Date.now() is the real fired-at moment for a message arriving
-      // live; a historical batch render has no such moment; message.timestampMs
-      // is the coarser fallback (see appendToolCallRow's comment).
+      // Same live-vs-historical split as appendToolCallRow's own startedAtMs:
+      // Date.now() is the real fired-at moment live; message.timestampMs is
+      // the coarser fallback for a historical batch render.
       const groupFiredAtMs = toolOpts.historical ? timestampMs : Date.now();
-      const parent = addToolCallToGroup(container, block.name, message._usageInfo, groupFiredAtMs);
+      const parent = addToolCallToGroup(container, block, message._usageInfo, groupFiredAtMs);
       appendToolCallRow(container, block, message._usageInfo, parent, turnPointIndex, toolOpts, timestampMs);
     }
   }
 }
 
-// Trajectory-style fixed one-liner per tool call - verb + brief args (reuses
-// summarizeToolInput, unchanged) + inline usage + a duration placeholder
-// filled in by updateToolCallRow once the matching tool_result arrives. This
-// is the *only* DOM node for the tool call: the tool_result handler below
-// patches it in place rather than appending a second block, so the run
-// merges into one line per group entry instead of a call/result pair.
+// This is the *only* DOM node for the tool call: the tool_result handler
+// below patches it in place rather than appending a second block, so the
+// run merges into one line per group entry instead of a call/result pair.
 function appendToolCallRow(container, block, usageInfo, parent, turnPointIndex, toolOpts = {}, messageTimestampMs = null) {
-  // Live: Date.now() is a real per-block stamp, the whole point of this
-  // instrumentation. Historical (prependHistory/history-pane.js force
-  // toolOpts.historical = true): every message in the batch renders in one
-  // synchronous loop with no real elapsed time between iterations, so
-  // Date.now() here would just be "whenever this loop happened to run," not
-  // when the tool call actually started - that's what produced the
-  // misleading "0ms" on every historical row. Use the assistant message's
-  // own timestamp instead (still a real, if coarser, signal); if it's
-  // missing too (older emitters, Grok), leave it null and let the Timing tab
-  // / duration cell show "-" rather than a fabricated number.
+  // Historical batch renders happen in one synchronous loop with no real
+  // elapsed time between iterations, so Date.now() would misleadingly read
+  // "0ms" - use the assistant message's own (coarser) timestamp instead, or
+  // null if that's missing too, letting the Timing tab show "-" honestly.
   const startedAtMs = toolOpts.historical ? messageTimestampMs : Date.now();
 
-
-  // Same pin-to-bottom the old appendBlock/openGroup path did - checked
-  // against `container` (the real scroll region: #stream/#historyBody), not
-  // `parent` (a group's .inner, which never scrolls on its own). Without
-  // this, every tool call after a group's first one grows the group with no
-  // re-pin, so a long in-flight Bash -> Read -> Edit run walks off the
-  // bottom of the transcript. (On a detached prependHistory fragment,
-  // isScrolledToBottom reads undefined dimensions and returns false, so this
-  // is a harmless no-op there, same as it already is for appendBlock.)
+  // Checked against `container` (the real scroll region), not `parent` (a
+  // group's .inner, which never scrolls on its own) - otherwise every call
+  // after a group's first grows it with no re-pin and the transcript walks
+  // off screen mid-run.
   const wasAtBottom = isScrolledToBottom(container);
 
   const wrap = document.createElement('div');
@@ -326,6 +363,10 @@ function appendToolCallRow(container, block, usageInfo, parent, turnPointIndex, 
   const argsEl = document.createElement('span');
   argsEl.className = 'tool-row-args';
   argsEl.textContent = summarizeToolInput(block.name, block.input);
+  const pathValue = pathArgumentValue(block.name, block.input);
+  const commandValue = typeof block.input?.command === 'string' ? block.input.command : '';
+  if (pathValue && pathValue !== argsEl.textContent) argsEl.title = pathValue;
+  if (commandValue && commandForDisplay(commandValue) !== commandValue) argsEl.title = commandValue;
 
   const metaEl = document.createElement('span');
   metaEl.className = 'tool-row-meta usage-meta';
@@ -344,22 +385,11 @@ function appendToolCallRow(container, block, usageInfo, parent, turnPointIndex, 
   parent.append(wrap);
   if (wasAtBottom) container.scrollTop = container.scrollHeight;
 
-  // Resolve the *real* container at click time, not the one closed over at
-  // creation - prependHistory renders into a detached fragment first, then
-  // merges its records into the real container's map and discards the
-  // fragment's own entry (tool-call-store.js's mergeToolCallStore), so by
-  // the time this ever fires, `container` (the fragment) is stale and would
-  // resolve to nothing. The two ids below are this app's only two real
-  // renderMessage containers (live #stream, history modal's #historyBody) -
-  // `wrap` is a genuine DOM descendant of whichever one it ended up in by
-  // the time a user can click it, fragment or not.
-  // An Agent (Task) tool row opens the subagent's own transcript in the
-  // detail pane's dedicated Agent tab (detail-pane.js) instead of the
-  // normal Summary/Payload/Result/Timing tabs - those only ever have this
-  // call's initial prompt/eventual result, never the subagent's own tool
-  // calls as they happen. Falls back to the normal detail-pane click
-  // wherever onOpenAgentTab isn't wired up (e.g. this row rendering in a
-  // context with no live claudeSessionId to fetch the transcript from).
+  // Resolve the *real* container at click time - prependHistory discards
+  // its detached fragment once records are merged, so `container` here
+  // would be stale. An Agent (Task) row opens the subagent's own transcript
+  // in the detail pane's Agent tab instead of the normal tabs, which never
+  // have its live tool calls.
   if (block.name === 'Agent') wrap.classList.add('tool-row-agent');
   wrap.addEventListener('click', (e) => {
     e.stopPropagation(); // don't also toggle the enclosing group
@@ -399,6 +429,34 @@ function updateToolCallRow(record) {
   record.rowEl.querySelector('.tool-row-status').textContent = record.status === 'error' ? '✗' : '✓';
   record.rowEl.classList.toggle('tool-row-error', record.status === 'error');
   record.rowEl.classList.remove('tool-row-pending');
+
+  const group = record.rowEl.closest('.group')?._group;
+  const call = group?.callsById.get(record.id);
+  if (call) {
+    call.hint = resultHint(record);
+    renderGroupSummary(group);
+  }
+}
+
+// Folded-group detail is shown up to this many calls; past it the header
+// switches to per-tool counts.
+const GROUP_DETAIL_MAX_CALLS = 3;
+
+// summarizeToolInput without the "key: " prefix and quotes, for the header.
+function briefForHeader(name, input) {
+  return summarizeToolInput(name, input).replace(/^[a-z_]+: /, '').replace(/^"(.*)"$/, '$1');
+}
+
+// Short outcome for the header: "N lines" for a read, "N matches" for a
+// search, "failed" on error. Empty when there's nothing worth saying.
+function resultHint(record) {
+  if (record.status === 'error') return 'failed';
+  const text = typeof record.resultText === 'string' ? record.resultText : '';
+  if (!text.trim()) return '';
+  const lines = text.replace(/\n$/, '').split('\n').length;
+  if (record.kind === 'read') return `${lines} line${lines === 1 ? '' : 's'}`;
+  if (record.kind === 'search') return `${lines} match${lines === 1 ? '' : 'es'}`;
+  return '';
 }
 
 // A tool_result with no matching tool_use record - real case, not a bug: a
@@ -425,16 +483,62 @@ function appendOrphanResultRow(container, block, parent) {
   return wrap;
 }
 
-// "$0.0X, N in, M out" - dim/small (index.html's .usage-meta), on the same
-// role row as the label. 4-decimal USD below a cent, mirrors stats-panel.js's
-// fmtUSD so a tiny per-call cost doesn't just round to "$0.00" and look
-// like it was free. Returns null (nothing rendered) when there's no figure
-// to show - an unpriced model, or a message this repo never attached one to
-// (system/user/result messages, or an assistant message with none).
+// "$0.0X, N in, M out". 4-decimal USD below $1 so Grok-scale per-turn
+// bills ($0.01-$0.40) don't all round to the same two-cent label. Returns
+// null when there's no figure to show - an unpriced model, or a message
+// with none attached.
 export function formatUsageInline(info) {
   if (!info) return null;
-  const usd = info.costUsd > 0 && info.costUsd < 0.01 ? `$${info.costUsd.toFixed(4)}` : `$${info.costUsd.toFixed(2)}`;
+  const usd = formatUsdAmount(info.costUsd);
   return `${usd}, ${info.inputTokens} in, ${info.outputTokens} out`;
+}
+
+function formatUsdAmount(n) {
+  if (!(n > 0)) return '$0.00';
+  return n < 1 ? `$${n.toFixed(4)}` : `$${n.toFixed(2)}`;
+}
+
+// Grok's bill arrives after the turn's text/tools. Stamp it onto the open
+// tool group or the last assistant/thinking card so the cost sits on the
+// work it paid for, instead of a blank extra bubble.
+function applyLateUsage(container, usageInfo, turnPointIndex, assistantLabel, timestampMs) {
+  const usage = formatUsageInline(usageInfo);
+  if (!usage) return;
+
+  const group = openGroupByContainer.get(container);
+  if (group) {
+    if (!group.countedUsageInfos.has(usageInfo)) {
+      group.countedUsageInfos.add(usageInfo);
+      group.usage.costUsd += usageInfo.costUsd || 0;
+      group.usage.inputTokens += usageInfo.inputTokens || 0;
+      group.usage.outputTokens += usageInfo.outputTokens || 0;
+      renderGroupSummary(group);
+    }
+    if (turnPointIndex != null) group.wrap.dataset.turnPoint = String(turnPointIndex);
+    closeGroup(container);
+    return;
+  }
+
+  const last = container.lastElementChild;
+  if (last && (last.classList.contains('assistant') || last.classList.contains('thinking'))) {
+    const roleRow = last.querySelector('.role');
+    if (roleRow) {
+      let meta = roleRow.querySelector('.usage-meta');
+      if (!meta) {
+        meta = document.createElement('span');
+        meta.className = 'usage-meta';
+        const time = roleRow.querySelector('.msg-time');
+        if (time) roleRow.insertBefore(meta, time);
+        else roleRow.append(meta);
+      }
+      meta.textContent = usage;
+    }
+    if (turnPointIndex != null) last.dataset.turnPoint = String(turnPointIndex);
+    return;
+  }
+
+  const wrap = appendBlock(container, 'assistant', assistantLabel, '', [], container, null, usage, timestampMs);
+  if (turnPointIndex != null) wrap.dataset.turnPoint = String(turnPointIndex);
 }
 
 // Which color bucket a tool's role label falls into - see index.html's
@@ -442,23 +546,23 @@ export function formatUsageInline(info) {
 function classifyTool(name) {
   if (name === 'Edit' || name === 'MultiEdit' || name === 'Write' || name === 'NotebookEdit') return 'edit';
   if (name === 'Bash' || name === 'BashOutput' || name === 'KillShell') return 'bash';
-  if (name === 'Read' || name === 'NotebookRead') return 'read';
+  if (name === 'Read' || name === 'read_file' || name === 'NotebookRead') return 'read';
   if (name === 'Glob' || name === 'Grep' || name === 'WebSearch') return 'search';
   return 'other';
 }
 
 // Terminal-style expanded rendering per tool, instead of a raw JSON.stringify
-// dump of `input` - that was the single biggest verbosity gap against the
-// CLI, which shows Edit/MultiEdit as a diff and Bash as a plain command
-// rather than an escaped JSON blob. Returns a plain string, { lines, lang }
-// for diff-colored + syntax-highlighted output (Edit/MultiEdit), or
-// { header, code, lang } for a single syntax-highlighted block (Write/Bash) -
-// see renderBody.
+// dump: Edit/MultiEdit render as a diff, Bash/Write as a plain command/file.
+// Returns a plain string, { lines, lang } for diff output, or { header,
+// code, lang } for a single syntax-highlighted block - see renderBody.
 function formatToolInput(name, input) {
   if (!input || typeof input !== 'object') return JSON.stringify(input);
 
   if (name === 'Edit') {
-    const lang = langFromPath(input.file_path);
+    if (Array.isArray(input.changes)) {
+      return { header: `${input.changes.length} file${input.changes.length === 1 ? '' : 's'} changed`, code: JSON.stringify(input.changes, null, 2), lang: 'json' };
+    }
+    const lang = langFromInput(input);
     const header = input.file_path ? [{ text: input.file_path, cls: 'diff-meta' }] : [];
     const diff = diffLines(input.old_string, input.new_string);
     const summary = [{ text: diffSummaryText(countDiff(diff)), cls: 'diff-summary' }];
@@ -466,7 +570,7 @@ function formatToolInput(name, input) {
   }
 
   if (name === 'MultiEdit' && Array.isArray(input.edits)) {
-    const lang = langFromPath(input.file_path);
+    const lang = langFromInput(input);
     const header = input.file_path ? [{ text: input.file_path, cls: 'diff-meta' }] : [];
     const editDiffs = input.edits.map((edit) => diffLines(edit.old_string, edit.new_string));
     const totals = editDiffs.reduce((acc, diff) => {
@@ -482,10 +586,11 @@ function formatToolInput(name, input) {
   }
 
   if (name === 'Write') {
-    return { header: input.file_path || null, code: input.content ?? '', lang: langFromPath(input.file_path) };
+    const path = input.file_path || input.target_file || input.path || null;
+    return { header: path, code: input.content ?? '', lang: langFromPath(path) };
   }
 
-  if (name === 'Bash') {
+  if (name === 'Bash' || name === 'run_terminal_command' || name === 'shell') {
     return { header: input.description || null, code: input.command ?? '', lang: 'bash' };
   }
 
@@ -494,85 +599,6 @@ function formatToolInput(name, input) {
   return Object.entries(input)
     .map(([k, v]) => `${k}: ${typeof v === 'string' ? v : JSON.stringify(v)}`)
     .join('\n');
-}
-
-const MAX_DIFF_CELLS = 200_000; // guard the O(n*m) LCS below against pathological input sizes
-
-// Minimal line-level diff (LCS backtrack) between two strings, rendered
-// terminal-`/diff`-style: cls 'diff-del'/'diff-add'/'diff-ctx' picks the row's
-// background tint (renderBody), `lineNo` is the single-gutter-column line
-// number CLI diffs show - old-file position for a removed line, new-file
-// position for an added or context line (they agree up to the first edit,
-// so this reads naturally as "the line's position in whichever file has it").
-function diffLines(oldText, newText) {
-  const a = (oldText ?? '').split('\n');
-  const b = (newText ?? '').split('\n');
-
-  if (a.length * b.length > MAX_DIFF_CELLS) {
-    // Too big to diff cheaply - fall back to a plain before/after dump.
-    return [
-      { text: '--- before', cls: 'diff-meta' },
-      ...a.map((l, idx) => ({ text: l, cls: 'diff-del', lineNo: idx + 1 })),
-      { text: '+++ after', cls: 'diff-meta' },
-      ...b.map((l, idx) => ({ text: l, cls: 'diff-add', lineNo: idx + 1 })),
-    ];
-  }
-
-  const n = a.length, m = b.length;
-  const dp = Array.from({ length: n + 1 }, () => new Array(m + 1).fill(0));
-  for (let i = n - 1; i >= 0; i--) {
-    for (let j = m - 1; j >= 0; j--) {
-      dp[i][j] = a[i] === b[j] ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1]);
-    }
-  }
-
-  const lines = [];
-  let i = 0, j = 0;
-  while (i < n && j < m) {
-    if (a[i] === b[j]) { lines.push({ text: a[i], cls: 'diff-ctx', lineNo: j + 1 }); i++; j++; }
-    else if (dp[i + 1][j] >= dp[i][j + 1]) { lines.push({ text: a[i], cls: 'diff-del', lineNo: i + 1 }); i++; }
-    else { lines.push({ text: b[j], cls: 'diff-add', lineNo: j + 1 }); j++; }
-  }
-  while (i < n) { lines.push({ text: a[i], cls: 'diff-del', lineNo: i + 1 }); i++; }
-  while (j < m) { lines.push({ text: b[j], cls: 'diff-add', lineNo: j + 1 }); j++; }
-  return lines;
-}
-
-function countDiff(diffLineList) {
-  let added = 0, removed = 0;
-  for (const l of diffLineList) {
-    if (l.cls === 'diff-add') added++;
-    else if (l.cls === 'diff-del') removed++;
-  }
-  return { added, removed };
-}
-
-function diffSummaryText({ added, removed }) {
-  return `Added ${added} line${added === 1 ? '' : 's'}, removed ${removed} line${removed === 1 ? '' : 's'}`;
-}
-
-// File extension -> Prism.js language id (public/vendor/prism/, loaded as
-// classic globals by index.html). Unmapped/unknown extensions fall back to
-// plain text rather than guessing - see highlightSource.
-const LANG_BY_EXT = {
-  js: 'javascript', mjs: 'javascript', cjs: 'javascript', jsx: 'jsx',
-  ts: 'typescript', mts: 'typescript', cts: 'typescript', tsx: 'tsx',
-  json: 'json', jsonc: 'json',
-  sh: 'bash', bash: 'bash', zsh: 'bash',
-  py: 'python', pyw: 'python',
-  c: 'c', h: 'c',
-  cpp: 'cpp', cc: 'cpp', cxx: 'cpp', hpp: 'cpp', hh: 'cpp', hxx: 'cpp',
-  go: 'go', rs: 'rust', java: 'java', sql: 'sql', cs: 'csharp',
-  yml: 'yaml', yaml: 'yaml',
-  md: 'markdown', markdown: 'markdown',
-  css: 'css',
-  html: 'markup', htm: 'markup', xml: 'markup', svg: 'markup', vue: 'markup',
-};
-
-export function langFromPath(filePath) {
-  if (typeof filePath !== 'string') return null;
-  const m = /\.([a-zA-Z0-9]+)$/.exec(filePath);
-  return m ? (LANG_BY_EXT[m[1].toLowerCase()] || null) : null;
 }
 
 // Prism.highlight() escapes the source itself before tokenizing, so the
@@ -589,6 +615,37 @@ function highlightSource(code, lang) {
   }
 }
 
+// Per-file line counts for a file-editing tool call, for the detail pane's
+// Changes table. [] for any other tool. Multi-file `changes` payloads (Grok/
+// Codex) carry no line counts the cockpit can trust, so those rows are
+// path-only (added/removed null) rather than guessed.
+export function summarizeFileChange(name, input) {
+  if (!input || typeof input !== 'object') return [];
+  if (name === 'Edit' && Array.isArray(input.changes)) {
+    return input.changes
+      .map((change) => change?.path || change?.file_path || change?.filename)
+      .filter(Boolean)
+      .map((path) => ({ path, added: null, removed: null }));
+  }
+  if (name === 'Edit' && typeof input.file_path === 'string') {
+    return [{ path: input.file_path, ...countDiff(diffLines(input.old_string, input.new_string)) }];
+  }
+  if (name === 'MultiEdit' && typeof input.file_path === 'string' && Array.isArray(input.edits)) {
+    const totals = input.edits.reduce((acc, edit) => {
+      const c = countDiff(diffLines(edit.old_string, edit.new_string));
+      return { added: acc.added + c.added, removed: acc.removed + c.removed };
+    }, { added: 0, removed: 0 });
+    return [{ path: input.file_path, ...totals }];
+  }
+  if (name === 'Write') {
+    const path = input.file_path || input.target_file || input.path;
+    if (!path) return [];
+    const content = typeof input.content === 'string' ? input.content : '';
+    return [{ path, added: content ? content.split('\n').length : 0, removed: 0 }];
+  }
+  return [];
+}
+
 // The row's "brief args" cell, e.g. file_path: "package.json" - just the key:
 // value fragment, not wrapped in `name(...)`, since .tool-row-name already
 // prints the tool name right before this in the same row (used to be
@@ -596,6 +653,12 @@ function highlightSource(code, lang) {
 // collapsed block label with no separate name element next to it).
 function summarizeToolInput(name, input) {
   if (!input || typeof input !== 'object') return '';
+  if (name === 'Edit' && Array.isArray(input.changes)) {
+    const paths = input.changes.map((change) => change?.path || change?.file_path || change?.filename).filter(Boolean);
+    const labels = paths.slice(0, 3).map(basenameForDisplay);
+    const suffix = paths.length > labels.length ? ` +${paths.length - labels.length} more` : '';
+    return `${paths.length} file${paths.length === 1 ? '' : 's'}${labels.length ? `: ${labels.join(', ')}` : ''}${suffix}`;
+  }
   if (name === 'Edit' && typeof input.file_path === 'string') {
     const { added, removed } = countDiff(diffLines(input.old_string, input.new_string));
     return `${input.file_path} (+${added} -${removed})`;
@@ -607,15 +670,48 @@ function summarizeToolInput(name, input) {
     }, { added: 0, removed: 0 });
     return `${input.file_path} (+${totals.added} -${totals.removed})`;
   }
-  const preferredKeys = ['file_path', 'path', 'command', 'pattern', 'query', 'url', 'prompt'];
+  const preferredKeys = ['file_path', 'target_file', 'path', 'command', 'pattern', 'query', 'url', 'prompt'];
   const key = preferredKeys.find((k) => k in input) || Object.keys(input)[0];
   if (!key) return '';
   // JSON.stringify(undefined) returns the value undefined, not a string
   // (e.g. a key explicitly set to undefined) - String() coalesces it to the
   // literal text "undefined" instead of crashing on .length below.
-  const value = typeof input[key] === 'string' ? input[key] : String(JSON.stringify(input[key]));
+  const rawValue = typeof input[key] === 'string' ? input[key] : String(JSON.stringify(input[key]));
+  const value = isPathKey(key) ? basenameForDisplay(rawValue)
+    : key === 'command' ? commandForDisplay(rawValue) : rawValue;
   const truncated = value.length > 80 ? `${value.slice(0, 80)}…` : value;
-  return `${key}: ${JSON.stringify(truncated)}`;
+  return `${key}: ${quoteForSummary(truncated)}`;
+}
+
+function isPathKey(key) {
+  return key === 'path' || key === 'file_path' || key === 'target_file';
+}
+
+function quoteForSummary(value) {
+  // Human summary, not a round-trippable literal: keep quotes, do not
+  // JSON-escape backslashes (Windows paths would show as D:\\foo).
+  return `"${String(value).replace(/"/g, '\\"')}"`;
+}
+
+function basenameForDisplay(value) {
+  return value.split(/[\\/]/).filter(Boolean).pop() || value;
+}
+
+function pathArgumentValue(name, input) {
+  if (!input || typeof input !== 'object') return '';
+  if (name === 'Edit' && Array.isArray(input.changes)) {
+    return input.changes.map((change) => change?.path || change?.file_path || change?.filename).filter(Boolean).join('\n');
+  }
+  if (name === 'Edit' || name === 'MultiEdit') return typeof input.file_path === 'string' ? input.file_path : '';
+  const key = ['file_path', 'target_file', 'path'].find((candidate) => typeof input[candidate] === 'string');
+  return key ? input[key] : '';
+}
+
+function commandForDisplay(value) {
+  // Codex on Windows often reports the launcher rather than the useful
+  // command: `powershell.exe -Command <payload>`. Keep only the payload in
+  // the compact row; the complete invocation remains in the tooltip.
+  return unwrapLauncher(value);
 }
 
 function renderUser(container, message, onRewindClick, hasFileCheckpointing, rewindLabel, timestampMs = null, toolOpts = {}) {
@@ -627,12 +723,10 @@ function renderUser(container, message, onRewindClick, hasFileCheckpointing, rew
     // prompt back) - turnIndex is minted synchronously at send time, so
     // the rewind button can attach immediately, no waiting on anything.
     closeGroup(container); // a real message from you ends whatever tool run preceded it
-    // A resumed session (terminal-started or a prior cockpit run) never has
-    // file snapshots for its earlier turns - enableFileCheckpointing can't
-    // apply retroactively (plan Decisions). Label the button honestly
-    // rather than offering a file revert that server-side just no-ops
-    // (registry.rewind() checks the same flag and skips rewindFiles).
-    // Grok has no Claude-style file rewind, so the caller passes
+    // A resumed session never has file snapshots for its earlier turns -
+    // enableFileCheckpointing can't apply retroactively - so the button is
+    // labeled honestly rather than offering a revert that server-side just
+    // no-ops. Grok has no Claude-style file rewind, so its caller passes
     // rewindLabel ("fork back to here") instead of this Claude default.
     const label = rewindLabel
       || (hasFileCheckpointing ? '⟲ rewind here' : '⟲ rewind here (conversation only)');
@@ -663,12 +757,10 @@ function renderUser(container, message, onRewindClick, hasFileCheckpointing, rew
         if (record) {
           updateToolCallRow(record);
         } else {
-          // No matching tool_use in this container - real limitation, not a
-          // bug: see appendOrphanResultRow's own comment. Retain the result
-          // text/error (not just render a placeholder) so that if "Load
-          // earlier history" later pulls in the missing tool_use, the merge
-          // step below can retroactively complete this record instead of
-          // leaving a permanently-pending orphan.
+          // No matching tool_use here (see appendOrphanResultRow). Retain
+          // the result text/error, not just a placeholder, so a later
+          // "Load earlier history" merge can retroactively complete this
+          // record instead of leaving a permanently-pending orphan.
           const parent = getOrOpenGroup(container).inner;
           const orphanRow = appendOrphanResultRow(container, block, parent);
           recordOrphanResult(container, block.tool_use_id, { resultText, isError, resultAtMs, rowEl: orphanRow });
@@ -713,7 +805,11 @@ function openGroup(container, firedAtMs = null) {
   if (autoCollapsePreviousGroup) {
     const existing = groupsByContainer.get(container) || [];
     const previous = existing[existing.length - 1];
-    if (previous && previous.expanded) setGroupExpanded(previous, false);
+    // dataset.keepOpen means a chart-bar click just expanded this group to
+    // show the caller something - skip the auto-fold while it's set, or a
+    // tool call landing a beat later would yank the group shut mid-click
+    // (and could leave positionHighlights measuring a zero-height node).
+    if (previous && previous.expanded && !previous.wrap.dataset.keepOpen) setGroupExpanded(previous, false);
   }
 
   const wasAtBottom = isScrolledToBottom(container);
@@ -726,12 +822,10 @@ function openGroup(container, firedAtMs = null) {
   const roleText = document.createElement('span');
   roleText.className = 'role-text';
   const usageMetaText = document.createElement('span');
-  // group-usage-meta (in addition to the plain .usage-meta every other row
-  // type uses) carries the margin-left: auto that pins this whole trailing
-  // cluster - cost/tokens then fired-at time, in that order - to the row's
-  // right edge as one unit; .group-time deliberately has no margin of its
-  // own so it just sits adjacent to usageMetaText instead of each fighting
-  // over the same auto-margin space.
+  // group-usage-meta carries the margin-left: auto that pins the trailing
+  // cost/tokens + fired-at cluster to the row's right edge as one unit;
+  // .group-time has no margin of its own so it just sits adjacent instead
+  // of both fighting over the same auto-margin space.
   usageMetaText.className = 'usage-meta group-usage-meta';
   const timeText = document.createElement('span');
   timeText.className = 'group-time';
@@ -742,21 +836,19 @@ function openGroup(container, firedAtMs = null) {
   container.append(wrap);
   if (wasAtBottom) container.scrollTop = container.scrollHeight;
 
-  // Sums every tool call's usage into one figure on the group's own row -
-  // visible whether the group is collapsed or expanded (unlike each tool
-  // call's own .usage-meta, which only shows once its block is expanded),
-  // so "what did this run cost" doesn't require opening anything. Deduped
-  // by object identity (countedUsageInfos), not tool count: one assistant
-  // message emitting several tool_use blocks in a row shares one usage
-  // figure (addToolCallToGroup below), and counting it once per block would
-  // inflate the sum by however many tool calls that single API call made.
+  // Sums every tool call's usage into one figure, visible collapsed or
+  // expanded, so "what did this run cost" needs no opening. Deduped by
+  // object identity (countedUsageInfos): one assistant message can emit
+  // several tool_use blocks sharing a single usage figure, and counting it
+  // per block would inflate the sum by however many calls it made.
   const group = {
-    wrap, inner, roleText, usageMetaText, timeText, toolNames: [], expanded: true,
+    wrap, inner, roleText, usageMetaText, timeText, calls: [], callsById: new Map(), expanded: true,
     usage: { costUsd: 0, inputTokens: 0, outputTokens: 0 },
     countedUsageInfos: new Set(),
     container, firedAtMs, // when the run started - set once at creation, never touched by later calls joining the same group
   };
   wrap.classList.add('expanded'); // groups open by default
+  wrap._group = group; // lets updateToolCallRow reach the group from a row
   wrap.addEventListener('click', () => setGroupExpanded(group, !group.expanded));
 
   openGroupByContainer.set(container, group);
@@ -770,15 +862,15 @@ function closeGroup(container) {
   openGroupByContainer.delete(container);
 }
 
-// Opens (or reuses) the container's current group, records the tool call
-// (and its originating message's usage, if any - see openGroup's comment)
-// in its summary, and returns the DOM node its one-line row (appendToolCallRow)
-// should render into (instead of the top-level container). firedAtMs only
-// takes effect the moment a *new* group is opened (openGroup's own default
-// param) - joining an already-open group never overwrites its start time.
-function addToolCallToGroup(container, name, usageInfo, firedAtMs) {
+// Opens (or reuses) the container's current group and returns the DOM node
+// its row should render into instead of the top-level container. firedAtMs
+// only takes effect for a *new* group - joining an already-open one never
+// overwrites its start time.
+function addToolCallToGroup(container, block, usageInfo, firedAtMs) {
   const group = getOrOpenGroup(container, firedAtMs);
-  group.toolNames.push(name);
+  const call = { id: block.id, name: block.name, brief: briefForHeader(block.name, block.input), hint: '' };
+  group.calls.push(call);
+  group.callsById.set(block.id, call);
   if (usageInfo && !group.countedUsageInfos.has(usageInfo)) {
     group.countedUsageInfos.add(usageInfo);
     group.usage.costUsd += usageInfo.costUsd;
@@ -795,29 +887,41 @@ function addToolCallToGroup(container, name, usageInfo, firedAtMs) {
 // color for the whole row can't carry that.
 function renderGroupSummary(group) {
   group.roleText.textContent = '';
-  group.toolNames.forEach((name, i) => {
-    if (i > 0) group.roleText.append(document.createTextNode(' → '));
+  const appendName = (name) => {
     const span = document.createElement('span');
     span.className = 'group-tool-name';
     span.dataset.toolKind = classifyTool(name);
     span.textContent = name;
     group.roleText.append(span);
-  });
+  };
+  if (group.calls.length <= GROUP_DETAIL_MAX_CALLS) {
+    // Few calls: spell out each one (name, target, result hint) so the
+    // folded row already says what was done.
+    group.calls.forEach((call, i) => {
+      if (i > 0) group.roleText.append(document.createTextNode(' → '));
+      appendName(call.name);
+      const detail = [call.brief, call.hint && `(${call.hint})`].filter(Boolean).join(' ');
+      if (detail) group.roleText.append(document.createTextNode(` ${detail}`));
+    });
+  } else {
+    // Many calls: per-tool counts, in first-seen order.
+    const counts = new Map();
+    for (const call of group.calls) counts.set(call.name, (counts.get(call.name) || 0) + 1);
+    [...counts].forEach(([name, n], i) => {
+      if (i > 0) group.roleText.append(document.createTextNode(' · '));
+      appendName(name);
+      group.roleText.append(document.createTextNode(` ×${n}`));
+    });
+  }
   // Blank until the first priced tool call lands (most groups' first call
   // is a real API turn, but nothing guarantees it) - showing "$0.00, 0 in,
   // 0 out" in that gap would read as a real (if boring) number rather than
   // "nothing counted yet".
   const hasUsage = group.usage.costUsd > 0 || group.usage.inputTokens > 0 || group.usage.outputTokens > 0;
   group.usageMetaText.textContent = hasUsage ? formatUsageInline(group.usage) : '';
-  // Its own span (index.html's .group-time), not appended into roleText -
-  // lets it sit dim/small/right-aligned regardless of roleText's own
-  // hover/expanded color changes, and regardless of how long the tool-name
-  // list runs. Replaces the old "click to expand"/"click to collapse" hint
-  // text (the row's still just as clickable, it just no longer says so) -
-  // when the group started is more useful at a glance than a reminder of an
-  // interaction most users find on their own. Always shown, expanded or
-  // not, unlike the old hint's collapsed-only dedup logic - there's nothing
-  // to dedup, every group has its own distinct start time.
+  // Its own span, not appended into roleText - sits dim/small/right-aligned
+  // regardless of roleText's own hover/expanded state or how long the
+  // tool-name list runs. Always shown, expanded or not.
   group.timeText.textContent = group.firedAtMs != null ? formatClock(group.firedAtMs) : '';
 }
 
@@ -828,20 +932,11 @@ function setGroupExpanded(group, expanded) {
   renderGroupSummary(group);
 }
 
-// Plain string -> textContent, same as before. { lines } (diff output from
-// formatToolInput) -> one colored div per line, reusing the diff-view.js
-// classes (diff-add/diff-del/diff-hunk/diff-meta/diff-ctx) so an expanded
-// Edit/MultiEdit reads like the terminal's own diff instead of raw JSON.
-// `hint`, when given, renders as a trailing .expand-hint span in the same flex row
-// as the content (index.html's `.body.with-hint`) - unused today (nothing
-// still renders a collapsed-with-hint block; the click-to-collapse
-// interaction that used this is gone), kept because renderBody is exported
-// and reused as a generic content renderer (detail-pane.js's Payload/Result
-// tabs) where a future caller passing a hint should still work correctly.
-// Above this many changed/context rows, a diff payload renders collapsed
-// behind a "show full diff" toggle instead of dumping the whole thing inline -
-// a single large rewrite (or a MultiEdit touching many spots) otherwise pushes
-// the rest of the transcript off screen every time its row is expanded.
+// { lines } (diff output) -> one colored div per line, reusing
+// diff-view.js's classes. `hint` is unused today but kept since renderBody
+// is also reused as a generic content renderer elsewhere. Above this many
+// changed rows a diff renders collapsed behind a toggle instead of pushing
+// the rest of the transcript off screen.
 const DIFF_COLLAPSE_THRESHOLD = 40;
 
 export function renderBody(body, content, hint = null, markdown = false) {
@@ -857,12 +952,9 @@ export function renderBody(body, content, hint = null, markdown = false) {
     renderCodeBlock(body, content.header, content.code, content.lang);
     return;
   }
-  // Markdown path - assistant reply text (renderAssistant) and delegated
-  // /ask replies (renderUser). Ignores `hint`: nothing calls this with both
-  // today (see renderBody's own module comment on `hint` being otherwise
-  // unreachable), and mixing the two would need the markdown fragment
-  // squeezed into .body-content's flex row instead of owning the whole body
-  // element.
+  // Markdown path ignores `hint` - nothing calls this with both today, and
+  // mixing the two would need the markdown fragment squeezed into
+  // .body-content's flex row instead of owning the whole body element.
   if (markdown && typeof content === 'string') {
     body.className = 'body markdown-body';
     body.textContent = '';
@@ -885,19 +977,10 @@ export function renderBody(body, content, hint = null, markdown = false) {
   body.textContent = content ?? '';
 }
 
-// Diff lines from diffLines/formatToolInput -> one row per line. Rows with a
-// `lineNo` (actual diff content) get a gutter + marker + text layout so CSS
-// can tint the whole row (terminal-`/diff`-style block highlight instead of
-// just colored glyphs); rows without one (file path header, `@@ edit N @@`,
-// the "Added X, removed Y" summary) render as plain full-width divs like
-// before. Past DIFF_COLLAPSE_THRESHOLD content rows, the diff itself renders
-// behind a click-to-expand toggle so a large rewrite doesn't dominate the pane.
-// `lang`, when Prism has a grammar loaded for it (public/vendor/prism/), gets
-// each row's text syntax-highlighted independently - old_string/new_string
-// are already fragments, not whole files, so tokenizing line-by-line (rather
-// than the fragment as a whole) can occasionally mis-highlight right at a
-// construct that spans the fragment's edge (e.g. a block comment); accepted
-// tradeoff, same one line-based diff highlighters generally make.
+// Rows with a `lineNo` get a gutter + marker + text layout so CSS can tint
+// the row; rows without one (header, `@@ edit N @@`, summary) render as
+// plain divs. `lang` highlights each row independently, which can
+// occasionally mis-highlight at a fragment's edge - an accepted tradeoff.
 function renderDiffLines(body, lines, lang) {
   const diffLineCount = lines.filter((l) => l.lineNo != null).length;
   if (diffLineCount <= DIFF_COLLAPSE_THRESHOLD) {
@@ -978,14 +1061,10 @@ function renderCodeBlock(body, header, code, lang) {
   body.append(pre);
 }
 
-// `parent` is the DOM node the block is actually inserted into - defaults
-// to `container`, but a grouped tool call/result passes a group's inner
-// node instead. `container` always stays the scroll-position/registry
-// reference regardless of where the block physically lands, since `parent`
-// is always a descendant of it.
-//
-// joinStreamText lives in src/stream-join.js (served as /stream-join.js) -
-// Grok token join, also used by grok-messages.js.
+// `parent` is the DOM node the block is inserted into - defaults to
+// `container`, but a grouped tool call/result passes a group's inner node
+// instead. `container` always stays the scroll-position/registry reference
+// regardless of where the block physically lands.
 
 // If the last block in `container` is already the same kind of streamed
 // assistant/thinking card, append `text` onto it and return true. Used
@@ -999,7 +1078,6 @@ function appendToLastStreamBlock(container, cls, text, markdown) {
   if (!last || !last.classList.contains('msg') || !last.classList.contains(cls) || last.classList.contains('delegated-reply')) return false;
   const body = last.querySelector('.body');
   if (!body) return false;
-  const wasAtBottom = isScrolledToBottom(container);
   if (markdown) {
     const prev = Object.prototype.hasOwnProperty.call(body.dataset, 'rawText')
       ? body.dataset.rawText
@@ -1007,11 +1085,16 @@ function appendToLastStreamBlock(container, cls, text, markdown) {
     if (!fenceTrackerByBody.has(body)) fenceTrackerByBody.set(body, createFenceTracker());
     const next = joinStreamText(prev, text, fenceTrackerByBody.get(body));
     body.dataset.rawText = next;
-    renderBody(body, next, null, true);
-  } else {
-    if (!fenceTrackerByBody.has(body)) fenceTrackerByBody.set(body, createFenceTracker());
-    body.textContent = joinStreamText(body.textContent ?? '', text, fenceTrackerByBody.get(body));
+    // Only the just-arrived delta is checked for a fence delimiter (not the
+    // whole accumulated `next`), so this stays O(chunk) instead of O(total)
+    // per chunk on a long reply.
+    const forceNow = text.includes('```') || text.includes('~~~');
+    scheduleMarkdownRender(container, body, next, forceNow);
+    return true;
   }
+  const wasAtBottom = isScrolledToBottom(container);
+  if (!fenceTrackerByBody.has(body)) fenceTrackerByBody.set(body, createFenceTracker());
+  body.textContent = joinStreamText(body.textContent ?? '', text, fenceTrackerByBody.get(body));
   if (wasAtBottom) container.scrollTop = container.scrollHeight;
   return true;
 }

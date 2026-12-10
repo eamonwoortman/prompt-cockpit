@@ -342,7 +342,7 @@ function checkModels(d, errors, warnings) {
     if (entry.provider !== 'claude') errors.push({ path: `${base}.provider`, message: 'provider must be "claude" in v1' });
     if (!isNonEmptyString(entry.model)) {
       errors.push({ path: `${base}.model`, message: 'model is required' });
-    } else if (costForUsage(entry.model, { input_tokens: 1, output_tokens: 1 }) === null) {
+    } else if (costForUsage(entry.model, { input_tokens: 1, output_tokens: 1 })?.cost == null) {
       warnings.push({ path: `${base}.model`, message: `"${entry.model}" is unpriced; budget falls back to tokens` });
     }
     if (!isPositiveInt(entry.maxTurns)) errors.push({ path: `${base}.maxTurns`, message: 'maxTurns must be a positive integer' });

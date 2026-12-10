@@ -74,7 +74,7 @@ export function summarizeUsage(rows, { truncated = false } = {}) {
     const entry = (out.byModel[key] ??= { costUsd: null, tokens: 0 });
     entry.tokens += tokens;
     const priced = model ? costForUsage(model, usage) : null;
-    if (priced) {
+    if (priced?.cost != null) {
       entry.costUsd = (entry.costUsd ?? 0) + priced.cost;
       out.knownCostUsd += priced.cost;
     } else if (!out.unpricedModels.includes(key)) {

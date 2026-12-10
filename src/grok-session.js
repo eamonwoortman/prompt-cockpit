@@ -1,13 +1,24 @@
 // Long-lived Grok session via `grok agent stdio` (ACP). Same handle shape
 // as session.js so the registry can treat both providers the same.
 import { randomUUID } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { spawnGrokAgent, killGrokProcess } from './grok-acp.js';
+import { grokBillingToPanel } from './grok-rate-limits.js';
 import { acpUpdateToMessages, turnResultMessage, pickPermissionOption, grokPermissionAction } from './grok-messages.js';
 import { createGrokExtensions } from './grok-extensions.js';
+import { commandHasGitPush, evaluateGitGuardCommand, guardDeniedMessage, shellCommandFromToolInput } from './git-commit-guard.js';
 import { createResultEpochTracker } from './result-epoch.js';
 import { getChildTracker } from './child-tracker.js';
+import { rootFolderGuard } from './root-folder-guard.js';
 
-const CLIENT_INFO = { name: 'claude-prompt-cockpit', version: '0.1.0' };
+// Read at load rather than hardcoded: a "keep in sync" comment here drifted
+// silently for two releases before anyone noticed.
+const PACKAGE_VERSION = JSON.parse(
+  readFileSync(new URL('../package.json', import.meta.url), 'utf8'),
+).version;
+// Identifies the product, not the npm package: 'claude-prompt-cockpit' predates
+// Grok and Codex and read as the wrong tool in an ACP trace.
+const CLIENT_INFO = { name: 'prompt-cockpit', version: PACKAGE_VERSION };
 
 // Fork copies the parent onto disk; the child is not loaded in the parent
 // agent process (`_x.ai/rewind/points` on the new id returns Resource not
@@ -41,6 +52,21 @@ export async function rewindGrokSession({
       // already dead
     }
   }
+}
+
+// ACP session/new + session/load `mcpServers` entry for the cockpit HTTP MCP
+// endpoint. Additive: Grok merges it with the user's own configured servers.
+// ACP's McpServerHttp has no per-tool timeout field, so none is set.
+export function cockpitMcpServers(cockpitMcp) {
+  if (!cockpitMcp) return [];
+  return [
+    {
+      type: 'http',
+      name: 'cockpit',
+      url: cockpitMcp.url,
+      headers: [{ name: 'Authorization', value: `Bearer ${cockpitMcp.token}` }],
+    },
+  ];
 }
 
 function unsupported(name) {
@@ -79,6 +105,7 @@ export function startGrokSession({
   connectImpl = spawnGrokAgent,
   grokExtensionsImpl,
   rewindExistingImpl = rewindGrokSession,
+  cockpitMcp,
 }) {
   const grokExtensions = grokExtensionsImpl || createGrokExtensions({ cwd });
   let currentMode = permissionMode || 'default';
@@ -111,6 +138,12 @@ export function startGrokSession({
   // still queued or running - mid-turn that minted two promptIndexes
   // for one message (promptIndex 2 and 3, same body, ~4s apart).
   let openPromptText = null;
+  // queueId -> text for a turn pushInput() has minted but runPrompt()
+  // hasn't started yet (i.e. queued behind promptTail, not the one
+  // currently in flight - removed the instant its own runPrompt begins,
+  // same "shift on start" convention createInputQueue and
+  // codex-session.js's pending array use). Backs listQueue().
+  const queuedEntries = new Map();
   const resultEpoch = createResultEpochTracker();
   // A turn's bill can arrive twice: `_x.ai/session_notification`
   // (turn_completed) during the prompt, and again on the prompt result's
@@ -166,12 +199,11 @@ export function startGrokSession({
         // `_x.ai/session_notification`. The on-disk updates.jsonl rewrites
         // that same event as `_x.ai/session/update`. Accept both.
         if (!isSessionUpdateNotification(method)) return;
-        // Claude never streams the prompt back, so session.js local-echoes.
-        // Grok does emit user_message_chunk for the same turn pushInput
-        // already echoed. Forwarding it painted a second "You" bubble on
-        // every Enter (confirmed against this session's updates.jsonl:
-        // one promptIndex, two bubbles). History still reads the chunk
-        // from disk via grok-history.js - this is live-only.
+        // Claude never streams the prompt back (session.js local-echoes it).
+        // Grok emits user_message_chunk for the same turn pushInput already
+        // echoed - forwarding it paints a duplicate "You" bubble. History
+        // still reads the chunk from disk via grok-history.js; this is
+        // live-only.
         if (update.sessionUpdate === 'user_message_chunk') return;
         for (const message of acpUpdateToMessages(update, sessionId, { model })) {
           if (message.message && message.message.usage) {
@@ -192,11 +224,11 @@ export function startGrokSession({
       });
 
       if (resume) {
-        const loaded = await client.request('session/load', { sessionId: resume, cwd, mcpServers: [] });
+        const loaded = await client.request('session/load', { sessionId: resume, cwd, mcpServers: cockpitMcpServers(cockpitMcp) });
         sessionId = resume;
         applyModelCatalog(loaded);
       } else {
-        const created = await client.request('session/new', { cwd, mcpServers: [] });
+        const created = await client.request('session/new', { cwd, mcpServers: cockpitMcpServers(cockpitMcp) });
         sessionId = created && created.sessionId ? created.sessionId : sessionId;
         applyModelCatalog(created);
       }
@@ -243,6 +275,48 @@ export function startGrokSession({
   async function handlePermission(params) {
     const toolCall = params.toolCall || {};
     const options = params.options || [];
+    const command = shellCommandFromToolInput(toolCall.rawInput) || shellCommandFromToolInput(toolCall);
+    const commandTool = toolCall.kind === 'execute'
+      || /^(bash|shell|exec|command|terminal)$/i.test(toolCall.toolName || '')
+      || Boolean(command);
+    if (commandTool && command) {
+      const rootDenial = await rootFolderGuard(command, toolCall.rawInput?.cwd || cwd);
+      if (rootDenial) {
+        onMessage({ ...guardDeniedMessage(sessionId, rootDenial), decision_reason: rootDenial });
+        const optionId = pickPermissionOption(options, false);
+        return { outcome: optionId ? { outcome: 'selected', optionId } : { outcome: 'cancelled' } };
+      }
+    }
+    if (commandTool && command && commandHasGitPush(command)) {
+      if (!onApprovalRequest) return { outcome: { outcome: 'cancelled' } };
+      return new Promise((resolve) => {
+        approvalSeq += 1;
+        const requestId = toolCall.toolCallId || `git-push-${approvalSeq}`;
+        pendingApprovals.set(requestId, { resolve, options });
+        onApprovalRequest({
+          requestId,
+          approvalKind: 'git-push',
+          toolName: 'GitPush',
+          displayName: 'Git push',
+          title: 'Review this Git push',
+          input: { command, cwd: toolCall.rawInput?.cwd || cwd },
+        });
+      });
+    }
+    if (commandTool && command) {
+      let guardResult;
+      try {
+        const commandCwd = typeof toolCall.rawInput?.cwd === 'string' ? toolCall.rawInput.cwd : cwd;
+        guardResult = await evaluateGitGuardCommand(command, commandCwd);
+      } catch (err) {
+        guardResult = { blocked: true, reason: `Cockpit could not read its git guard settings: ${err.message || err}` };
+      }
+      if (guardResult.blocked) {
+        onMessage(guardDeniedMessage(sessionId, guardResult.reason));
+        const optionId = pickPermissionOption(options, false);
+        return { outcome: optionId ? { outcome: 'selected', optionId } : { outcome: 'cancelled' } };
+      }
+    }
     const action = grokPermissionAction(currentMode, toolCall);
     if (action === 'allow' || action === 'deny') {
       const optionId = pickPermissionOption(options, action === 'allow');
@@ -276,15 +350,20 @@ export function startGrokSession({
 
   async function runPrompt(text, meta) {
     await ready;
+    // No longer "queued" the instant it actually starts - same convention
+    // as codex-session.js's pending.shift() and session.js's
+    // createInputQueue's pump(), both of which drop an entry from their own
+    // queue the moment it stops waiting and starts running.
+    queuedEntries.delete(meta.queueId);
     let didConsume = false;
     const consume = () => {
       if (didConsume) return { meta: null, stale: false };
       didConsume = true;
       return resultEpoch.consume(meta);
     };
-    // Abandoned before it started (forceIdle while this was queued on
-    // promptTail): do not send session/prompt, but still consume so a
-    // later live turn's result cannot FIFO-match this slot.
+    // Abandoned before it started (interrupt/forceIdle while this was
+    // queued on promptTail): do not send session/prompt, but still consume
+    // so a later live turn's result cannot FIFO-match this slot.
     if (closed || !connection || meta.epoch !== resultEpoch.epoch) {
       consume();
       return;
@@ -322,11 +401,11 @@ export function startGrokSession({
   }
 
   function pushInput(text) {
-    // `null` specifically means "did not enqueue anything - no result will
-    // ever come for this call". session-registry.js's pushTurn checks for
-    // this exact sentinel to decide whether to add a pendingResultTags
-    // entry (see the 2026-08-24 review finding #2). Success returns a
-    // queueId so registry matching is not positional-only.
+    // `null` means nothing was enqueued - no result will ever come for
+    // this call. session-registry.js's pushTurn checks for this exact
+    // sentinel to decide whether to register a delegation tag for the
+    // turn. Success returns a queueId so registry matching isn't
+    // positional-only.
     if (closed) return null;
     // Same body already queued or running: a second Enter (or Grok treating
     // mid-turn session/prompt as queue+send-now plus our chained retry)
@@ -334,6 +413,7 @@ export function startGrokSession({
     if (openPromptText === text && pendingTurns > 0) return null;
     const queueId = randomUUID();
     const meta = resultEpoch.push(queueId);
+    queuedEntries.set(queueId, text);
     const wireMessage = {
       type: 'user',
       message: { role: 'user', content: text },
@@ -344,10 +424,12 @@ export function startGrokSession({
     openPromptText = text;
     onMessage({ ...wireMessage, turnIndex: turnCounter, queueId, _cockpitEpoch: meta.epoch, _cockpitQueueId: queueId });
     onStateChange('running');
-    // Cancel the in-flight prompt so the next session/prompt is not
-    // delivered on top of a still-running turn (that path cancelled the
-    // old turn and then recorded the new text twice).
-    if (promptInFlight) interrupt();
+    // Cancel the in-flight prompt so the next session/prompt doesn't land
+    // on top of a still-running turn (that path double-recorded the new
+    // text). Uses cancelInFlight(), not interrupt() - the full-drain
+    // version would wrongly invalidate the very turn this call is about
+    // to chain on promptTail.
+    if (promptInFlight) cancelInFlight();
     promptTail = promptTail.then(() => runPrompt(text, meta)).catch((err) => {
       if (closed) return;
       pendingTurns = Math.max(0, pendingTurns - 1);
@@ -380,20 +462,33 @@ export function startGrokSession({
     onStateChange('closed');
   }
 
-  // Cancels the in-flight prompt without tearing down the connection/process
-  // - same `session/cancel` notify close() already sends, minus the process
-  // kill and pendingApprovals wipe. runPrompt()'s `session/prompt` request
-  // resolves with stopReason 'cancelled' once the agent acts on it (already
-  // a recognized outcome - see turnResultMessage above), which drives
-  // pendingTurns/onStateChange back down through the normal path; nothing
-  // extra to do here.
-  async function interrupt() {
+  // Fire-and-forget cancel notify only - no epoch bump, no queue drain.
+  // The new turn's meta is stamped with the CURRENT epoch just before
+  // this runs, so bumping the epoch here would mark that brand-new turn
+  // stale too. Kept private - the Stop button needs interrupt()'s
+  // fuller drain instead.
+  function cancelInFlight() {
     if (closed || !sessionId || !connection) return;
     try {
       connection.client.notify('session/cancel', { sessionId });
     } catch {
       // process may already be gone
     }
+  }
+
+  // Stop means stop everything, not just the turn actively running.
+  // Grok has no real pull queue: pushInput() chains queued messages
+  // straight onto promptTail as already-attached `.then()`
+  // continuations, which would still fire if only the in-flight turn
+  // were cancelled. Bumping the epoch via forceIdle() skips them all.
+  async function interrupt() {
+    if (closed) return;
+    resultEpoch.forceIdle();
+    queuedEntries.clear();
+    pendingTurns = 0;
+    openPromptText = null;
+    cancelInFlight();
+    onStateChange('idle');
   }
 
   async function setMode(mode) {
@@ -450,22 +545,19 @@ export function startGrokSession({
     return { ...result, newSessionId: childId };
   }
 
-  // Queue-pane operations aren't meaningful here yet: grok
-  // sessions serialize pushInput() calls through `promptTail` (a plain
-  // promise chain), not a pull-based queue a turn can sit "in" and be
-  // inspected/reordered - there's nothing to list. Stubbed rather than
-  // omitted so registry callers get an empty-but-valid response instead of
-  // a thrown "not a function".
+  // queuedEntries tracks every turn pushInput() has minted that
+  // runPrompt() hasn't started yet. Order is insertion order, i.e. the
+  // order they'll actually run in - same guarantee session.js's own
+  // list() makes.
   function listQueue() {
-    return [];
+    return [...queuedEntries.entries()].map(([id, text]) => ({ id, text }));
   }
 
-  // Same debug capture as session.js's own debugSnapshot - see that
-  // comment. `promptTail` itself isn't inspectable (it's a plain Promise
-  // chain), but `promptInFlight`/`openPromptText` are the two fields that
-  // matter for telling "a real turn is running" apart from "the chain is
-  // stuck behind an interrupt that never resolved its session/prompt
-  // request" (see pushInput's interrupt()-then-chain comment above).
+  // Same debug capture as session.js's own debugSnapshot. `promptTail`
+  // itself isn't inspectable (a plain Promise chain), but
+  // `promptInFlight`/`openPromptText` are the two fields that matter for
+  // telling "a real turn is running" apart from "the chain is stuck
+  // behind an interrupt that never resolved its session/prompt request".
   function debugSnapshot() {
     return {
       pendingTurns,
@@ -477,18 +569,17 @@ export function startGrokSession({
     };
   }
 
-  // Same manual recovery as session.js's own forceIdle - see that comment
-  // for the failure mode. Local bookkeeping reset only, doesn't touch the
-  // process/connection.
+  // Same manual recovery as session.js's own forceIdle. Identical to
+  // interrupt() above - both mean "give up on everything in flight or
+  // queued, go idle now".
   function forceIdle() {
-    resultEpoch.forceIdle();
-    pendingTurns = 0;
-    if (openPromptText != null) openPromptText = null;
     interrupt();
-    onStateChange('idle');
   }
 
   return {
+    // See session.js's own `turns` comment - result-epoch.js owns turn
+    // identity for every provider, the registry keeps no copy.
+    turns: resultEpoch,
     pushInput,
     close,
     interrupt,
@@ -528,6 +619,12 @@ export function startGrokSession({
         // the live ACP call; set_config_option rejects these ids.
         await connection.client.request('session/set_mode', { sessionId, modeId: next });
         currentEffort = next;
+      },
+      grokRateLimits: async () => {
+        await ready;
+        if (closed || !connection) throw new Error('grok session is not ready');
+        const result = await connection.client.request('_x.ai/billing', {});
+        return grokBillingToPanel(result);
       },
       setMaxThinkingTokens: unsupported('setMaxThinkingTokens'),
       supportedCommands: () => grokExtensions.supportedCommands(),

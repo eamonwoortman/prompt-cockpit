@@ -23,11 +23,22 @@
 </head>
 <body data-screen="launcher">
   <header class="app-header">
-    <h1 id="appTitle"><a href="/?home=1" id="appTitleLink">Prompt Cockpit</a></h1>
+    <h1 id="appTitle" title="Prompt Cockpit">
+      <a href="/?home=1" id="appTitleLink" aria-label="Prompt Cockpit">
+        <svg class="app-logo" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 36" fill="none" aria-hidden="true" focusable="false">
+          <path class="app-logo-canopy" d="M8 27 11.5 14.5C13.2 8.8 17.6 5 24 5s10.8 3.8 12.5 9.5L40 27"/>
+          <path class="app-logo-prompt" d="m17 15 5 5-5 5m10 0h5"/>
+          <path class="app-logo-horizon" d="M5 30h38"/>
+          <path class="app-logo-panels" d="M9 34h8m14 0h8"/>
+        </svg>
+      </a>
+    </h1>
     <button type="button" id="sessionLabel"></button>
     <span id="sessionLabelError" class="mcp-error" hidden></span>
     <span id="modelBadge" class="model-badge session-chrome" hidden title="Model / reasoning effort / thinking budget in use"></span>
     <span id="rateLimitBanner" class="rate-limit-banner session-chrome" hidden></span>
+    <button type="button" id="chainOfferBtn" class="btn session-chrome" hidden title="Continue this session's work in a new session on your chain target"></button>
+    <span id="chainError" class="mcp-error" hidden></span>
     <div class="spacer"></div>
     <label id="autoContinueLabel" class="session-chrome" hidden title="When the plan usage limit rejects a turn, automatically send Continue once it resets">
       <input type="checkbox" id="autoContinueBtn" /> Auto-continue
@@ -53,6 +64,7 @@
 
   <div id="launcher" class="launcher-chrome">
     <form id="launcherForm" class="start-panel">
+      <span id="startSubscriptionError" class="subscription-error" role="alert" hidden></span>
       <label class="start-label" for="cwdInput">Project folder</label>
       <div class="cwd-row">
         <input id="cwdInput" type="text" placeholder="/path/to/project" />
@@ -64,11 +76,10 @@
         <button type="submit" id="startBtn" class="btn btn-primary" title="Start a new session">Start →</button>
       </div>
       <div class="start-row">
-        <div id="startProviderToggle" class="provider-toggle" role="radiogroup" aria-label="Provider" hidden></div>
-        <label class="visually-hidden" for="startProviderSelect">Provider</label>
-        <select id="startProviderSelect" title="Which coding agent to use">
-          <option value="claude">Claude</option>
-          <option value="grok">Grok</option>
+        <div id="startProviderToggle" class="provider-toggle" role="radiogroup" aria-label="Agent and account" hidden></div>
+        <label class="visually-hidden" for="startTargetSelect">Agent and account</label>
+        <select id="startTargetSelect" title="Which coding agent and account to use for this session">
+          <option value="claude:">Claude</option>
         </select>
         <label class="start-setting">Model
           <select id="startModelSelect"><option value="">Default model</option></select>
@@ -105,7 +116,7 @@
   </div>
 
   <div id="streamWrap" class="session-chrome">
-    <div id="stream"></div>
+    <div id="stream" role="log" aria-live="polite" aria-relevant="additions" aria-label="Conversation"></div>
     <div id="detailPane" class="detail-pane">
       <div id="detailPaneResizeHandle" class="detail-pane-resize-handle" title="Drag to resize"></div>
       <div class="detail-pane-header">
@@ -118,6 +129,7 @@
         <button type="button" class="detail-tab" data-tab="payload" role="tab" aria-selected="false" title="Show raw request payload">Payload</button>
         <button type="button" class="detail-tab" data-tab="result" role="tab" aria-selected="false" title="Show tool result">Result</button>
         <button type="button" class="detail-tab" data-tab="timing" role="tab" aria-selected="false" title="Show timing breakdown">Timing</button>
+        <button type="button" id="detailTabChanges" class="detail-tab" data-tab="changes" role="tab" aria-selected="false" title="Show files changed this session" hidden>Changes</button>
         <button type="button" id="detailTabTasks" class="detail-tab" data-tab="tasks" role="tab" aria-selected="false" title="Show the task list" hidden>Tasks</button>
         <button type="button" id="detailTabAgent" class="detail-tab" data-tab="agent" role="tab" aria-selected="false" title="Show the subagent's transcript" hidden>Agent</button>
         <button type="button" id="detailTabCompanion" class="detail-tab" data-tab="companion" role="tab" aria-selected="false" title="Show the worker's visual companion" hidden>Companion</button>
@@ -162,7 +174,8 @@
        Run history lives in the auto-pilot pane's Logs tab. -->
   <div id="notificationsPanel" role="menu" aria-labelledby="notificationsBtn" hidden></div>
   <div id="copyToast">Copied</div>
-  <div id="approvalBanner" class="session-chrome" hidden>
+  <div id="noticeToast" role="status" aria-live="polite"></div>
+  <div id="approvalBanner" class="session-chrome" role="alert" hidden>
     <div id="approvalPlain">
       <div id="approvalMessageRow">
         <strong id="approvalHeading"></strong>
@@ -196,6 +209,9 @@
       <button type="button" id="detailPaneToggleBtn" class="btn" title="Toggle the tool-call detail pane" aria-pressed="true">🔍 Detail pane</button>
       <button type="button" id="taskPanelToggleBtn" class="btn" title="Show the task list in the detail pane" aria-pressed="false" hidden>📋 Tasks</button>
       <button type="button" id="agentsBtn" class="btn" title="Choose a subagent to run this turn" aria-expanded="false" hidden>Agents</button>
+      <button type="button" id="compactBtn" class="btn session-chrome" title="Run /compact now to free up context">Compact</button>
+      <button type="button" id="copyLastBtn" class="btn session-chrome" title="Copy the most recent reply">Copy reply</button>
+      <button type="button" id="exportBtn" class="btn session-chrome" title="Download the whole transcript as markdown">Export .md</button>
     </div>
     <ul id="agentsList" hidden></ul>
   </div>
@@ -225,11 +241,14 @@
     <span id="stateLabel" class="state"><span id="stateIcon"></span></span>
     <button type="button" id="pendingTurnsBadge" class="session-chrome" hidden title="Turns cockpit still thinks are in flight. Click if nothing is actually running to force it back to idle."></button>
     <button type="button" id="stopBtn" class="session-chrome" hidden title="Cancel the running turn (Esc)">Stop</button>
+    <button type="button" id="toolRevealBtn" class="btn session-chrome" hidden aria-pressed="false" title="Tool calls are hidden by your Settings > Display choice. Click to reveal them so you can open one in the detail pane.">Show tool calls</button>
+    <button type="button" id="chainBtn" class="btn session-chrome" hidden title="Continue this session's work in a new session on another provider or account. This session stays open.">Chain to...</button>
+    <span id="chainMenu" class="session-chrome" hidden>
+      <label class="visually-hidden" for="chainMenuSelect">Chain target</label>
+      <select id="chainMenuSelect"></select>
+      <button type="button" id="chainGoBtn" class="btn" title="Start the new session in this folder and send it a summary of this one">Chain</button>
+    </span>
     <span id="statsPanel" hidden></span>
-    <button type="button" id="compactBtn" class="btn session-chrome" title="Run /compact now to free up context">Compact</button>
-    <button type="button" id="reportStuckBtn" class="btn session-chrome" title="Copy a diagnostic snapshot of the live session state (for reporting a stuck spinner or similar)">🐛 Report state</button>
-    <button type="button" id="copyLastBtn" class="btn session-chrome" title="Copy the most recent reply">Copy reply</button>
-    <button type="button" id="exportBtn" class="btn session-chrome" title="Download the whole transcript as markdown">Export .md</button>
   </div>
   <form id="compose" class="session-chrome">
     <div id="composeResizeHandle" title="Drag to resize"></div>
@@ -252,6 +271,21 @@
       <button type="submit" id="sendBtn" class="btn btn-primary" title="Send message">Send</button>
     </div>
   </form>
+
+  <dialog id="gitPushApprovalModal" class="modal" aria-labelledby="gitPushApprovalTitle">
+    <div class="modal-box">
+      <header class="modal-header"><strong id="gitPushApprovalTitle">Confirm Git push</strong></header>
+      <div class="modal-body">
+        <p>The AI wants to send commits to a remote repository. Review the command, then choose whether to allow this push.</p>
+        <pre id="gitPushCommand"></pre>
+        <p id="gitPushApprovalError" class="mcp-error" hidden></p>
+      </div>
+      <footer>
+        <button type="button" id="gitPushAllowBtn" class="btn btn-primary">Allow this push</button>
+        <button type="button" id="gitPushBlockBtn" class="btn" autofocus>Block this push</button>
+      </footer>
+    </div>
+  </dialog>
 
   <dialog id="dirBrowserModal" class="modal" aria-labelledby="dirBrowserTitle">
     <div class="modal-box">
@@ -404,16 +438,83 @@
     </div>
   </dialog>
 
+  <dialog id="promptSuggestionNagModal" class="modal" aria-labelledby="promptSuggestionNagTitle">
+    <div class="modal-box">
+      <header class="modal-header"><strong id="promptSuggestionNagTitle">Turn off Claude Code's prompt suggestions</strong></header>
+      <div class="modal-body">
+        <p>Your Claude Code settings still have <code>promptSuggestionEnabled</code> on. That feature makes an extra server-side call every turn to suggest your next prompt - but Cockpit already shows its own suggestion in the compose box, so that call is wasted here.</p>
+        <p>Add this to <code>~/.claude/settings.json</code> to turn it off:</p>
+        <pre><code>"promptSuggestionEnabled": false</code></pre>
+      </div>
+      <footer>
+        <button type="button" id="promptSuggestionNagDismissBtn" class="btn" title="Don't show this again">Got it, don't show again</button>
+      </footer>
+    </div>
+  </dialog>
+
+  <dialog id="updateAvailableModal" class="modal" aria-labelledby="updateAvailableTitle">
+    <div class="modal-box">
+      <header class="modal-header"><strong id="updateAvailableTitle">Update available</strong></header>
+      <div class="modal-body">
+        <p id="updateAvailableSummary"></p>
+        <pre><code id="updateAvailableCommand"></code></pre>
+        <p id="updateAvailableNote"></p>
+      </div>
+      <footer>
+        <button type="button" id="updateAvailableCopyBtn" class="btn" title="Copy the command">Copy command</button>
+        <button type="button" id="updateAvailableSnooze1Btn" class="btn" title="Don't show this again for 1 day">Snooze 1 day</button>
+        <button type="button" id="updateAvailableSnooze7Btn" class="btn" title="Don't show this again for 7 days">Snooze 1 week</button>
+        <button type="button" id="updateAvailableCloseBtn" class="btn" title="Close (won't show again for 4 hours)">Close</button>
+      </footer>
+    </div>
+  </dialog>
+
+  <dialog id="codexGitGuardSetupModal" class="modal" aria-labelledby="codexGitGuardSetupTitle">
+    <div class="modal-box">
+      <header class="modal-header"><strong id="codexGitGuardSetupTitle">Set up Git checks for AI sessions</strong></header>
+      <div class="modal-body">
+        <p>Codex can create commits and pull requests. Cockpit can stop those changes from adding an AI credit line, such as <code>Co-authored-by: Claude</code>, <code>Generated with Claude Code</code>, <code>Generated with Codex</code>, or <code>Generated with Grok</code>. It can also require commit messages to start with a short label, like <code>ui: fix spacing</code>.</p>
+        <p>Your choice is saved on this Cockpit server and applies to all projects and AI tools. Codex may run some commands without asking Cockpit first, so those commands may not be checked.</p>
+        <p>You can change this later in Settings &gt; Server.</p>
+      </div>
+      <footer>
+        <button type="button" id="codexGitGuardEnableBtn" class="btn btn-primary">Turn checks on</button>
+        <button type="button" id="codexGitGuardDisableBtn" class="btn">Leave them off</button>
+      </footer>
+    </div>
+  </dialog>
+
   <dialog id="settingsModal" class="modal" aria-labelledby="settingsTitle">
     <div class="modal-box">
       <header class="modal-header"><strong id="settingsTitle">Settings</strong></header>
       <div class="modal-body settings-body">
         <div class="settings-tabs" role="tablist">
           <button type="button" class="settings-tab active" data-settings-tab="project" role="tab" aria-selected="true" title="Project and session settings">Project</button>
+          <button type="button" class="settings-tab" data-settings-tab="server" role="tab" aria-selected="false" title="Cockpit server settings">Server</button>
           <button type="button" class="settings-tab" data-settings-tab="display" role="tab" aria-selected="false" title="Display and thinking settings">Display</button>
           <button type="button" class="settings-tab" data-settings-tab="mcp" role="tab" aria-selected="false" title="MCP server settings">MCP</button>
           <button type="button" class="settings-tab" data-settings-tab="plugins" role="tab" aria-selected="false" title="Plugin settings">Plugins</button>
-          <button type="button" class="settings-tab" data-settings-tab="stats" role="tab" aria-selected="false" title="Local usage stats across every project">Stats</button>
+          <button type="button" class="settings-tab" data-settings-tab="stats" role="tab" aria-selected="false" title="Local usage stats across Claude, Grok, and Codex sessions">Stats</button>
+        </div>
+
+        <div class="settings-tab-content">
+        <div class="settings-tab-panel" data-settings-tab-panel="server" role="tabpanel" hidden>
+          <div class="settings-section-header"><strong>Git commit guard</strong></div>
+          <label class="settings-row">
+            <span>Attribution guard</span>
+            <select id="gitGuardModeBtn">
+              <option value="commit">Block AI attribution on git commit / gh pr</option>
+              <option value="all">Block AI attribution anywhere</option>
+              <option value="off">Off</option>
+            </select>
+            <span class="hint" title="Cockpit stores this setting on the server for all projects and providers. It recognizes Co-Authored-By lines and common generated/created/written attribution for Claude, Codex, Grok, and other AI providers. 'git commit / gh pr' checks those command forms; 'anywhere' checks every shell command. Codex commands are checked when Codex asks Cockpit to approve them.">?</span>
+          </label>
+          <label class="settings-row">
+            <span>Validate scoped commit messages</span>
+            <input type="checkbox" id="gitCommitMessageValidationBtn" />
+            <span class="hint" title="When enabled, Cockpit checks git commit messages for scope: description format with optional short bullet lines. It inspects -m and -F messages and rejects editor or stdin messages it cannot inspect. Codex commands are checked when its app-server sends a command approval request.">?</span>
+          </label>
+          <div id="gitGuardError" class="mcp-error" hidden></div>
         </div>
 
         <div class="settings-tab-panel" data-settings-tab-panel="project" role="tabpanel">
@@ -424,16 +525,6 @@
             </div>
             <ul id="customFoldersList" class="settings-list"></ul>
           </div>
-          <label class="settings-row">
-            <span>Git commit guard</span>
-            <select id="gitGuardModeBtn">
-              <option value="commit">Block AI attribution on git commit / gh pr</option>
-              <option value="all">Block AI attribution anywhere</option>
-              <option value="off">Off</option>
-            </select>
-            <span class="hint" title="Auto-denies Bash tool calls containing a Co-Authored-By trailer or a 'Generated with Claude Code' line. 'git commit / gh pr' only checks git commit and gh pr create/edit invocations; 'anywhere' checks every Bash command for either phrase. Project-scoped (settings.local.json), takes effect on this session's next matching Bash call.">?</span>
-          </label>
-          <div id="gitGuardError" class="mcp-error" hidden></div>
           <div class="settings-row">
             <span>Delegation handshake</span>
             <span id="handshakeStatus"></span>
@@ -445,11 +536,58 @@
             <span class="hint" title="Sessions must share the same handshake value (Session list > Handshake) to send or receive /ask delegated tasks. Local sessions are trusted automatically when created; paste a value here to re-sync after a rotation, or an invalid value to revoke this session's own trust.">?</span>
           </div>
           <div id="handshakeError" class="mcp-error" hidden></div>
-          <div class="settings-section">
-            <div class="settings-section-header">
-              <strong>Always-allowed tools in this project</strong>
+          <div id="chainSettingsRows" hidden>
+            <label class="settings-row">
+              <span>When a rate limit hits</span>
+              <select id="rateLimitActionSelect">
+                <option value="none">Do nothing</option>
+                <option value="wait">Wait and resume</option>
+                <option value="ask">Ask me to chain</option>
+                <option value="chain">Chain automatically</option>
+              </select>
+              <span class="hint" title="Per folder. Wait and resume sends Continue once the limit resets (same as Auto-continue). Chaining starts a new session on the next account in the chain list, in this folder, with a text summary of this conversation sent as its first message (your messages, the replies, and one line per tool call, including shell commands and file paths; never tool output); this session stays open. Each account is used at most once; when the list runs out the chain stops. Only Claude, Grok and Codex sessions that report a limit trigger it.">?</span>
+            </label>
+            <div class="settings-section">
+              <div class="settings-section-header">
+                <strong>Chain list, in order</strong>
+                <span>
+                  <label class="visually-hidden" for="chainAddSelect">Account to add</label>
+                  <select id="chainAddSelect"></select>
+                  <button type="button" id="chainAddBtn" class="btn" title="Add this account to the end of the list">+ Add</button>
+                </span>
+              </div>
+              <ul id="chainListEl" class="settings-list"></ul>
             </div>
-            <ul id="permissionRulesList" class="settings-list"></ul>
+            <label class="settings-row">
+              <input type="checkbox" id="chainAskPresentBtn" />
+              <span>Ask me instead while I'm at the computer</span>
+              <span class="hint" title="With Chain automatically: while you are using the cockpit the limit only shows the Chain button, and it chains on its own once you are away. "I'm away now" below forces away, e.g. before you leave for the night.">?</span>
+            </label>
+            <label class="settings-row">
+              <span>Count me as away after (minutes)</span>
+              <input type="number" id="chainAwayMinutesBtn" min="1" max="1440" step="1" />
+            </label>
+            <label class="settings-row" id="chainAwayNowRow" hidden>
+              <input type="checkbox" id="chainAwayNowCheckbox" />
+              <span>I'm away now: chain without asking</span>
+              <span class="hint" title="Temporary and global: while ticked, a rate limit chains on its own in every folder, without waiting for you to go idle (e.g. before you leave for the night). It is not saved: it clears when you untick it, switch the limit action away from Chain automatically, or restart the server.">?</span>
+            </label>
+            <label class="settings-row">
+              <span>Permission mode for chained sessions</span>
+              <select id="chainPermissionBtn"></select>
+              <span class="hint" title="Applies to every session a chain starts. Asking for each action means an unattended chain stops at its first edit and waits for you. Bypass runs every tool without asking: only for a folder you trust to run overnight.">?</span>
+            </label>
+            <div class="settings-section">
+              <div class="settings-section-header">
+                <strong>Chain log</strong>
+                <button type="button" id="chainLogBtn" class="btn" title="What chaining did in this folder, newest first">Show log</button>
+              </div>
+              <ul id="chainLogEl" class="settings-list" hidden></ul>
+            </div>
+          </div>
+          <div class="settings-row">
+            <span>Diagnostics</span>
+            <button type="button" id="reportStuckBtn" class="btn session-chrome" title="Copy a diagnostic snapshot of the live session state (for reporting a stuck spinner or similar)">🐛 Report state</button>
           </div>
           <div class="settings-row settings-danger">
             <div>
@@ -468,6 +606,61 @@
         </div>
 
         <div class="settings-tab-panel" data-settings-tab-panel="display" role="tabpanel" hidden>
+          <section class="settings-section appearance-settings" aria-labelledby="appearanceTitle">
+            <div class="settings-section-header">
+              <strong id="appearanceTitle">Appearance</strong>
+              <button type="button" class="btn" data-appearance-reset title="Restore default appearance settings">Default</button>
+            </div>
+            <div class="appearance-controls">
+              <label>Interface font
+                <select data-appearance="interfaceFont">
+                  <option value="system">System</option>
+                  <option value="sans">Arial</option>
+                  <option value="serif">Georgia</option>
+                  <option value="mono">System monospace</option>
+                </select>
+              </label>
+              <label>Monospace font
+                <select data-appearance="monoFont">
+                  <option value="system">System</option>
+                  <option value="consolas">Consolas</option>
+                  <option value="cascadia">Cascadia Code</option>
+                  <option value="courier">Courier New</option>
+                </select>
+              </label>
+              <label>Interface text scale
+                <select data-appearance="textScale">
+                  <option value="90">90%</option>
+                  <option value="100">100%</option>
+                  <option value="110">110%</option>
+                  <option value="125">125%</option>
+                  <option value="150">150%</option>
+                </select>
+              </label>
+              <label>Transcript and prompt size
+                <select data-appearance="readingSize">
+                  <option value="12">12 px</option>
+                  <option value="14">14 px</option>
+                  <option value="16">16 px</option>
+                  <option value="18">18 px</option>
+                  <option value="20">20 px</option>
+                  <option value="24">24 px</option>
+                </select>
+              </label>
+              <label>Transcript and prompt line spacing
+                <select data-appearance="lineSpacing">
+                  <option value="1.25">Tight</option>
+                  <option value="1.4">Standard</option>
+                  <option value="1.6">Relaxed</option>
+                  <option value="1.8">Wide</option>
+                </select>
+              </label>
+            </div>
+            <div class="appearance-preview">
+              Transcript preview with <code>git status</code> as sample code.
+              This sample wraps so you can see the space between lines.
+            </div>
+          </section>
           <label class="settings-row">
             <input type="checkbox" id="autoCollapsePreviousGroupBtn" />
             <span>Auto-collapse the previous tool call group when a new one starts</span>
@@ -493,9 +686,23 @@
             <span>Show a timestamp on each message</span>
           </label>
           <label class="settings-row">
+            <span>Tool calls in the transcript</span>
+            <select id="toolCallVisibilityBtn">
+              <option value="show">Show all</option>
+              <option value="hide-successful">Hide successful</option>
+              <option value="hide-all">Hide all</option>
+            </select>
+            <span class="hint" title="Hide successful keeps a tool-call group visible while it runs or if any call in it failed. Hidden groups are still inspectable: use the Show tool calls button in the activity bar to reveal them, then click a call to open it in the detail pane. Approvals, questions and errors always show.">?</span>
+          </label>
+          <label class="settings-row">
             <input type="checkbox" id="pendingTurnsBadgeEnabledBtn" />
             <span>Debug: show the turns-in-flight counter next to the spinner</span>
             <span class="hint" title="Off by default. Shows session-registry.js's pendingTurnsCount next to the activity spinner whenever it's above 0, with a click-through to force it back to idle if it ever gets stuck - see app.js's pendingTurnsBadge.">?</span>
+          </label>
+          <label class="settings-row">
+            <input type="checkbox" id="hideBuiltinPeerToolsBtn" />
+            <span>Hide Claude's built-in ListAgents / SendMessage in new sessions</span>
+            <span class="hint" title="On by default. They only reach Claude sessions under auto-generated names and answer asynchronously, and the model sometimes picks them over the cockpit's ask_session tool (which reaches any named cockpit session, including Codex and Grok, and returns the answer in the same turn). Applies to sessions started after you change it.">?</span>
           </label>
           <div id="thinkingControlsGroup">
             <label class="settings-row">
@@ -556,9 +763,10 @@
                 <button type="button" id="statsRefreshBtn" class="btn" title="Re-scan local session transcripts">Refresh</button>
               </span>
             </div>
-            <p class="mcp-note">Computed live from local session transcripts across every project (<code>~/.claude/projects</code>), not the CLI's own <code>/stats</code> cache - always fresh, but only as deep as whatever transcript files Claude Code hasn't pruned yet.</p>
+            <p class="mcp-note">Computed live from local session transcripts: Claude (<code>~/.claude/projects</code>), Grok (<code>~/.grok/sessions</code>), and Codex (<code>~/.codex/sessions</code>). Not the CLI's own <code>/stats</code> cache - always fresh, but only as deep as whatever files have not been pruned. Codex's thread list remains a fallback for activity whose rollout file is unavailable.</p>
             <div id="statsBody"></div>
           </div>
+        </div>
         </div>
       </div>
       <footer>
@@ -684,6 +892,8 @@
   <script src="/vendor/prism/prism-tsx.js"></script>
   <script src="/vendor/prism/prism-json.js"></script>
   <script src="/vendor/prism/prism-bash.js"></script>
+  <script src="/vendor/prism/prism-batch.js"></script>
+  <script src="/vendor/prism/prism-powershell.js"></script>
   <script src="/vendor/prism/prism-python.js"></script>
   <script src="/vendor/prism/prism-c.js"></script>
   <script src="/vendor/prism/prism-cpp.js"></script>

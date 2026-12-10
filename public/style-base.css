@@ -1,11 +1,19 @@
   :root {
     color-scheme: dark;
+    font-size: var(--text-scale, 100%);
+    --interface-font: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    --mono-font: ui-monospace, monospace;
+    --reading-size: 14px;
+    --reading-line-height: 1.4;
     --bg: #1e1f22;
     --panel: #26282c;
     --border: #3a3d42;
     --text: #e6e6e6;
     --muted: #8a8f98;
     --accent: #5b8cff;
+    --stats-claude: #5b8cff;
+    --stats-grok: #5ec98d;
+    --stats-codex: #ff6b6b;
     --error: #ff6b6b;
     --ok: #5ec98d;
     --success: #3fb950;
@@ -48,7 +56,7 @@
   html { scrollbar-gutter: stable; }
   body {
     margin: 0;
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    font-family: var(--interface-font);
     background: var(--bg);
     color: var(--text);
     height: 100vh;
@@ -87,7 +95,7 @@
     color: var(--muted);
     border-radius: 6px;
     cursor: pointer;
-    font-size: 12px;
+    font-size: 0.75rem;
     font-family: inherit;
     line-height: 1.2;
   }
@@ -126,17 +134,40 @@
     display: flex;
     align-items: center;
     gap: 12px;
-    font-size: 14px;
+    font-size: 0.875rem;
   }
   .app-header h1 {
     margin: 0;
-    font-size: 14px;
+    font-size: 0.875rem;
     font-weight: 700;
   }
   .app-header h1 a {
     color: inherit;
     text-decoration: none;
   }
+  .app-header #appTitle,
+  .app-header #appTitleLink {
+    display: flex;
+    flex: 0 0 auto;
+    align-items: center;
+    line-height: 0;
+  }
+  .app-logo {
+    display: block;
+    width: 40px;
+    height: 30px;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+  }
+  .app-logo-canopy {
+    fill: var(--accent);
+    fill-opacity: .1;
+    stroke: color-mix(in srgb, var(--accent) 75%, white);
+    stroke-width: 2.4;
+  }
+  .app-logo-prompt { stroke: var(--text); stroke-width: 2.4; }
+  .app-logo-horizon { stroke: color-mix(in srgb, var(--accent) 75%, white); stroke-width: 2.4; }
+  .app-logo-panels { stroke: var(--accent); stroke-width: 2; opacity: .55; }
   .app-header .spacer { flex: 1; }
 
   #operatorGate {
@@ -146,7 +177,7 @@
     padding: 8px 16px;
     background: var(--warn-bg);
     border-bottom: 1px solid var(--warn-border);
-    font-size: 13px;
+    font-size: 0.8125rem;
   }
   #operatorTokenInput {
     flex: 1;
@@ -156,7 +187,7 @@
     border-radius: 4px;
     background: var(--bg);
     color: var(--text);
-    font-family: ui-monospace, monospace;
+    font-family: var(--mono-font);
   }
   #sessionLabel {
     background: none;
@@ -168,7 +199,7 @@
   }
   #sessionLabel:hover { text-decoration: underline dotted; }
   .model-badge {
-    font-size: 12px;
+    font-size: 0.75rem;
     color: var(--muted);
     background: var(--panel);
     border: 1px solid var(--border);
@@ -181,7 +212,7 @@
     gap: 8px;
     border-top: 1px solid var(--border);
     padding: 6px 16px;
-    font-size: 14px;
+    font-size: 0.875rem;
   }
   #activityBar .state { color: var(--muted); }
   #activityBar .state.reconnecting { color: var(--warn); }
@@ -200,7 +231,7 @@
     display: inline-block;
     width: 8px;
     text-align: center;
-    font-family: ui-monospace, monospace;
+    font-family: var(--mono-font);
     font-weight: 700;
     line-height: 1;
   }
@@ -208,7 +239,7 @@
     display: flex;
     align-items: center;
     gap: 8px;
-    font-size: 12px;
+    font-size: 0.75rem;
     color: var(--muted);
     font-variant-numeric: tabular-nums;
   }
@@ -222,14 +253,32 @@
     color: white;
     padding: 3px 8px;
     border-radius: 4px;
-    font-size: 11px;
+    font-size: 0.6875rem;
     opacity: 0;
     transform: translateY(-4px);
     transition: opacity 0.15s ease, transform 0.15s ease;
     z-index: var(--z-toast);
   }
   #copyToast.show { opacity: 1; transform: translateY(-10px); }
-  #statsPanel .ctx-green, #statsPanel .ctx-yellow, #statsPanel .ctx-red { font-family: ui-monospace, monospace; }
+  #noticeToast {
+    position: fixed;
+    left: 50%;
+    bottom: 120px;
+    transform: translateX(-50%);
+    max-width: min(90vw, 560px);
+    pointer-events: none;
+    background: var(--warn-bg);
+    border: 1px solid var(--warn-border);
+    color: var(--text);
+    padding: 6px 12px;
+    border-radius: 4px;
+    font-size: 0.8125rem;
+    opacity: 0;
+    transition: opacity 0.15s ease;
+    z-index: var(--z-toast);
+  }
+  #noticeToast.show { opacity: 1; }
+  #statsPanel .ctx-green, #statsPanel .ctx-yellow, #statsPanel .ctx-red { font-family: var(--mono-font); }
   #statsPanel .ctx-green { color: var(--ok); }
   #statsPanel .ctx-yellow { color: var(--warn); }
   #statsPanel .ctx-red { color: var(--error); }
@@ -242,8 +291,8 @@
     padding: 6px 4px;
     border-bottom: 1px solid var(--border);
   }
-  .session-list-name { font-family: ui-monospace, monospace; flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .session-list-meta { color: var(--muted); font-size: 12px; flex: 0 0 auto; }
+  .session-list-name { font-family: var(--mono-font); flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .session-list-meta { color: var(--muted); font-size: 0.75rem; flex: 0 0 auto; }
   .session-list-row.clickable { cursor: pointer; }
   .session-list-row.clickable:hover { border-color: var(--accent); }
   .session-list-row.self { opacity: 0.6; }
@@ -264,7 +313,7 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-    font-size: 12px;
+    font-size: 0.75rem;
   }
   #handshakeInput { flex: 1 1 auto; min-width: 0; }
 

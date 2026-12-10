@@ -1,9 +1,9 @@
 {
-  "name": "claude-prompt-cockpit",
-  "version": "0.1.5",
+  "name": "prompt-cockpit",
+  "version": "0.3.2",
   "private": true,
   "license": "MIT",
-  "description": "Browser cockpit for driving Claude Code sessions via the Claude Agent SDK.",
+  "description": "Browser cockpit for driving Claude Code, Grok, and Codex CLI sessions.",
   "type": "module",
   "engines": {
     "node": ">=18.0.0"
@@ -13,7 +13,8 @@
     "test": "node --test tests/*.test.mjs"
   },
   "dependencies": {
-    "@anthropic-ai/claude-agent-sdk": "0.3.318",
-    "ws": "^8.18.0"
+    "@anthropic-ai/claude-agent-sdk": "^0.3.331",
+    "ws": "^8.22.0",
+    "zod": "^4.6.7"
   }
 }

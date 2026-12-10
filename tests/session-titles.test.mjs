@@ -106,6 +106,9 @@ test('concurrent setSessionTitle and setSessionDefaults/setPluginEnabled on the 
       thinkingDisplay: 'summarized',
       autoContinue: false,
       effort: null,
+      rateLimitAction: 'none',
+      chainList: [],
+      chainOptions: null,
     });
   } finally {
     await rm(cwd, { recursive: true, force: true });

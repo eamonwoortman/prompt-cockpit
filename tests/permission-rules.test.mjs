@@ -111,6 +111,9 @@ test('concurrent addAllowRule and setSessionDefaults on the same cwd do not clob
       thinkingDisplay: 'summarized',
       autoContinue: true,
       effort: null,
+      rateLimitAction: 'none',
+      chainList: [],
+      chainOptions: null,
     });
   } finally {
     await rm(cwd, { recursive: true, force: true });

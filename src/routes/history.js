@@ -6,26 +6,29 @@ import { setSessionTitle } from '../session-titles.js';
 import { isValidCwd } from '../session-launcher.js';
 import { respondJson, readJsonBody } from '../http-utils.js';
 import { findSubagentTranscript, readSubagentTranscript } from '../agent-transcript.js';
-import { parseProvider } from '../provider-registry.js';
+import { parseProvider, resolveProviderSubscription } from '../provider-registry.js';
+import { resolveClaudeSubscription } from '../claude-subscriptions.js';
+import { isSafeSessionId } from '../safe-id.js';
 
 export function registerHistoryRoutes(router) {
   router.get('/api/history/:id', async (req, res, url, { id }) => {
     // No per-session token like the live-session routes, since there's no
-    // registry row to hold one for a session this cockpit process never
-    // started. Same auth boundary as /api/resumable and /api/browse:
-    // Origin/Host only, checked once for every request in server.js - not
-    // token-gated (see session-launcher.js's listDirectory comment for why
-    // that matters more for /api/browse, which can enumerate the whole
-    // filesystem).
+    // registry row for a session this process never started - Origin/Host
+    // only, same as /api/resumable and /api/browse. isSafeSessionId is
+    // checked once here per provider rather than relying on each
+    // provider's own fetchHistory to validate `id`, since not all do.
+    if (!isSafeSessionId(id)) return respondJson(res, 400, { error: 'invalid session id' });
     const cwd = url.searchParams.get('cwd') || process.cwd();
     let provider;
+    let account;
     try {
       provider = parseProvider(url.searchParams.get('provider'));
+      account = resolveProviderSubscription(provider, url.searchParams.get('subscription'));
     } catch (err) {
       return respondJson(res, 400, { error: err.message });
     }
     try {
-      const messages = await provider.fetchHistory(id, cwd);
+      const messages = await provider.fetchHistory(id, cwd, { subscription: account?.id });
       return respondJson(res, 200, { messages });
     } catch (err) {
       return respondJson(res, 404, { error: String(err.message || err) });
@@ -36,15 +39,18 @@ export function registerHistoryRoutes(router) {
     // Same auth boundary and cwd/provider handling as the JSON route above -
     // this is that same read, just formatted for the "export .md" button
     // (app.js/history-pane.js) instead of the live stream renderer.
+    if (!isSafeSessionId(id)) return respondJson(res, 400, { error: 'invalid session id' });
     const cwd = url.searchParams.get('cwd') || process.cwd();
     let provider;
+    let account;
     try {
       provider = parseProvider(url.searchParams.get('provider'));
+      account = resolveProviderSubscription(provider, url.searchParams.get('subscription'));
     } catch (err) {
       return respondJson(res, 400, { error: err.message });
     }
     try {
-      const messages = await provider.fetchHistory(id, cwd);
+      const messages = await provider.fetchHistory(id, cwd, { subscription: account?.id });
       const markdown = messagesToMarkdown(messages, {
         title: `Session transcript - ${id}`,
         cwd,
@@ -53,7 +59,10 @@ export function registerHistoryRoutes(router) {
       });
       res.writeHead(200, {
         'content-type': 'text/markdown; charset=utf-8',
-        'content-disposition': `attachment; filename="session-${id}.md"`,
+        // isSafeSessionId above rejects path separators but not a stray `"`
+        // that could break out of the quoted filename attribute - strip it
+        // too rather than assume every id a provider mints is quote-free.
+        'content-disposition': `attachment; filename="session-${id.replace(/"/g, '')}.md"`,
       });
       return res.end(markdown);
     } catch (err) {
@@ -62,14 +71,15 @@ export function registerHistoryRoutes(router) {
   });
 
   router.get('/api/history/:id/agent/:toolUseId', async (req, res, url, { id, toolUseId }) => {
-    // Backs public/detail-pane.js's Agent tab, which polls this for an Agent
-    // (Task) tool row - `id` here is the *parent* session's claudeSessionId
-    // (app.js's currentClaudeSessionId at click time), not this cockpit's
-    // own registry id. Same auth boundary as /api/history/:id above: no
-    // session token, since a subagent transcript on disk outlives the tab
-    // (and often the live registry row) that spawned it - Origin/Host only.
+    // `id` here is the *parent* session's claudeSessionId, not this
+    // cockpit's own registry id. No session token: a subagent transcript
+    // on disk outlives the tab (and often the live row) that spawned it.
+    let account;
+    try { account = resolveClaudeSubscription(url.searchParams.get('subscription')); } catch (err) {
+      return respondJson(res, 400, { error: err.message });
+    }
     try {
-      const found = await findSubagentTranscript(id, toolUseId);
+      const found = await findSubagentTranscript(id, toolUseId, account.configDir);
       if (!found) return respondJson(res, 404, { error: 'no subagent transcript found for this tool call' });
       const { messages, mtimeMs } = await readSubagentTranscript(found.transcriptPath);
       return respondJson(res, 200, { meta: found.meta, messages, mtimeMs });

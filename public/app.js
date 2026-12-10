@@ -14,15 +14,18 @@ import { initDirBrowser } from '/dir-browser.js';
 import { initDiffView } from '/diff-view.js';
 import { initTabChrome } from '/tab-chrome.js';
 import { initStatsPanel } from '/stats-panel.js';
+import { initSubscriptionLimits } from '/subscription-limits.js';
 import { initHistoryPane } from '/history-pane.js';
 import { initMcpPanel } from '/mcp-panel.js';
 import { initPluginPanel } from '/plugin-panel.js';
 import { initSessionControlsPanel } from '/session-controls-panel.js';
 import { initApprovalPanel } from '/approval-panel.js';
+import { initChainUi } from '/chain-ui.js';
 import { initGlobalStatsPanel } from '/global-stats-panel.js';
 import { initSettings, loadSettings, patchSettings } from '/settings.js';
 import { initTurnChart } from '/turn-chart.js';
 import { initDetailPane } from '/detail-pane.js';
+import { diffFromResponse } from '/changes-model.js';
 import { initSessionListPane } from '/session-list-pane.js';
 import { initAutopilotPanel } from '/autopilot-panel.js';
 import { initAutopilotForm } from '/autopilot-form.js';
@@ -31,7 +34,8 @@ import { initQueuePanel } from '/queue-panel.js';
 import { createPromptHistoryStore, fuzzyScore } from '/prompt-history.js';
 import { initHistorySearch } from '/history-search.js';
 import { PERMISSION_MODES } from '/permissions.js';
-import { createProviderCatalog } from '/provider-catalog.js';
+import { thinkingRulesFor, offBlockedReason, effortBlockedByOffReason } from '/thinking-rules.js';
+import { createProviderCatalog, supportedEffortsForModel } from '/provider-catalog.js';
 import { createAgentLivenessTracker } from '/agent-liveness.js';
 import { groupHome } from '/home-list.js';
 import { appendSessionTitle, renderHomeList } from '/home-view.js';
@@ -50,8 +54,14 @@ const stateIconEl = document.getElementById('stateIcon');
 const cwdInput = document.getElementById('cwdInput');
 const startNameInput = document.getElementById('startNameInput');
 
-const startProviderSelect = document.getElementById('startProviderSelect');
+// One dropdown for the agent and its account: option values are
+// `<providerId>:<accountId>` (see targetValue/splitTarget below).
+const startTargetSelect = document.getElementById('startTargetSelect');
+const startSubscriptionError = document.getElementById('startSubscriptionError');
+const targetLimits = new Map(); // providerId -> initSubscriptionLimits instance
+// The radiogroup view of startTargetSelect (2-4 targets; see providerPickerKind).
 const startProviderToggle = document.getElementById('startProviderToggle');
+const startEffortLabel = document.getElementById('startEffortLabel');
 const startModelSelect = document.getElementById('startModelSelect');
 const startEffortSelect = document.getElementById('startEffortSelect');
 const startClaudeEffortSelect = document.getElementById('startClaudeEffortSelect');
@@ -64,13 +74,13 @@ const runningNowEl = document.getElementById('runningNow');
 const runningNowListEl = document.getElementById('runningNowList');
 const modeBtn = document.getElementById('modeBtn');
 const stopBtn = document.getElementById('stopBtn');
+const toolRevealBtn = document.getElementById('toolRevealBtn');
 const pendingTurnsBadge = document.getElementById('pendingTurnsBadge');
-// Declared up here rather than down by forceIdleSession/disarmForceIdle
-// below (where this state conceptually belongs) because initSettings()'s
-// onPendingTurnsBadgeEnabledChange callback reads lastPendingTurnsCount and
-// forceIdleArmed synchronously during setup, and that setup runs well
-// before this file reaches its forceIdle section - a `let` down there would
-// still be in its temporal dead zone at that point.
+// Declared here (not down by forceIdleSession/disarmForceIdle, where this
+// conceptually belongs) because initSettings()'s
+// onPendingTurnsBadgeEnabledChange callback reads these synchronously
+// during setup, well before this file reaches its forceIdle section - a
+// `let` down there would still be in its temporal dead zone at that point.
 const FORCE_IDLE_CONFIRM_WINDOW_MS = 2000;
 let forceIdleArmed = false;
 let forceIdleArmTimer = null;
@@ -113,17 +123,14 @@ const turnChartToggleBtn = document.getElementById('turnChartToggleBtn');
 const taskPanelToggleBtn = document.getElementById('taskPanelToggleBtn');
 const detailPaneToggleBtn = document.getElementById('detailPaneToggleBtn');
 const copyToast = document.getElementById('copyToast');
+const noticeToast = document.getElementById('noticeToast');
 const statsPanel = initStatsPanel({ el: document.getElementById('statsPanel') });
 
-// Metric/exclude-cache-miss picks persist across reloads, same as the
-// panel's own on/off state (settings.js's turnChartEnabled) - read before
-// initTurnChart() runs since that call both rebuilds metricSelect's
-// <option>s (always selecting 'cost') and captures
-// excludeCacheMissCheckbox's checked state into a closured variable at call
-// time, so the checkbox needs its persisted value in place first and the
-// select needs its persisted value re-applied (plus a synthetic change
-// event, since initTurnChart's own change listener - not this code - is
-// what actually re-renders) after.
+// Metric/exclude-cache-miss picks persist across reloads - read before
+// initTurnChart() runs since that call rebuilds metricSelect's <option>s
+// (always selecting 'cost') and captures excludeCacheMissCheckbox's checked
+// state into a closured variable at call time, so the checkbox needs its
+// persisted value in place first, and the select needs it re-applied after.
 const persistedTurnChartPrefs = loadSettings();
 const turnChartMetricSelect = document.getElementById('turnChartMetric');
 const turnChartExcludeCacheMissCheckbox = document.getElementById('turnChartExcludeCacheMissBtn');
@@ -144,6 +151,12 @@ const detailPane = initDetailPane({
   initialWidth: persistedTurnChartPrefs.detailPaneWidth,
   onWidthChange: (width) => patchSettings({ detailPaneWidth: width }),
   tasksToggleBtn: taskPanelToggleBtn,
+  getSubscription: () => currentSubscription,
+  loadDiff: async (mode) => {
+    if (!sessionId) return { diff: '', error: 'no live session' };
+    const res = await fetch(`/api/sessions/${sessionId}/diff?mode=${encodeURIComponent(mode)}`, { headers: { authorization: `Bearer ${sessionToken}` } });
+    return diffFromResponse(res);
+  },
 });
 document.getElementById('detailPaneCollapseBtn').addEventListener('click', () => settings.setDetailPaneEnabled(false));
 
@@ -284,8 +297,9 @@ function selectDelegatedTrace(container, queueId, label, text) {
 // (detail-pane.js), which only ever otherwise has this call's initial
 // prompt/final result, never the subagent's own tool calls as they happen.
 function openAgentTab(block) {
-  // Subagent transcripts only exist on disk under ~/.claude/projects/**/subagents
-  // (agent-transcript.js) - a Claude-only artifact, so waiting never helps
+  // Subagent transcripts only exist on disk under
+  // ~/.claude/projects/**/subagents (agent-transcript.js) - a Claude-only
+  // artifact, so waiting never helps
   // for a Grok/Codex session; that's a different condition from Claude just
   // not having reported its session id yet.
   if (currentProvider !== 'claude') {
@@ -319,11 +333,9 @@ const turnChart = initTurnChart({
 });
 
 // Settings > Display's "Cost graph y-axis labels" select - same persist-only
-// wiring as turnChartMetricSelect above (no dedicated setter on settings.js,
-// just patchSettings), except there's no rebuild-on-init to race: unlike
-// metricSelect's <option>s, this select's options are static markup, so the
-// persisted value can just be applied directly with no synthetic change
-// event needed.
+// wiring as turnChartMetricSelect above, except there's no rebuild-on-init
+// to race: this select's options are static markup, so the persisted value
+// can just be applied directly with no synthetic change event needed.
 const turnChartAxisPositionSelect = document.getElementById('turnChartAxisPositionBtn');
 if (turnChartAxisPositionSelect) {
   turnChartAxisPositionSelect.value = persistedTurnChartPrefs.turnChartAxisPosition || 'left';
@@ -378,9 +390,7 @@ let availableAgents = []; // Query.supportedAgents(), fetched once on connect - 
 // Sticky "default agent" set by clicking a roster entry (renderAgentsList) -
 // null means no forced delegation. Applied client-side only (see onSend
 // below): there's no SDK hook to force a subagent, so this just prefixes an
-// instruction onto the outgoing text. Not synced across tabs/reconnects -
-// purely local UI state, cleared on session switch (the `if (!reconnect)`
-// reset block below).
+// instruction onto the outgoing text. Not synced across tabs/reconnects.
 let selectedAgentName = null;
 let currentModel = null; // set from cockpit:hello/state - see applySession
 let currentProvider = 'claude';
@@ -390,6 +400,7 @@ let currentCwd = null; // set from cockpit:hello/state - see applySession; used 
 // `providerSessionId`. The export route currently uses it as a transcript
 // key, so keep the button disabled until it is known.
 let currentProviderSessionId = null;
+let currentSubscription = null;
 let currentSessionName = null; // session.name - the durable title (session-titles.js), if this session has one
 
 function sessionProviderLabel() {
@@ -406,7 +417,8 @@ function sessionAddressName() {
 function composePlaceholder() {
   return `Message ${sessionAddressName()}... (Enter to send, Shift+Enter for newline, @ for files, / for commands)`;
 }
-let cachedModels = null; // Query.supportedModels() result, fetched once per session on first /model - see fetchModels
+let cachedModels = null; // Query.supportedModels() result, fetched once per session for /model or Settings
+let settingsEffortModelsPending = false;
 // Whether the plugin panel has already paid its one reload cost for this
 // session (B2) - opening Settings repeatedly used to re-run reload-plugins
 // (and its side effect of reloading commands/agents/MCP servers) every
@@ -415,6 +427,7 @@ let cachedModels = null; // Query.supportedModels() result, fetched once per ses
 let pluginsLoadedForSession = false;
 let hasFileCheckpointing = true; // set from cockpit:hello/state - see applySession
 let canForkConversation = true;
+let rewindIncludesSelectedTurn = false; // provider capability, not a provider-id branch
 let turnIndexUnreliable = false; // set from cockpit:hello/state - hides the rewind button entirely, see applySession
 
 // Reconnect: the highest event seq rendered so far (event-log.js),
@@ -450,6 +463,11 @@ const approvalPanel = initApprovalPanel({
   planNoteText: document.getElementById('planNoteText'),
   questionForm: document.getElementById('questionForm'),
   approvalQueueCountEl: document.getElementById('approvalQueueCount'),
+  gitPushModal: document.getElementById('gitPushApprovalModal'),
+  gitPushCommandEl: document.getElementById('gitPushCommand'),
+  gitPushErrorEl: document.getElementById('gitPushApprovalError'),
+  gitPushAllowBtn: document.getElementById('gitPushAllowBtn'),
+  gitPushBlockBtn: document.getElementById('gitPushBlockBtn'),
   detailPane,
   tabChrome,
   isLiveWorker: () => document.body.classList.contains('live-worker'),
@@ -496,18 +514,11 @@ function clearActiveSession() {
   }
 }
 
-// Bug: window.open(url, '_blank') from newSessionTabBtn's handler below
-// looked like it should land on a fresh launcher (sessionStorage is
-// per-tab, per the comment on saveActiveSession) - but the HTML spec says
-// a same-origin tab opened by a script (as opposed to by the user
-// typing/bookmarking a URL) gets a *copy* of the opener's sessionStorage,
-// not an empty one. So the new tab inherited cockpit:activeSession and
-// rejoinActiveSession() below silently reattached it to the SAME session
-// instead of showing the launcher. `?newTab=1` is a one-shot marker: the
-// button appends it, and on load - before rejoinActiveSession runs - it
-// clears the inherited copy and strips itself from the URL so a later
-// reload of *this* tab (once it has its own real session) behaves
-// normally again.
+// A same-origin tab opened by script gets a *copy* of the opener's
+// sessionStorage, not an empty one - so a new tab would otherwise inherit
+// cockpit:activeSession and silently reattach to the SAME session instead
+// of showing the launcher. `?newTab=1` is a one-shot marker: on load,
+// before rejoinActiveSession runs, it clears the inherited copy.
 (function discardInheritedSessionOnNewTab() {
   const url = new URL(window.location.href);
   if (!url.searchParams.has('newTab')) return;
@@ -551,6 +562,24 @@ async function adoptAttachedSession() {
     console.warn(`could not attach to ${attachSessionId}:`, err);
     return false;
   }
+}
+
+// A chain continues the work in a new browser tab, leaving this one on the old
+// session. A script-opened tab gets a copy of our sessionStorage, so point our
+// active-session entry at the new session just for the open, then put it back.
+// If the browser blocks the popup (no user gesture, e.g. an auto-chain), fall
+// back to switching this tab.
+function openChainedSession(newSession) {
+  let previous = null;
+  try { previous = sessionStorage.getItem(ACTIVE_SESSION_KEY); } catch { /* see saveActiveSession */ }
+  saveActiveSession(newSession.id, newSession.token);
+  const url = new URL(window.location.origin + window.location.pathname);
+  const opened = window.open(url, '_blank');
+  try {
+    if (previous === null) sessionStorage.removeItem(ACTIVE_SESSION_KEY);
+    else sessionStorage.setItem(ACTIVE_SESSION_KEY, previous);
+  } catch { /* see saveActiveSession */ }
+  if (!opened) connect(newSession.id, newSession.token);
 }
 
 // Last 3 unique folders a session was started in, most-recent-first, so the
@@ -609,7 +638,7 @@ function authHeaders() {
   return { authorization: `Bearer ${sessionToken}` };
 }
 
-// All suggestion pickers use the .show class (see .dropdown-panel in style.css).
+// All suggestion pickers use the .show class (.dropdown-panel in style.css).
 function isSuggestionPickerOpen() {
   return Boolean(document.querySelector('.dropdown-panel.show'));
 }
@@ -636,8 +665,12 @@ const compose = initCompose({
   isPickerOpen: isSuggestionPickerOpen,
   promptHistory,
   sendGroupEl: document.getElementById('composeSendGroup'),
+  // Returning false tells compose.js the message was NOT delivered, so it keeps the typed text.
   onSend: (text) => {
-    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    if (!ws || ws.readyState !== WebSocket.OPEN) {
+      showNotice('Not connected - reconnecting. Your message is still in the box; send it again in a moment.');
+      return false;
+    }
     // Cross-session delegation - `/ask <Name>: <text>`,
     // colon required, name is everything up to the first colon (trimmed).
     // Checked before the agent-prefix logic below: a delegate command must
@@ -654,24 +687,16 @@ const compose = initCompose({
     // A malformed /ask (missing the colon, or nothing after it) must not
     // fall through to the plain-input path below - that would ship the
     // literal text "/ask ..." to this session's own model, which has no way
-    // to know it's a misfired cockpit command and tries to resolve it as one
-    // of ITS OWN slash commands instead (confirmed in review: shows "Unknown
-    // command: /ask. Did you mean /fast?", which is actively misleading -
-    // this was never headed for the model at all). Caught here, before it
-    // ever reaches the websocket, with the actual fix spelled out.
+    // to know it's a misfired cockpit command and tries (and fails) to
+    // resolve it as one of ITS OWN slash commands instead.
     if (/^\/ask\b/i.test(trimmed)) {
       alert('To send to a session, use: /ask <Name>: <text>\n(e.g. "/ask Grok: send to session Grok this text")');
-      return;
+      return false;
     }
     // Sticky agent prefix (see selectedAgentName above) - a plain
-    // instruction, not an SDK-enforced setting, so it's visible in the
-    // transcript like anything else you'd type by hand. Never applied to a
-    // slash command: those resolve server-side before any model turn (see
-    // command-picker.js's module comment), so wrapping one in a Task-tool
-    // instruction would just make Claude ponder the literal command text
-    // instead of running it. Agent name is JSON-stringified rather than
-    // hand-quoted, so a name containing a quote/backslash can't break out of
-    // the instruction string.
+    // instruction, visible in the transcript like anything typed by hand.
+    // Never applied to a slash command: those resolve server-side before
+    // any model turn. Agent name is JSON-stringified to avoid breakout.
     const outgoing = selectedAgentName && !text.startsWith('/')
       ? `Use the Task tool with subagent_type: ${JSON.stringify(selectedAgentName)} to handle this request: ${text}`
       : text;
@@ -791,22 +816,28 @@ async function reconnectMcpServerApi(name) {
   });
 }
 
+async function authenticateMcpServer(name) {
+  const result = await sessionFetch('/mcp-auth', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ name }),
+  });
+  return result.authorizationUrl;
+}
+
 const mcpPanel = initMcpPanel({
   listEl: document.getElementById('mcpServerList'),
   refreshButton: document.getElementById('mcpRefreshBtn'),
   fetchStatus: fetchMcpStatus,
   toggleServer: toggleMcpServer,
   reconnectServer: reconnectMcpServerApi,
+  authenticateServer: authenticateMcpServer,
 });
 
 // Plugins panel (settings modal) - loadOrReloadPlugins reuses reloadPlugins()
-// too: there's no separate read-only "list plugins" route (Query has no
-// plain listPlugins(), only the reload-and-return-list one), so opening the
-// panel for the first time pays the same reload cost a manual "Reload
-// plugins" click would. Named for what it actually does (a prior version was
-// called fetchPlugins, which read as read-only and wasn't) - see
-// pluginsLoadedForSession below (B2) for why this doesn't run on *every*
-// open.
+// too: Query has no plain listPlugins(), only reload-and-return-list, so
+// opening the panel first pays the same reload cost a manual "Reload
+// plugins" click would. See pluginsLoadedForSession for why not every open.
 async function loadOrReloadPlugins() {
   const result = await reloadPluginsApi();
   return result.plugins || [];
@@ -815,10 +846,9 @@ async function loadOrReloadPlugins() {
 async function reloadPluginsApi() {
   const result = await sessionFetch('/reload-plugins', { method: 'POST' });
   // reload-plugins reloads commands/agents/MCP servers too as an SDK-side
-  // effect (session-registry.js's reloadPlugins comment), but that doesn't
-  // go through the normal message loop that pushes a commands_changed event
-  // (public/command-picker.js) - so without this, the "/" picker and agents
-  // roster silently go stale the moment plugins are reloaded (B2).
+  // effect, but that doesn't go through the normal message loop that pushes
+  // a commands_changed event - so without this, the "/" picker and agents
+  // roster silently go stale the moment plugins are reloaded.
   refreshCommandsAndAgents();
   return result;
 }
@@ -875,16 +905,16 @@ const pluginPanel = initPluginPanel({
   setPluginEnabled: setPluginEnabledApi,
 });
 
-// Stats tab (settings modal) - all-projects usage stats, src/global-stats.js.
-// No sessionId dependency (unlike mcpPanel/pluginPanel above): it reads
-// ~/.claude/projects directly, not this session's own SDK connection, so it
-// works even pre-session. Lazy-loaded on the tab's own first click below
-// (a real transcript scan, not a cheap status GET like MCP/plugins) rather
-// than on every modal open.
+// Stats tab (settings modal) - all-projects usage stats. No sessionId
+// dependency (unlike mcpPanel/pluginPanel above): it reads ~/.claude/projects
+// directly, so it works even pre-session. Lazy-loaded on the tab's own first
+// click (a real transcript scan, not a cheap status GET) rather than on
+// every modal open.
 const globalStatsPanel = initGlobalStatsPanel({
   bodyEl: document.getElementById('statsBody'),
   rangeSelect: document.getElementById('statsRangeBtn'),
   refreshButton: document.getElementById('statsRefreshBtn'),
+  getSubscriptions: () => launchConfig('claude').subscriptions || [],
 });
 document.querySelector('[data-settings-tab="stats"]')?.addEventListener('click', () => globalStatsPanel.ensureLoaded());
 
@@ -991,15 +1021,12 @@ async function setAutoContinue(enabled) {
   }
 }
 
-// The one caller closeSession() previously had none of (see
-// session-registry.js's closeSession comment) - without this, every
-// rewind leaves its origin session's live query() (a real CLI subprocess)
-// running for the cockpit process's entire remaining lifetime, with no way
-// back to it and no way to end it. Doesn't touch the on-disk transcript -
-// only ends this cockpit's live process for it, same as closing a terminal.
+// Without this, a session's live query() (a real CLI subprocess) runs for
+// the cockpit process's entire remaining lifetime with no way to end it.
+// Doesn't touch the on-disk transcript - only ends this cockpit's live
+// process for it, same as closing a terminal.
 async function closeSession() {
   if (!sessionId) return;
-  if (!confirm('Close this session? Its transcript stays on disk (resumable later), but this live process ends now.')) return;
   intentionalClose = true;
   await fetch(`/api/sessions/${sessionId}`, { method: 'DELETE', headers: authHeaders() });
   sessionListPane.refreshCount();
@@ -1009,21 +1036,78 @@ async function closeSession() {
 // Same idea as closeSession() above, but instead of dropping back to the
 // launcher it immediately re-starts one at the same cwd/model/provider with
 // the same live thinking budget / effort - a "start over" button for a
-// session that's gotten stuck or wandered off-topic, without losing the
-// folder/model picks or re-typing them in the launcher. The ended session's
-// transcript is untouched on disk, same as closeSession.
+// stuck or off-topic session, without re-typing the launcher picks.
 async function resetSession() {
   if (!sessionId) return;
-  if (!confirm('Reset this session? Ends the current live process and starts a new one in the same folder with the same settings. The old transcript stays on disk (resumable later).')) return;
-  const cwd = currentCwd;
-  const model = currentModel;
-  const provider = currentProvider;
-  const effort = effortBtn.value || undefined;
-  const thinkingBudget = thinkingBudgetBtn.value || undefined;
   intentionalClose = true;
-  await fetch(`/api/sessions/${sessionId}`, { method: 'DELETE', headers: authHeaders() });
-  sessionListPane.refreshCount();
-  await startSession({ cwd, model, provider, effort, thinkingBudget });
+  try {
+    const res = await fetch(`/api/sessions/${sessionId}/reset`, {
+      method: 'POST',
+      headers: authHeaders(),
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      intentionalClose = false;
+      alert(`could not reset session: ${err.error || res.statusText}`);
+      return;
+    }
+    const { id, token } = await res.json();
+    connect(id, token);
+  } catch (err) {
+    intentionalClose = false;
+    alert(`could not reset session: ${err.message || err}`);
+  }
+}
+
+toolRevealBtn.addEventListener('click', () => {
+  const revealed = streamEl.classList.toggle('reveal-tool-calls');
+  document.getElementById('historyBody')?.classList.toggle('reveal-tool-calls', revealed);
+  toolRevealBtn.setAttribute('aria-pressed', revealed ? 'true' : 'false');
+  toolRevealBtn.textContent = revealed ? 'Hide tool calls' : 'Show tool calls';
+});
+
+const chainUi = initChainUi({
+  actionSelect: document.getElementById('rateLimitActionSelect'),
+  listEl: document.getElementById('chainListEl'),
+  addSelect: document.getElementById('chainAddSelect'),
+  addBtn: document.getElementById('chainAddBtn'),
+  askPresentCheckbox: document.getElementById('chainAskPresentBtn'),
+  awayMinutesInput: document.getElementById('chainAwayMinutesBtn'),
+  permissionSelect: document.getElementById('chainPermissionBtn'),
+  logBtn: document.getElementById('chainLogBtn'),
+  logEl: document.getElementById('chainLogEl'),
+  settingsRows: document.getElementById('chainSettingsRows'),
+  chainBtn: document.getElementById('chainBtn'),
+  chainMenu: document.getElementById('chainMenu'),
+  chainMenuSelect: document.getElementById('chainMenuSelect'),
+  chainGoBtn: document.getElementById('chainGoBtn'),
+  offerBtn: document.getElementById('chainOfferBtn'),
+  awayCheckbox: document.getElementById('chainAwayNowCheckbox'),
+  awayRow: document.getElementById('chainAwayNowRow'),
+  errorEl: document.getElementById('chainError'),
+  getCatalog: () => providerCatalog,
+  post: (action, body) => fetch(`/api/sessions/${sessionId}/${action}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', ...authHeaders() },
+    body: JSON.stringify(body),
+  }),
+  get: (action) => fetch(`/api/sessions/${sessionId}/${action}`, { headers: authHeaders() }),
+  sendAway: (value) => { if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'away', value })); },
+  onChained: openChainedSession,
+});
+
+// Presence for overnight chaining (presence.js on the server): real interaction
+// in a focused, visible tab, throttled. An open tab nobody touches sends nothing.
+let lastPresencePing = 0;
+function pingPresence() {
+  const now = Date.now();
+  if (now - lastPresencePing < 15000 || document.hidden || !document.hasFocus()) return;
+  if (!ws || ws.readyState !== WebSocket.OPEN) return;
+  lastPresencePing = now;
+  ws.send(JSON.stringify({ type: 'presence' }));
+}
+for (const eventName of ['keydown', 'pointerdown', 'pointermove', 'wheel']) {
+  window.addEventListener(eventName, pingPresence, { passive: true });
 }
 
 // Cog button opens the modal instead of Close session sitting directly in
@@ -1041,8 +1125,10 @@ const settings = initSettings({
   onBrowseFolder: (onSelect) => dirBrowser.open('', onSelect),
   turnChartCheckbox: document.getElementById('turnChartEnabledBtn'),
   timestampsCheckbox: document.getElementById('showTimestampsBtn'),
+  toolCallVisibilitySelect: document.getElementById('toolCallVisibilityBtn'),
   detailPaneCheckbox: document.getElementById('detailPaneEnabledBtn'),
   pendingTurnsBadgeCheckbox: document.getElementById('pendingTurnsBadgeEnabledBtn'),
+  hideBuiltinPeerToolsCheckbox: document.getElementById('hideBuiltinPeerToolsBtn'),
   closeSessionButton: closeSessionBtn,
   resetSessionButton: resetSessionBtn,
   onAutoCollapseChange: setAutoCollapsePreviousGroup,
@@ -1071,13 +1157,28 @@ const settings = initSettings({
     const historyBody = document.getElementById('historyBody');
     if (historyBody) historyBody.classList.toggle('show-timestamps', enabled);
   },
+  // CSS-driven (style-transcript.css), so flipping it re-hides/re-shows every
+  // group already on screen. The reveal button is the way back to a hidden
+  // call's detail-pane view; switching mode resets any prior reveal.
+  onToolCallVisibilityChange: (mode) => {
+    const hiding = mode !== 'show';
+    for (const el of [streamEl, document.getElementById('historyBody')]) {
+      if (!el) continue;
+      el.dataset.toolCalls = mode;
+      el.classList.remove('reveal-tool-calls');
+    }
+    toolRevealBtn.hidden = !hiding;
+    toolRevealBtn.setAttribute('aria-pressed', 'false');
+    toolRevealBtn.textContent = 'Show tool calls';
+  },
   onCloseSession: closeSession,
   onResetSession: resetSession,
-  // No session yet (modal shouldn't really be reachable pre-session, but
-  // guard anyway) - both panels' fetchers throw on a null sessionId, so skip
-  // the round trip rather than surface a confusing error on open.
+  // Git guard is server-wide and can be opened without a session. The other
+  // controls still need the live row.
   onOpen: () => {
+    refreshGitGuardMode();
     if (!sessionId) return;
+    refreshSettingsEffortCatalog();
     mcpPanel.refresh(); // read-only status GET, safe to re-run every open
     // Plugin panel only auto-loads once per session (B2, see
     // pluginsLoadedForSession) - past the first open, its "Reload plugins"
@@ -1087,36 +1188,31 @@ const settings = initSettings({
       pluginPanel.refresh();
     }
     refreshPermissionRulesList();
-    refreshGitGuardMode();
     refreshHandshakeStatus();
   },
 });
 
-// Git-commit-guard select, delegation-handshake trust status/paste-in, and
-// always-allow permission-rules list - all settings-modal sections scoped to
-// THIS session/cwd (src/git-commit-guard.js, src/permission-rules.js via
-// settings.local.json) or this tab's own session token (handshake, distinct
-// from the read-only server-wide copy in session-list-pane.js - see that
-// file's own comment for why the paste action has to live here instead).
-// Rendering/wiring lives in session-controls-panel.js; this just supplies
-// the sessionId-bound fetchers, same injection shape as mcpPanel above.
+// Git commit guard is server-wide. Handshake and permission-rule controls
+// remain session/project scoped. Rendering lives in session-controls-panel.js.
 const sessionControlsPanel = initSessionControlsPanel({
   gitGuardModeEl: document.getElementById('gitGuardModeBtn'),
+  gitCommitMessageValidationEl: document.getElementById('gitCommitMessageValidationBtn'),
   gitGuardErrorEl: document.getElementById('gitGuardError'),
   getGitGuardMode: async () => {
-    if (!sessionId) return null;
     try {
-      const res = await fetch(`/api/sessions/${sessionId}/git-guard`, { headers: authHeaders() });
+      const res = sessionId
+        ? await fetch(`/api/sessions/${sessionId}/git-guard`, { headers: authHeaders() })
+        : await fetch('/api/git-guard');
       return res.ok ? res.json() : null;
     } catch {
       return null; // offline/blocked - select just keeps showing its last-known value
     }
   },
-  setGitGuardMode: async (mode) => {
-    const res = await fetch(`/api/sessions/${sessionId}/git-guard`, {
+  setGitGuardMode: async ({ mode, validateCommitMessage }) => {
+    const res = await fetch('/api/git-guard', {
       method: 'POST',
-      headers: { 'content-type': 'application/json', ...authHeaders() },
-      body: JSON.stringify({ mode }),
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ mode, validateCommitMessage }),
     });
     if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || 'save failed');
   },
@@ -1185,21 +1281,24 @@ sessionLabelEl.addEventListener('click', () => {
   });
 });
 
-// Purely informational - a glance at what's active, not a control. Used to
-// open Settings on click, but that surprised more than it helped (nothing
-// about the badge signals "this is a button"), so it's inert now: no click
-// handler, no pointer cursor (style.css), no "click to change" tooltip
-// (index.html). Change model/effort/thinking from the Settings modal
-// (settingsBtn) or the General tab directly.
+// Purely informational - a glance at what's active, not a control (no click
+// handler, no pointer cursor, no tooltip). Change model/effort/thinking
+// from the Settings modal instead.
 
 // One SDK-reported model id (currentModel) + whichever reasoning knob this
-// provider actually has - Claude's thinking-token budget or Grok's named
-// effort tier, never both (session-registry.js's capabilities.thinkingBudget
-// / .effort are already mutually exclusive per provider). currentModel can
-// still be null right after a "Default model" launch, before the first
-// assistant reply resolves it (session-registry.js's applyAssistantUsage) -
-// the badge just stays hidden until then rather than showing a misleading
-// blank chip.
+// provider has - Claude's thinking-token budget or Grok's named effort
+// tier, never both. currentModel can still be null right after a "Default
+// model" launch, before the first assistant reply resolves it.
+
+// Looks up a provider's server-advertised effort-option label
+// (/api/providers' launch.effortOptions), falling back to the raw value if
+// the catalog hasn't loaded yet or doesn't know it.
+function effortLabel(provider, value) {
+  const options = providerCatalog.get(provider)?.launch?.effortOptions;
+  const found = Array.isArray(options) ? options.find((o) => o.value === value) : null;
+  return found ? found.label : value;
+}
+
 function applyModelBadge(session) {
   if (!currentModel) { modelBadge.hidden = true; return; }
   const parts = [currentModel];
@@ -1207,28 +1306,22 @@ function applyModelBadge(session) {
     // Always shown, not just when explicitly set - mirrors thinking's own
     // "thinking default" fallback below rather than silently dropping the
     // part when session.effort happens to be falsy.
-    parts.push(`${session.effort ? (GROK_EFFORT_LABELS[session.effort] || session.effort) : 'default'} effort`);
+    parts.push(`${session.effort ? effortLabel('grok', session.effort) : 'default'} effort`);
   } else if (currentProvider === 'claude') {
-    // Three distinct states, not two - 0 is a real explicit "Off" (falsy,
-    // so it can't share a branch with "unset"; see THINKING_BUDGET_PRESETS'
-    // comment for why 0 vs null actually differ on the SDK side). null/
-    // undefined is "Default" - what actually happens then is model-
-    // dependent (adaptive thinking on for Opus5/Sonnet5/Fable5, off on
-    // older models), so the badge says "default" rather than guessing.
-    // Claude has both dials now (session-registry.js line ~483: "both
-    // providers support reasoning effort now") - the badge only ever showed
-    // thinking-budget here, so effort silently never appeared for Claude
-    // sessions even though it's a real, independently-set field. Always
-    // shown now (not gated on session.effort being truthy), same reasoning
-    // as the Grok branch above - an unset effort is still worth surfacing
-    // as "default effort", not omitted.
-    // Unset effort isn't "no effort" - the SDK still picks a real tier
-    // ('high', per CLAUDE_EFFORT_OPTIONS' own sourced comment), so show that
-    // real value (already carrying its own '*' default marker) instead of
-    // the vague "default effort".
-    parts.push(`${CLAUDE_EFFORT_LABELS[session.effort || 'high'] || session.effort} effort`);
+    // Three distinct thinking states, not two - 0 is a real explicit "Off"
+    // (falsy, can't share a branch with "unset"); null/undefined is
+    // "Default", resolving model-dependently (adaptive on for Opus5/
+    // Sonnet5/Fable5, off on older models). Unset effort means Claude Code
+    // picks a per-model tier the cockpit can't see, so say "default" rather
+    // than guess one.
+    parts.push(`${session.effort ? effortLabel('claude', session.effort) : 'default'} effort`);
+    // Off can be stored yet not honored (e.g. Sonnet 5.5 at xhigh, or a model
+    // that always thinks) - say so instead of claiming it's off.
+    const offIgnored = session.maxThinkingTokens === 0 && offBlockedReason(currentModel, session.effort) != null;
     parts.push(
-      session.maxThinkingTokens === 0
+      offIgnored
+        ? 'thinking on (off ignored)'
+        : session.maxThinkingTokens === 0
         ? 'thinking off'
         : session.maxThinkingTokens
           ? `thinking ${formatThinkingTokens(session.maxThinkingTokens)}`
@@ -1299,6 +1392,7 @@ function returnToLauncher() {
   const settingsModal = document.getElementById('settingsModal');
   if (settingsModal.open) settingsModal.close();
   loadResumable();
+  refreshTargetLimits();
 }
 
 // Best guess at the terminal's own per-mode colors, matched to this app's
@@ -1334,36 +1428,16 @@ for (const mode of PERMISSION_MODES) {
 }
 modeBtn.addEventListener('change', () => { applyModeColor(modeBtn.value); setMode(modeBtn.value); });
 
-// Thinking budget: preset tiers only (deliberately no free-entry number
-// field - see backlog). Values chosen as sensible round tiers, not anything
-// the SDK prescribes. Lives in the Settings modal (thinkingControlsGroup)
-// and the launcher's shared startEffortSelect slot (fillStartEffort below).
-//
-// '' (Default) vs '0' (Off) are deliberately two distinct options, not one -
-// confirmed against the installed @anthropic-ai/claude-agent-sdk's own
-// sdk.d.ts (0.3.231) plus a live probe against claude-opus-5
-// (tests/thinking-default-probe.manual.mjs, 2026-08-20; see
-// .claude/memory/sdk-streaming-input-gotchas.md item 3 for the full trail):
-//   - Query.setMaxThinkingTokens (the only mid-session thinking control the
-//     SDK exposes - there is no setThinking method) is deprecated, and its
-//     own doc says "0 = disabled, any other value = adaptive" - so 0 is the
-//     one value that genuinely turns thinking off.
-//   - null/undefined (this UI's '') "clears the limit" - the probe confirmed
-//     this actually resolves to ADAPTIVE THINKING ON for claude-opus-5 (and,
-//     per the same class of model, sonnet-5/fable-5), not off. Before this
-//     comment, '' was mislabeled "Off" here, which meant the launcher/
-//     Settings "Off" button never actually disabled thinking on Opus 5.
-// The 4k/10k/32k tiers still work as literal token budgets on pre-4.6
-// models; on Opus 4.6+ they're indistinguishable from each other (any
-// nonzero value just means "on") per the same doc comment - harmless to
-// keep since they're not wrong, just no longer literally sized on new
-// models.
+// Thinking budget: preset tiers only, no free-entry field. '' (Default) vs
+// '0' (Off) are deliberately distinct: the SDK treats 0 as the only value
+// that truly disables thinking, while null/undefined resolves to ADAPTIVE
+// THINKING ON for Opus5/Sonnet5/Fable5 - not off. On Opus 4.6+, 4k/10k/32k
+// are no longer literally sized (any nonzero value means "on") but stay valid.
 const THINKING_BUDGET_PRESETS = [
-  // Marked default (see CLAUDE.md-style marker request): this is genuinely
-  // what happens with nothing set, on every Claude model - it just resolves
-  // differently per model (adaptive-on for Opus5/Sonnet5/Fable5, off for
-  // older/unsupported models), so the marked *option* never moves even
-  // though its *meaning* is model-dependent.
+  // "Default *": what happens with nothing set, on every Claude model - it
+  // just resolves differently per model (adaptive-on for Opus5/Sonnet5/
+  // Fable5, off for older models), so the option never moves even though
+  // its meaning is model-dependent.
   { value: '', label: 'Default *' },
   { value: '0', label: 'Off' },
   { value: '4000', label: '4k' },
@@ -1392,59 +1466,97 @@ for (const opt of THINKING_DISPLAY_OPTIONS) {
   thinkingDisplayBtn.append(option);
 }
 
+// Per-model control state, re-applied from the last session summary whenever
+// the summary, the effort list, or the model changes (thinking-rules.js):
+// hides 4k/10k/32k where any nonzero value just means "on", disables Off where
+// it can't be honored, and disables the effort tiers that would break Off.
+let lastThinkingState = { model: null, effort: null, maxThinkingTokens: null };
+function applyThinkingRules() {
+  const { model, effort, maxThinkingTokens } = lastThinkingState;
+  const rules = thinkingRulesFor(model);
+  const offReason = offBlockedReason(model, effort);
+  for (const option of thinkingBudgetBtn.options) {
+    if (option.value === '0') {
+      // Stay enabled while it is the stored value so the select can show it.
+      option.disabled = offReason != null && thinkingBudgetBtn.value !== '0';
+      option.title = offReason || '';
+    } else if (option.value !== '') {
+      option.hidden = !rules.sizedBudgets && option.value !== thinkingBudgetBtn.value;
+    }
+  }
+  for (const option of effortBtn.options) {
+    const reason = option.value ? effortBlockedByOffReason(model, option.value, maxThinkingTokens) : null;
+    option.disabled = reason != null;
+    option.title = reason || '';
+  }
+}
+
 thinkingBudgetBtn.addEventListener('change', () => selectThinking());
 thinkingDisplayBtn.addEventListener('change', () => selectThinking());
 
-const GROK_EFFORT_OPTIONS = [
-  { value: 'low', label: 'Low' },
-  { value: 'medium', label: 'Medium' },
-  { value: 'high', label: 'High' },
-  { value: 'xhigh', label: 'Extra high' },
-];
-// Claude's effort ladder (Agent SDK's EffortLevel - session-registry.js's
-// CLAUDE_EFFORTS) - one level wider than Grok's ('max'), and unlike Grok's
-// select this one needs a blank "Default" option since effort is optional
-// for Claude (unset = model/SDK default) where Grok's spawn-time flag is
-// always some concrete value.
-// 'high' is marked as the real default straight from the installed
-// @anthropic-ai/claude-agent-sdk's sdk.d.ts (0.3.231) EffortLevel doc
-// comment: "'high' — Deep reasoning (default)". Confirmed 2026-08-20,
-// same investigation as THINKING_BUDGET_PRESETS' default-marker comment
-// above - see .claude/memory/sdk-streaming-input-gotchas.md item 3.
-const CLAUDE_EFFORT_OPTIONS = [
-  { value: '', label: 'Default' },
-  { value: 'low', label: 'Low' },
-  { value: 'medium', label: 'Medium' },
-  { value: 'high', label: 'High *' },
-  { value: 'xhigh', label: 'Extra high' },
-  { value: 'max', label: 'Max' },
-];
-// Shared with the header badge (applyModelBadge) and the launcher's
-// startEffortSelect below - one label source for "low" -> "Low" etc.
-const GROK_EFFORT_LABELS = Object.fromEntries(GROK_EFFORT_OPTIONS.map((o) => [o.value, o.label]));
-const CLAUDE_EFFORT_LABELS = Object.fromEntries(CLAUDE_EFFORT_OPTIONS.map((o) => [o.value, o.label]));
+// Effort option labels/tooltips (Grok's low/medium/high/xhigh, Claude's
+// wider low..max ladder with its blank "Default" entry) come from the
+// launch-time catalog data served on launch.effortOptions (/api/providers),
+// except dynamic providers such as Codex, which narrow the list to the
+// selected model's live model/list metadata.
 
 // Settings modal's Effort select is provider-aware (unlike the launcher's
 // startEffortSelect, which only ever needs to reflect the provider picker
 // at launch time) - a live session's provider doesn't change, but this
 // function still needs to run per-summary since the modal's DOM is shared
 // across every session tab a browser might switch between via history nav.
+function dynamicModelCatalog(provider) {
+  if (Array.isArray(cachedModels)) return cachedModels;
+  return startModelCatalogProvider === provider && Array.isArray(startModelCatalog)
+    ? startModelCatalog
+    : [];
+}
+
+function hasDynamicModelCatalog(provider) {
+  return Array.isArray(cachedModels)
+    || (startModelCatalogProvider === provider && Array.isArray(startModelCatalog) && startModelCatalog.length > 0);
+}
+
+// Shared by the launcher's and the Settings modal's Claude effort selects.
+const CLAUDE_EFFORT_TITLE = "Claude's reasoning effort for this session - low is cheaper and faster, high/xhigh/max spend more on thinking depth and thoroughness. Default sends no effort, so Claude Code picks: medium on Opus 5.5, Sonnet 5.5 and Haiku 5.5, xhigh on Opus 4.7, high on other models (your Claude Code effort setting can override this).";
+
 function fillSettingsEffortSelect(provider) {
-  const grok = provider === 'grok';
-  const claude = provider === 'claude';
-  const advertisedEfforts = providerCatalog.get(provider)?.launch?.efforts;
-  const list = grok
-    ? GROK_EFFORT_OPTIONS
-    : claude
-      ? CLAUDE_EFFORT_OPTIONS
-      : Array.isArray(advertisedEfforts)
-        ? [{ value: '', label: 'Default' }, ...advertisedEfforts.map((value) => ({ value, label: String(value) }))]
-        : [];
-  effortBtn.title = grok
-    ? 'Grok reasoning effort. Low is cheaper and faster. High / Extra high spend more on reasoning.'
-    : claude
-      ? "Claude's reasoning effort for this session - low is cheaper and faster, high/xhigh/max spend more on thinking depth and thoroughness. Default leaves it up to the model."
+  // thinkingBudget is Claude-only today (provider-registry.js's
+  // capabilities) - it's what distinguishes "this provider's effort select
+  // means something different from a bare value picker" from Grok, which
+  // also ships a static effortOptions catalog but no separate thinking-
+  // budget dial.
+  const thinkingBudget = providerCatalog.get(provider)?.capabilities?.thinkingBudget;
+  const launch = launchConfig(provider);
+  const options = launch.effortOptions;
+  const advertisedEfforts = launch.efforts;
+  const dynamicModels = launch.dynamicModels === true;
+  const modelCatalog = dynamicModels ? dynamicModelCatalog(provider) : [];
+  const catalogReady = dynamicModels && hasDynamicModelCatalog(provider);
+  const loadingCatalog = dynamicModels && settingsEffortModelsPending && !catalogReady;
+  const modelEfforts = dynamicModels
+    ? supportedEffortsForModel(
+      modelCatalog,
+      currentModel,
+      advertisedEfforts,
+    )
+    : advertisedEfforts;
+  const list = loadingCatalog
+    ? [{ value: '', label: 'Loading supported efforts…' }]
+    : Array.isArray(options)
+    ? options
+    : Array.isArray(modelEfforts)
+      ? [{ value: '', label: 'Default' }, ...modelEfforts.map((value) => ({ value, label: String(value) }))]
+      : [];
+  const defaultTitle = thinkingBudget
+    ? CLAUDE_EFFORT_TITLE
+    : Array.isArray(options)
+      ? 'Grok reasoning effort. Low is cheaper and faster. High / Extra high spend more on reasoning.'
       : `${providerCatalog.label(provider)} reasoning effort for this session.`;
+  effortBtn.title = loadingCatalog
+    ? `${providerCatalog.label(provider)} model effort choices are loading - please wait.`
+    : defaultTitle;
+  effortBtn.disabled = loadingCatalog;
   effortBtn.innerHTML = '';
   for (const opt of list) {
     const option = document.createElement('option');
@@ -1453,6 +1565,35 @@ function fillSettingsEffortSelect(provider) {
     effortBtn.append(option);
   }
 }
+
+// Dynamic providers need the live model catalog before Settings can safely
+// offer model-specific effort values. The launcher often already supplied
+// it, but a resumed session can arrive while the launcher is pointed at a
+// different provider, so fetch it on demand when Settings opens.
+async function refreshSettingsEffortCatalog() {
+  const provider = currentProvider;
+  if (!sessionId || launchConfig(provider).dynamicModels !== true) return;
+  if (hasDynamicModelCatalog(provider)) {
+    fillSettingsEffortSelect(provider);
+    return;
+  }
+  const attachedSession = sessionId;
+  const selectedValue = effortBtn.value;
+  settingsEffortModelsPending = true;
+  fillSettingsEffortSelect(provider);
+  try {
+    await fetchModels();
+  } catch {
+    // Leave the fallback list available after a failed optional refresh;
+    // the server-side effort route still validates against the live catalog.
+  }
+  if (sessionId !== attachedSession || currentProvider !== provider) return;
+  settingsEffortModelsPending = false;
+  fillSettingsEffortSelect(provider);
+  if (selectedValue) effortBtn.value = selectedValue;
+  applyThinkingRules();
+}
+
 fillSettingsEffortSelect('grok'); // placeholder population before any session summary arrives
 effortBtn.addEventListener('change', () => selectEffort());
 
@@ -1503,7 +1644,7 @@ async function selectThinking() {
       const err = await res.json().catch(() => ({}));
       showThinkingError(`could not set thinking budget: ${err.error || res.statusText}`);
     }
-    // On success, the server pushes the confirmed values back via cockpit:state.
+    // On success, the server pushes confirmed values back via cockpit:state.
   } catch (err) {
     showThinkingError(`could not set thinking budget: ${err.message || err}`);
   }
@@ -1532,16 +1673,19 @@ document.addEventListener('keydown', (event) => {
 });
 
 // Terminal-style select-and-release-to-copy: most terminal emulators copy
-// the mouse selection the instant you let go of the button, no Ctrl+C
-// needed. Scoped to the transcript pane only (not the compose textarea,
-// which already has normal text-field selection/copy behavior) - mouseup
-// fires after the selection is finalized, so `getSelection()` here sees the
-// same range the user just drew. A collapsed selection (a plain click, no
-// drag) has an empty string and is silently ignored.
-// Shared "copy succeeded" feedback - a cursor/button-anchored toast that
-// fades in and back out. Originally inline in the mouseup handler below;
-// pulled out so #copyLastBtn's click-to-copy can show the identical toast
-// instead of inventing a second copy-feedback UI.
+// the mouse selection the instant you let go of the button. Scoped to the
+// transcript pane only, not the compose textarea's normal selection/copy.
+// showCopyToast below is the shared "copy succeeded" feedback, also used
+// by #copyLastBtn's click-to-copy.
+// Short-lived status line for "that did not happen" feedback that has no
+// natural home in the UI (e.g. a send while the socket is reconnecting).
+function showNotice(text) {
+  noticeToast.textContent = text;
+  noticeToast.classList.add('show');
+  clearTimeout(noticeToast._hideTimer);
+  noticeToast._hideTimer = setTimeout(() => noticeToast.classList.remove('show'), 3500);
+}
+
 function showCopyToast(x, y) {
   copyToast.style.left = `${x + 8}px`;
   copyToast.style.top = `${y - 8}px`;
@@ -1579,12 +1723,9 @@ function assistantBodySource(el) {
 }
 
 // Copy the most recent assistant reply's text - reads the DOM (not a
-// client-side message array; stream-view.js doesn't keep one, see its
-// module comment) since the DOM is the one place already correct across
-// every ingestion path (live sdk:message, prependHistory, and the
-// cockpit:gap full resend). Assistant text blocks are never collapsible
-// (stream-view.js's renderAssistant), so .body always holds the full text,
-// nothing truncated to worry about.
+// client-side message array; stream-view.js keeps none) since the DOM is
+// the one place already correct across every ingestion path. Assistant
+// text blocks are never collapsible, so .body always holds the full text.
 copyLastBtn.addEventListener('click', () => {
   const replies = streamEl.querySelectorAll('.msg.assistant:not(.delegated-reply) .body');
   const last = replies[replies.length - 1];
@@ -1601,6 +1742,7 @@ copyLastBtn.addEventListener('click', () => {
 exportBtn.addEventListener('click', () => {
   if (!sessionId || !currentProviderSessionId) return;
   const params = new URLSearchParams({ cwd: currentCwd || '', provider: currentProvider });
+  if (currentSubscription) params.set('subscription', currentSubscription);
   appendOperatorQuery(params);
   window.location.href = `/api/history/${currentProviderSessionId}/markdown?${params}`;
 });
@@ -1682,12 +1824,9 @@ pendingTurnsBadge.addEventListener('click', () => {
 });
 
 // Arm-then-confirm (Stop used to sit exactly where Send does, too easy to
-// fat-finger right after hitting Enter). First click arms a
-// short confirm window instead of interrupting outright; a second click
-// inside that window is what actually stops the turn. Escape deliberately
-// bypasses all of this and interrupts immediately (see the keydown handler
-// below) - that's the "I meant it, right now" path, arming it too would
-// defeat the point of a keyboard shortcut.
+// fat-finger right after hitting Enter). First click arms a short confirm
+// window; a second click inside it actually stops the turn. Escape bypasses
+// this entirely and interrupts immediately (see the keydown handler below).
 const STOP_CONFIRM_WINDOW_MS = 2000;
 let stopArmed = false;
 let stopArmTimer = null;
@@ -1718,12 +1857,10 @@ stopBtn.addEventListener('click', () => {
 });
 
 // Surfaces the CLI's own /compact as a button next to the context bar -
-// there's no separate SDK method for it, so this sends the
-// literal slash-command text through the same input path as anything typed
-// by hand (compose.js's onSend). `prompt()` for the optional "keep this"
-// note rather than a persistent field in the compose box or stats strip:
-// stats-panel.js's innerHTML is rebuilt on every usage push (every assistant
-// message), which would silently wipe a live input's value/focus mid-type.
+// no separate SDK method for it, so this sends the literal slash-command
+// text through the same input path as anything typed by hand. `prompt()`
+// for the note rather than a persistent field: stats-panel.js's innerHTML
+// rebuilds on every usage push, which would wipe a live input mid-type.
 function runCompact() {
   if (!ws || ws.readyState !== WebSocket.OPEN) return;
   const note = prompt('Optional - what should Claude keep in mind after compacting? (blank to skip)');
@@ -1734,16 +1871,11 @@ function runCompact() {
 
 compactBtn.addEventListener('click', runCompact);
 
-// Diagnostic snapshot for "spinner spins, nothing running" reports
-// (backlog) - client-side state (what the browser thinks is happening) plus
-// a fresh server-side pull (src/routes/session-actions.js's 'debug' action,
-// registry.getDebugInfo) of what session.js/grok-session.js's internal
-// pendingTurns/promptInFlight counters actually say - the two can disagree
-// (a dropped state broadcast vs. a real turn-accounting bug look identical
-// from the UI alone), which is the whole reason this exists instead of just
-// screenshotting the spinner. Copies as one JSON blob rather than showing a
-// modal - nothing here is meant to be read in the app, only pasted
-// elsewhere.
+// Diagnostic snapshot for "spinner spins, nothing running" reports: client
+// state (what the browser thinks is happening) plus a fresh server-side
+// pull of the session's own pendingTurns/promptInFlight counters - a
+// dropped state broadcast vs. a real turn-accounting bug look identical
+// from the UI alone. Copies as one JSON blob, meant to be pasted elsewhere.
 async function reportStuckState() {
   const clientState = {
     uiState: stateLabelEl.title,
@@ -1793,9 +1925,7 @@ async function setMode(next) {
   // Guards against the rapid-selection race: without this, N picks before
   // the first response lands all read the same stale `currentMode` and fire
   // N requests instead of settling on the last one. The dropdown already
-  // shows `next` the instant the user picks it (native <select> behavior,
-  // ahead of any of our code) - if this guard skips the request, revert the
-  // visible value rather than leaving a selection that never actually took.
+  // shows `next` natively - if this guard skips the request, revert it.
   if (modeChangeInFlight) {
     modeBtn.value = currentMode; applyModeColor(currentMode);
     return;
@@ -1835,13 +1965,14 @@ async function loadEarlierHistory() {
   try {
     const { messages } = await sessionFetch('/earlier-history');
     // Deliberately no onToolCallStarted/onToolResultArrived here (unlike the
-    // live renderMessage call site above) - this batch is all *history*,
-    // rendered into a detached fragment in one shot (see prependHistory's own
-    // comment). Wiring those would hijack the live "follow most recent tool
-    // call" view to whatever the oldest loaded historical call happens to be.
-    // Clicking a loaded row still works via onSelectToolCall (an explicit
-    // pin, which is exactly what a click should do here too).
-    prependHistory(streamEl, messages, {
+    // live renderMessage call site above) - wiring those would hijack the
+    // live "follow most recent tool call" view to whatever the oldest
+    // loaded historical call happens to be. Clicking a loaded row still
+    // works via onSelectToolCall, an explicit pin.
+    // Chunked across animation frames for a long transcript (stream-view.js)
+    // - awaited so "Loading..." stays up, and the bar only hides, until the
+    // whole batch has actually landed in the DOM.
+    await prependHistory(streamEl, messages, {
       onRewindClick: canForkConversation ? onRewindClick : null,
       hasFileCheckpointing, turnIndexUnreliable, rewindLabel: rewindButtonLabel(),
       onSelectToolCall: selectLiveToolCall,
@@ -1860,12 +1991,16 @@ function rewindButtonLabel() {
 }
 
 async function onRewindClick(turnIndex) {
+  // The conversation fork is non-destructive (opens as a brand new session,
+  // this one is untouched) - but there is only one folder on disk, shared
+  // by both, so a file revert has nowhere else to happen. It reverts files
+  // in THIS session's own working folder right now, not "in" the new fork.
   const fileNote = hasFileCheckpointing
-    ? 'Also reverts files to this point.'
+    ? 'This reverts files on disk right now, in this session\'s own folder - not just in the new forked session.'
     : 'Files on disk are left as-is. This session stays open.';
   const lead = hasFileCheckpointing
     ? 'Rewind here? Opens a new session forked at this point.'
-    : `Fork back to here? Opens a new ${sessionProviderLabel()} session at this turn.`;
+    : `Fork back to here? Opens a new ${sessionProviderLabel()} session at this turn.${rewindIncludesSelectedTurn ? ' Includes this turn and its response.' : ''}`;
   if (!confirm(`${lead} ${fileNote}`)) return;
   const res = await fetch(`/api/sessions/${sessionId}/rewind`, {
     method: 'POST',
@@ -1882,8 +2017,78 @@ async function onRewindClick(turnIndex) {
   if (newSession) connect(newSession.id, newSession.token);
 }
 
+function targetValue(providerId, accountId) {
+  return `${providerId}:${accountId || ''}`;
+}
+
+function splitTarget(value) {
+  const text = String(value || '');
+  const at = text.indexOf(':');
+  return at < 0 ? [text, ''] : [text.slice(0, at), text.slice(at + 1)];
+}
+
 function selectedProvider() {
-  return providerCatalog.validate(startProviderSelect.value);
+  return providerCatalog.validate(splitTarget(startTargetSelect.value)[0]);
+}
+
+function selectedSubscription() {
+  return launchConfig(selectedProvider()).subscriptions?.length
+    ? splitTarget(startTargetSelect.value)[1] || undefined : undefined;
+}
+
+// A provider with several accounts lists each as "Provider - Account"; one
+// with a single account (or none) is just its own name.
+function targetAccounts(provider) {
+  const subscriptions = launchConfig(provider).subscriptions;
+  return subscriptions?.length ? subscriptions : [{ id: '', label: providerCatalog.label(provider) }];
+}
+
+function targetLabel(provider, account) {
+  const subscriptions = launchConfig(provider.id).subscriptions;
+  return subscriptions?.length > 1 ? `${providerCatalog.label(provider.id)} - ${account.label}` : providerCatalog.label(provider.id);
+}
+
+function fillStartTargets() {
+  const previous = startTargetSelect.value;
+  let remembered;
+  try { remembered = localStorage.getItem('cockpit:startTarget'); } catch { /* storage unavailable */ }
+  startTargetSelect.innerHTML = '';
+  for (const provider of providerCatalog.list()) {
+    for (const account of targetAccounts(provider.id)) {
+      const option = document.createElement('option');
+      option.value = targetValue(provider.id, account.id);
+      option.textContent = targetLabel(provider, account);
+      option.title = account.configDir || '';
+      startTargetSelect.append(option);
+    }
+  }
+  const values = Array.from(startTargetSelect.options, (option) => option.value);
+  const selected = [previous, remembered].find((value) => values.includes(value)) || values[0];
+  if (selected) startTargetSelect.value = selected;
+  renderProviderToggle(); // decides between the select, the toggle and neither
+  // A broken accounts file leaves only Default; say so rather than letting
+  // a remembered account silently turn into Default.
+  const error = launchConfig(selectedProvider()).subscriptionsError;
+  startSubscriptionError.hidden = !error;
+  startSubscriptionError.textContent = error ? `Account config error - only Default available: ${error}` : '';
+}
+
+// One limits poller per provider that reports account usage; each rewrites
+// its own options' labels in the shared dropdown.
+function refreshTargetLimits() {
+  for (const provider of providerCatalog.list()) {
+    if (!launchConfig(provider.id).accountLimits) continue;
+    if (!targetLimits.has(provider.id)) {
+      targetLimits.set(provider.id, initSubscriptionLimits({
+        selectEl: startTargetSelect,
+        getProvider: () => providerCatalog.get(provider.id),
+        optionValue: (owner, account) => targetValue(owner.id, account.id),
+        optionLabel: targetLabel,
+        shouldRefresh: () => document.body.dataset.screen === 'launcher' && !document.hidden,
+      }));
+    }
+    targetLimits.get(provider.id).refresh();
+  }
 }
 
 let resumableGen = 0;
@@ -1942,8 +2147,12 @@ async function loadRunningNow(sessions, gen) {
 
 async function loadResumable() {
   const provider = selectedProvider();
+  const subscription = selectedSubscription();
+  // One account's list must never show while another is selected, even from
+  // the search box's re-render of the cached copy.
+  const key = `${provider}:${subscription || ''}`;
   const gen = ++resumableGen;
-  if (homeHistory?.provider !== provider) {
+  if (homeHistory?.key !== key) {
     homeHistory = null;
     showHomeHistory();
   }
@@ -1951,7 +2160,9 @@ async function loadResumable() {
     runningNowEl.hidden = true;
     return;
   }
-  const res = await fetch(`/api/resumable?provider=${encodeURIComponent(provider)}`);
+  const params = new URLSearchParams({ provider });
+  if (subscription) params.set('subscription', subscription);
+  const res = await fetch(`/api/resumable?${params}`);
   if (gen !== resumableGen) return;
   if (!res.ok) {
     console.error('loadResumable failed:', (await res.json().catch(() => ({}))).error || res.statusText);
@@ -1977,7 +2188,7 @@ async function loadResumable() {
   }
   loadRunningNow(sessions, gen);
   const handlers = {
-    onResume: (s) => startSession({ cwd: s.cwd, resume: s.sessionId, provider }),
+    onResume: (s) => startSession({ cwd: s.cwd, resume: s.sessionId, provider, subscription: s.subscription || subscription }),
     onRename: async (s) => {
       const next = prompt('Rename this session:', s.title || '');
       if (next === null) return;
@@ -1989,7 +2200,7 @@ async function loadResumable() {
         });
         loadResumable();
       } catch {
-        // offline/blocked - the list just keeps showing the old title, not fatal
+        // offline/blocked - list just keeps showing the old title, not fatal
       }
     },
     onView: (s) => historyPane.open({
@@ -1997,38 +2208,22 @@ async function loadResumable() {
       cwd: s.cwd,
       label: s.title || s.label,
       provider,
+      subscription: s.subscription || subscription,
       assistantLabel: providerCatalog.label(provider),
     }),
   };
-  homeHistory = { provider, days: groupHome(sessions, jobsById), handlers };
+  homeHistory = { key, provider, days: groupHome(sessions, jobsById), handlers };
   showHomeHistory();
 }
 
-const CLAUDE_START_MODELS = [
-  { value: '', label: 'Default (Sonnet)' },
-  // Marked default (same convention as THINKING_BUDGET_PRESETS/
-  // CLAUDE_EFFORT_OPTIONS below): Sonnet is what the CLI actually resolves
-  // '' to today, not just "a reasonable pick".
-  { value: 'sonnet', label: 'Sonnet *' },
-  { value: 'opus', label: 'Opus' },
-  { value: 'haiku', label: 'Haiku' },
-];
-const GROK_START_MODELS = [
-  { value: '', label: 'Default model' },
-  { value: 'grok-4.5', label: 'Grok 4.5' },
-  { value: 'grok-build', label: 'Grok Build' },
-  { value: 'grok-4.6', label: 'Grok 4.6' },
-];
+// Static launch-time model/effort catalogs (formerly CLAUDE_START_MODELS/
+// GROK_START_MODELS here) now live in provider-registry.js and ride down on
+// /api/providers' launch.models / launch.effortOptions - see this file's
+// launchConfig()/launchModels() below and fillSettingsEffortSelect() above.
+// Claude is dynamic (launch.dynamicModels) like Codex now, not static.
 
 function launchConfig(provider) {
   return providerCatalog.get(provider)?.launch || {};
-}
-
-function launchKind(provider) {
-  // These are the only launch contracts the current frontend knows how to
-  // serialize. New providers stay selectable and get a neutral launcher
-  // until their metadata describes additional controls.
-  return provider === 'grok' ? 'grok' : provider === 'claude' ? 'claude' : 'generic';
 }
 
 function launchModels(provider) {
@@ -2038,8 +2233,6 @@ function launchModels(provider) {
       ? { value: item, label: item }
       : { value: item?.value ?? item?.id ?? '', label: item?.label ?? item?.id ?? 'Default model' });
   }
-  if (provider === 'grok') return GROK_START_MODELS;
-  if (provider === 'claude') return CLAUDE_START_MODELS;
   return [{ value: '', label: 'Default model' }];
 }
 
@@ -2049,8 +2242,41 @@ function updateStartNameSummary() {
 }
 startNameInput.addEventListener('input', updateStartNameSummary);
 
-function fillStartModels() {
-  const list = launchModels(selectedProvider());
+let startModelsRequest = 0;
+let startModelCatalog = [];
+let startModelCatalogProvider = null;
+async function fillStartModels() {
+  const request = ++startModelsRequest;
+  const provider = selectedProvider();
+  startModelCatalog = [];
+  startModelCatalogProvider = provider;
+  let list = launchModels(provider);
+  startModelSelect.disabled = false;
+  startModelSelect.title = '';
+  if (launchConfig(provider).dynamicModels) {
+    startModelSelect.innerHTML = '<option value="">Loading models…</option>';
+    startModelSelect.disabled = true;
+    try {
+      const params = new URLSearchParams();
+      const subscription = selectedSubscription();
+      if (subscription) params.set('subscription', subscription);
+      const res = await fetch(`/api/providers/${encodeURIComponent(provider)}/models${params.toString() ? `?${params}` : ''}`);
+      const models = await res.json();
+      if (!res.ok) throw new Error(models.error || 'Could not load models');
+      if (!Array.isArray(models)) throw new Error('Model list was not an array');
+      if (request !== startModelsRequest) return;
+      startModelCatalog = models;
+      const mapped = models.map((model) => ({
+        value: model.value, label: model.displayName || model.value,
+      }));
+      list = mapped;
+    } catch (err) {
+      list = [{ value: '', label: 'Default model (model list unavailable)' }];
+      if (request === startModelsRequest) startModelSelect.title = String(err.message || err);
+    }
+    if (request !== startModelsRequest) return;
+    startModelSelect.disabled = false;
+  }
   startModelSelect.innerHTML = '';
   for (const item of list) {
     const opt = document.createElement('option');
@@ -2058,47 +2284,56 @@ function fillStartModels() {
     opt.textContent = item.label;
     startModelSelect.append(opt);
   }
+  if (typeof fillStartEffort === 'function') fillStartEffort();
 }
 
 // Launcher's effort/thinking-budget picker - same slot, repopulated per
-// provider (mirrors fillStartModels above) rather than two separate selects
-// the user has to know to pick between. Options and value semantics match
-// the mid-session Settings versions exactly (GROK_EFFORT_OPTIONS/
-// THINKING_BUDGET_PRESETS, defined further down but already evaluated by
-// the time this runs - both are called from provider-select listeners, well
-// after module load finishes) so "effort" means the same thing whether it's
-// picked before or during a session.
+// provider rather than two separate selects the user has to pick between.
+// Options and value semantics match the mid-session Settings versions
+// exactly (fillSettingsEffortSelect/THINKING_BUDGET_PRESETS) so "effort"
+// means the same thing whether picked before or during a session.
 function fillStartEffort() {
   const provider = selectedProvider();
-  const grok = provider === 'grok';
-  const claude = provider === 'claude';
-  const generic = !grok && !claude;
+  // thinkingBudget capability (Claude-only today) is what distinguishes the
+  // three launcher shapes here, not the provider id. Grok ships a static
+  // effortOptions catalog but no thinking-budget dial (second branch); a
+  // provider with neither gets the generic value-list from launch.efforts.
+  const thinkingBudget = providerCatalog.get(provider)?.capabilities?.thinkingBudget;
+  const options = launchConfig(provider).effortOptions;
+  const grok = !thinkingBudget && Array.isArray(options);
+  const generic = !thinkingBudget && !grok;
   const advertisedEfforts = launchConfig(provider).efforts;
-  const genericEfforts = Array.isArray(advertisedEfforts)
-    ? [{ value: '', label: 'Default effort' }, ...advertisedEfforts.map((value) => ({ value, label: String(value) }))]
+  const modelEfforts = launchConfig(provider).dynamicModels
+    ? supportedEffortsForModel(startModelCatalog, startModelSelect.value, advertisedEfforts)
+    : advertisedEfforts;
+  const genericEfforts = Array.isArray(modelEfforts)
+    ? [{ value: '', label: 'Default effort' }, ...modelEfforts.map((value) => ({ value, label: String(value) }))]
     : [];
-  const list = grok ? GROK_EFFORT_OPTIONS : generic ? genericEfforts : THINKING_BUDGET_PRESETS;
+  const list = grok ? options : generic ? genericEfforts : THINKING_BUDGET_PRESETS;
   startEffortSelect.title = grok
     ? 'Grok reasoning effort for this session. Low is cheaper and faster; High/Extra high spend more on reasoning.'
     : generic
     ? `${providerCatalog.label(provider)} reasoning effort for this session.`
     : "Claude's thinking budget for this session - tokens it can spend reasoning before answering. Default lets the model decide (adaptive thinking on Opus 5/Sonnet 5/Fable 5); Off explicitly disables it.";
   startEffortSelect.innerHTML = '';
-  document.getElementById('startEffortLabel').textContent = claude ? 'Thinking budget' : 'Effort';
+  startEffortLabel.textContent = thinkingBudget ? 'Thinking budget' : 'Effort';
+  // Grok's effortOptions has no '' entry, so this override only ever fires
+  // for Claude, whose row already carries the "Thinking budget" label.
   for (const item of list) {
     const opt = document.createElement('option');
     opt.value = item.value;
-    opt.textContent = (claude && item.value === '') ? 'Model default' : item.label;
+    opt.textContent = (thinkingBudget && item.value === '') ? 'Model default' : item.label;
     startEffortSelect.append(opt);
   }
   // Claude's dedicated effort dial - a real, separate SDK option (not the
   // thinking-token budget above) - only shown for Claude; Grok's own effort
   // concept already lives in the shared slot above.
   startEffortSelect.hidden = generic && !genericEfforts.length;
-  startClaudeEffortSelect.hidden = !claude;
-  if (claude) {
+  startClaudeEffortSelect.hidden = !thinkingBudget;
+  if (thinkingBudget) {
+    startClaudeEffortSelect.title = CLAUDE_EFFORT_TITLE;
     startClaudeEffortSelect.innerHTML = '';
-    for (const opt of CLAUDE_EFFORT_OPTIONS) {
+    for (const opt of (options || [])) {
       const option = document.createElement('option');
       option.value = opt.value;
       option.textContent = opt.value === '' ? 'Default (High)' : opt.label;
@@ -2107,43 +2342,64 @@ function fillStartEffort() {
   }
 }
 
-startProviderSelect.addEventListener('change', () => {
+startTargetSelect.addEventListener('change', () => {
+  try { localStorage.setItem('cockpit:startTarget', startTargetSelect.value); } catch { /* storage unavailable */ }
+  refreshTargetLimits();
   syncProviderToggle();
   fillStartModels();
   fillStartEffort();
   loadResumable();
 });
+startModelSelect.addEventListener('change', fillStartEffort);
 fillStartModels();
 
-// The toggle is only a view of startProviderSelect, which stays the one
-// value source: picking a radio sets the select and fires its change.
-function chooseProvider(id) {
-  if (startProviderSelect.value === id) return;
-  startProviderSelect.value = id;
-  startProviderSelect.dispatchEvent(new Event('change'));
+// The toggle is only a view of startTargetSelect, which stays the one value
+// source: one radio per agent-and-account option, picking one sets the select
+// and fires its change. Labels follow the options, which the quota pollers
+// (subscription-limits.js) rewrite in place.
+function chooseTarget(value) {
+  if (startTargetSelect.value === value) return;
+  startTargetSelect.value = value;
+  startTargetSelect.dispatchEvent(new Event('change'));
 }
 
 function syncProviderToggle() {
   for (const radio of startProviderToggle.querySelectorAll('[role=radio]')) {
-    const checked = radio.dataset.provider === startProviderSelect.value;
+    const checked = radio.dataset.target === startTargetSelect.value;
     radio.setAttribute('aria-checked', String(checked));
     radio.tabIndex = checked ? 0 : -1;
   }
 }
 
-function renderProviderToggle(providers) {
+function renderProviderToggle() {
+  const options = [...startTargetSelect.options];
+  const pickerKind = providerPickerKind(options.length);
+  startTargetSelect.hidden = pickerKind !== 'select';
+  startProviderToggle.hidden = pickerKind !== 'toggle';
   startProviderToggle.replaceChildren();
-  for (const provider of providers) {
+  if (pickerKind !== 'toggle') return;
+  for (const option of options) {
     const radio = document.createElement('button');
     radio.type = 'button';
     radio.setAttribute('role', 'radio');
-    radio.dataset.provider = provider.id;
-    radio.textContent = provider.label;
-    radio.addEventListener('click', () => chooseProvider(provider.id));
+    radio.dataset.target = option.value;
+    radio.textContent = option.textContent;
+    if (option.title) radio.title = option.title;
+    radio.addEventListener('click', () => chooseTarget(option.value));
     startProviderToggle.append(radio);
   }
   syncProviderToggle();
 }
+
+new MutationObserver(() => {
+  for (const radio of startProviderToggle.querySelectorAll('[role=radio]')) {
+    const option = [...startTargetSelect.options].find((o) => o.value === radio.dataset.target);
+    if (!option) continue;
+    if (radio.textContent !== option.textContent) radio.textContent = option.textContent;
+    if (option.title) radio.title = option.title;
+    else radio.removeAttribute('title');
+  }
+}).observe(startTargetSelect, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['title', 'label'] });
 
 startProviderToggle.addEventListener('keydown', (event) => {
   const step = event.key === 'ArrowRight' || event.key === 'ArrowDown' ? 1 : event.key === 'ArrowLeft' || event.key === 'ArrowUp' ? -1 : 0;
@@ -2151,9 +2407,9 @@ startProviderToggle.addEventListener('keydown', (event) => {
   event.preventDefault();
   const radios = [...startProviderToggle.querySelectorAll('[role=radio]')];
   if (!radios.length) return;
-  const current = radios.findIndex((radio) => radio.dataset.provider === startProviderSelect.value);
+  const current = radios.findIndex((radio) => radio.dataset.target === startTargetSelect.value);
   const next = radios[(current + step + radios.length) % radios.length];
-  chooseProvider(next.dataset.provider);
+  chooseTarget(next.dataset.target);
   next.focus();
 });
 
@@ -2161,7 +2417,8 @@ startProviderToggle.addEventListener('keydown', (event) => {
 // src/provider-availability.js). Strips any <option> for a provider whose
 // CLI isn't installed here (e.g. no `grok` binary), and if that leaves only
 // one provider standing, hides the picker entirely rather than showing a
-// pointless single choice. 2-4 providers get the toggle, more the dropdown.
+// pointless single choice. 2-4 targets (agent and account) get the toggle,
+// more the dropdown.
 async function applyAvailableProviders() {
   try {
     const res = await fetch('/api/providers');
@@ -2177,29 +2434,16 @@ async function applyAvailableProviders() {
     if (!providers.length) return;
     providerCatalog = catalog;
     autopilotForm.refreshProviders(); // the placeholder catalog has no effort lists
-    const selected = providerCatalog.validate(startProviderSelect.value) || providers[0].id;
-    startProviderSelect.innerHTML = '';
-    for (const provider of providers) {
-      const option = document.createElement('option');
-      option.value = provider.id;
-      option.textContent = provider.label;
-      startProviderSelect.append(option);
-    }
-    startProviderSelect.value = selected;
-    const pickerKind = providerPickerKind(providers.length);
-    startProviderSelect.hidden = pickerKind !== 'select';
-    startProviderToggle.hidden = pickerKind !== 'toggle';
-    renderProviderToggle(providers);
+    fillStartTargets();
+    if (document.body.dataset.screen === 'launcher') refreshTargetLimits();
     fillStartModels();
     fillStartEffort();
     loadResumable();
     // A session can already be attached (resumed from localStorage) by the
-    // time this resolves - applySession's own providerCatalog.add() only
-    // ever creates a thin {id, label} descriptor with no `launch.efforts`,
-    // so the Settings modal's effort dropdown can render empty until this
-    // refresh replaces it with the real catalog entry. Re-fill it now
-    // rather than waiting for the next cockpit:state broadcast, which may
-    // not come on an idle session.
+    // time this resolves - applySession's providerCatalog.add() only ever
+    // creates a thin {id, label} descriptor with no launch.efforts, so the
+    // effort dropdown can render empty until this replaces it with the
+    // real catalog entry. Re-filled now, not on the next idle-session state.
     if (currentProvider) fillSettingsEffortSelect(currentProvider);
   } catch {
     return; // launch-time hiccup - leave the dropdown as-is, Claude still works
@@ -2207,6 +2451,65 @@ async function applyAvailableProviders() {
 }
 applyAvailableProviders();
 fillStartEffort();
+
+// One-time nag: the CLI's own promptSuggestionEnabled feature makes a
+// server-side call every turn to suggest the next prompt, but cockpit's
+// compose box already computes its own (computePromptSuggestion below), so
+// that call is wasted when driven through here. Checked once at launch;
+// silenced for good via patchSettings once the user dismisses it.
+async function checkPromptSuggestionNag() {
+  if (loadSettings().promptSuggestionNagDismissed) return;
+  try {
+    const res = await fetch('/api/prompt-suggestion-status');
+    if (!res.ok) return;
+    const { enabled } = await res.json();
+    if (enabled) promptSuggestionNagModal.showModal();
+  } catch {
+    // best-effort - not worth surfacing a network hiccup for a nag dialog
+  }
+}
+const promptSuggestionNagModal = document.getElementById('promptSuggestionNagModal');
+document.getElementById('promptSuggestionNagDismissBtn').addEventListener('click', () => {
+  patchSettings({ promptSuggestionNagDismissed: true });
+  promptSuggestionNagModal.close();
+});
+const codexGitGuardSetupModal = document.getElementById('codexGitGuardSetupModal');
+document.getElementById('codexGitGuardEnableBtn').addEventListener('click', () => codexGitGuardSetupModal.close('enable'));
+document.getElementById('codexGitGuardDisableBtn').addEventListener('click', () => codexGitGuardSetupModal.close('disable'));
+
+function askCodexGitGuardSetup() {
+  codexGitGuardSetupModal.returnValue = '';
+  return new Promise((resolve) => {
+    codexGitGuardSetupModal.addEventListener('close', () => resolve(codexGitGuardSetupModal.returnValue), { once: true });
+    codexGitGuardSetupModal.showModal();
+  });
+}
+
+async function ensureCodexGitGuardConfigured(cwd) {
+  try {
+    const statusUrl = new URL('/api/git-guard', location.origin);
+    if (cwd) statusUrl.searchParams.set('cwd', cwd);
+    const statusResponse = await fetch(statusUrl.toString());
+    if (!statusResponse.ok) throw new Error((await statusResponse.json().catch(() => ({}))).error || 'could not read the saved choice');
+    const status = await statusResponse.json();
+    if (status.configured) return true;
+
+    const choice = await askCodexGitGuardSetup();
+    if (choice !== 'enable' && choice !== 'disable') return false;
+    const enabled = choice === 'enable';
+    const saveResponse = await fetch('/api/git-guard', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ mode: enabled ? 'commit' : 'off', validateCommitMessage: enabled }),
+    });
+    if (!saveResponse.ok) throw new Error((await saveResponse.json().catch(() => ({}))).error || 'could not save the choice');
+    return true;
+  } catch (err) {
+    alert(`could not set up Git checks: ${err.message || err}`);
+    return false;
+  }
+}
+checkPromptSuggestionNag();
 
 let cwdMissingTimer = 0;
 document.getElementById('launcherForm').addEventListener('submit', (event) => {
@@ -2240,7 +2543,10 @@ document.getElementById('launcherForm').addEventListener('submit', (event) => {
   // session addresses this one by via `/ask <Name>: ...`. Optional: an
   // unnamed session just can't be delegated to, same as today.
   const name = startNameInput.value.trim() || undefined;
-  const kind = launchKind(provider);
+  // Same thinkingBudget capability check as fillStartEffort - Claude is the
+  // only provider today where the shared slot means "thinking budget" and
+  // the dedicated startClaudeEffortSelect carries the real effort value.
+  const thinkingBudgetCapable = providerCatalog.get(provider)?.capabilities?.thinkingBudget;
   startSession({
     cwd,
     model,
@@ -2249,12 +2555,13 @@ document.getElementById('launcherForm').addEventListener('submit', (event) => {
     // Grok's effort rides the shared slot; Claude's rides its own dedicated
     // select - both are real creation-time `effort` values now (session.js
     // forwards Claude's into query()'s options too, see CLAUDE_EFFORTS).
-    effort: kind === 'claude' ? claudeEffortValue : effortValue,
-    thinkingBudget: kind === 'claude' ? effortValue : undefined,
+    effort: thinkingBudgetCapable ? claudeEffortValue : effortValue,
+    thinkingBudget: thinkingBudgetCapable ? effortValue : undefined,
   });
 });
 
-async function startSession({ cwd, resume, model, provider, name, effort, thinkingBudget }) {
+async function startSession({ cwd, resume, model, provider, name, effort, thinkingBudget, subscription = selectedSubscription() }) {
+  if (provider === 'codex' && !(await ensureCodexGitGuardConfigured(cwd))) return;
   const res = await fetch('/api/sessions', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
@@ -2262,7 +2569,7 @@ async function startSession({ cwd, resume, model, provider, name, effort, thinki
     // creation itself - see routes/sessions.js. Claude's thinking budget has
     // no such creation-time param (it's always a live Query call), so it
     // rides in separately below once we have a token to call with.
-    body: JSON.stringify({ cwd, resume, model, provider, name, effort }),
+    body: JSON.stringify({ cwd, resume, model, provider, name, effort, subscription, hideBuiltinPeerTools: loadSettings().hideBuiltinPeerTools }),
   });
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
@@ -2273,13 +2580,10 @@ async function startSession({ cwd, resume, model, provider, name, effort, thinki
   if (cwd) rememberRecentFolder(cwd);
   if (thinkingBudget) {
     // Best-effort: if this fails the session still starts fine at the SDK's
-    // own default (model-dependent - adaptive thinking on for Opus 5/
-    // Sonnet 5/Fable 5, off on older models; see THINKING_BUDGET_PRESETS'
-    // comment) - not worth blocking connect() over, the Settings modal's
-    // own thinking control is right there as a fallback. thinkingBudget
-    // here is always a non-empty string when truthy - '0' (Off) included,
-    // since JS string '0' is truthy even though numeric 0 isn't; only the
-    // real "Default" value ('') is falsy and skips this block entirely.
+    // own model-dependent default, not worth blocking connect() over.
+    // thinkingBudget is always a non-empty string when truthy - '0' (Off)
+    // included, since JS string '0' is truthy even though numeric 0 isn't;
+    // only the real "Default" value ('') is falsy and skips this block.
     await fetch(`/api/sessions/${id}/thinking`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
@@ -2287,22 +2591,64 @@ async function startSession({ cwd, resume, model, provider, name, effort, thinki
     }).catch(() => {});
   }
   connect(id, token);
+  void checkForToolUpdate(provider);
 }
+
+// Async, best-effort "newer version available" popup after a session starts.
+// The server decides whether there's anything to show (newer version exists
+// and this tool hasn't been shown in the last 4 hours), so a quiet {update:
+// null} means do nothing at all.
+const updateAvailableModal = document.getElementById('updateAvailableModal');
+const updateAvailableCommandEl = document.getElementById('updateAvailableCommand');
+async function checkForToolUpdate(provider) {
+  try {
+    const res = await fetch(`/api/update-check?provider=${encodeURIComponent(provider)}`);
+    if (!res.ok) return;
+    const { update } = await res.json();
+    if (!update || updateAvailableModal.open) return;
+    document.getElementById('updateAvailableTitle').textContent = `${update.label} update available`;
+    document.getElementById('updateAvailableSummary').textContent =
+      `Version ${update.latest} is out (you have ${update.current}). To update, run:`;
+    updateAvailableModal.dataset.provider = provider;
+    updateAvailableCommandEl.textContent = update.command;
+    document.getElementById('updateAvailableNote').textContent = update.note || '';
+    document.getElementById('updateAvailableCopyBtn').textContent = 'Copy command';
+    updateAvailableModal.showModal();
+  } catch {
+    // best-effort - a failed version check is never worth surfacing
+  }
+}
+document.getElementById('updateAvailableCloseBtn').addEventListener('click', () => updateAvailableModal.close());
+for (const [id, days] of [['updateAvailableSnooze1Btn', 1], ['updateAvailableSnooze7Btn', 7]]) {
+  document.getElementById(id).addEventListener('click', () => {
+    void fetch('/api/update-check/snooze', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ provider: updateAvailableModal.dataset.provider, days }),
+    }).catch(() => {});
+    updateAvailableModal.close();
+  });
+}
+document.getElementById('updateAvailableCopyBtn').addEventListener('click', async (event) => {
+  try {
+    await navigator.clipboard.writeText(updateAvailableCommandEl.textContent);
+    event.currentTarget.textContent = 'Copied';
+  } catch {
+    // clipboard blocked - the command is selectable in the dialog
+  }
+});
 
 // `reconnect: true` means this is the *same* session picking its websocket
 // back up - the DOM, compose state and command list all stay put, and
 // `since: lastSeq` asks the server for only what happened while the socket
-// was down (event-log.js). Everything else (a fresh start, a resume, a
-// rewind fork, or the very first connect after a page reload) is a new
-// session as far as the client's view goes - full reset, full replay.
+// was down. Everything else is a new session as far as the client's view
+// goes - full reset, full replay.
 function connect(id, token, { reconnect = false } = {}) {
   if (ws) {
     // Plain assignment (not addEventListener), so this fully detaches the
     // old socket's handlers before closing it - otherwise its 'close'
     // handler fires asynchronously *after* the new socket below has
-    // already opened, and disables compose out from under the live
-    // session. Only rewind reconnects mid-session (server.js's newSession
-    // flow), which is what actually hit this.
+    // already opened, and disables compose out from under the live session.
     ws.onopen = ws.onclose = ws.onerror = ws.onmessage = null;
     ws.close();
   }
@@ -2340,15 +2686,17 @@ function connect(id, token, { reconnect = false } = {}) {
     agentsList.innerHTML = '';
     agentsBtn.classList.remove('open');
     cachedModels = null;
+    settingsEffortModelsPending = false;
     hasFileCheckpointing = true; // corrected by cockpit:hello before any message can reach renderMessage
     canForkConversation = true;
+    rewindIncludesSelectedTurn = false;
     turnIndexUnreliable = false; // same
     previousState = null;
     agentLiveness.reset(); // new session - any toolUseIds a previous session's tracker was still polling are meaningless here
     statsPanel.reset(); // corrected by the first cockpit:usage push (sent on every attach, see session-registry.js)
-    // Restores the panel's visibility to match the persisted setting (B9) -
-    // returnToLauncher() force-hides it regardless of the setting while
-    // there's no session to chart.
+    // Restores the panel's visibility to match the persisted setting -
+    // returnToLauncher() force-hides it regardless while there's no
+    // session to chart.
     turnChart.setEnabled(settings.isTurnChartEnabled());
     turnChart.reset();
     detailPane.setEnabled(settings.isDetailPaneEnabled());
@@ -2360,12 +2708,10 @@ function connect(id, token, { reconnect = false } = {}) {
   }
 
   document.body.dataset.screen = 'session';
-  // detailPane.setEnabled() above (in the branch that sets up a fresh
-  // session) ran its own offset measurement while streamWrap was still
-  // hidden, so it measured a zero-width pane - re-measure now that
-  // the pane is actually laid out, or #approvalBanner stays full
-  // viewport width under the docked pane for the whole session (see
-  // detail-pane.js's syncOffset comment).
+  // detailPane.setEnabled() above ran its offset measurement while
+  // streamWrap was still hidden, measuring a zero-width pane - re-measure
+  // now that it's actually laid out, or #approvalBanner stays full
+  // viewport width under the docked pane for the whole session.
   detailPane.syncOffset();
 
   const protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -2383,12 +2729,10 @@ function connect(id, token, { reconnect = false } = {}) {
       setState('closed');
       return;
     }
-    // Not a deliberate close (compose.js's page is still up on this
-    // session) - the session itself runs independently of the browser
-    // (plan Decisions), so a dropped socket is never a session event by
-    // itself. Retry with backoff rather than dumping the user back to the
-    // launcher; `since: lastSeq` on the next connect() picks up exactly
-    // where this one left off.
+    // Not a deliberate close - the session runs independently of the
+    // browser, so a dropped socket alone is never a session event. Retry
+    // with backoff rather than dumping the user to the launcher;
+    // `since: lastSeq` on the next connect() picks up where this left off.
     setState('reconnecting');
     const delay = Math.min(1000 * 2 ** reconnectAttempt, 10000);
     reconnectAttempt += 1;
@@ -2405,7 +2749,7 @@ function connect(id, token, { reconnect = false } = {}) {
       if (typeof payload.seq === 'number') lastSeq = Math.max(lastSeq, payload.seq);
       if (payload.message.type === 'system' && payload.message.subtype === 'commands_changed') {
         // Fire-and-forget push after a mid-session change (e.g. skills
-        // discovered in a subdirectory) - replace, don't merge (Spike C).
+        // discovered in a subdirectory) - replace, don't merge.
         availableCommands = payload.message.commands;
         return;
       }
@@ -2437,6 +2781,7 @@ function connect(id, token, { reconnect = false } = {}) {
           detailPane.onToolResultArrived(container, id);
           runningAgentToolIds.delete(id);
         },
+        onToolOutput: (container, id) => detailPane.onToolOutput(container, id),
         onShowDelegatedTrace: selectDelegatedTrace,
       });
       // One bar per priced assistant turn (turn-chart.js) - same
@@ -2457,10 +2802,14 @@ function connect(id, token, { reconnect = false } = {}) {
       agentLiveness.reset(); // same reasoning - the resend will re-fire onToolCallStarted for any Agent call still open, re-tracking it fresh
     } else if (payload.type === 'cockpit:hello' || payload.type === 'cockpit:state') {
       applySession(payload.session);
+    } else if (payload.type === 'cockpit:chained') {
+      // Auto-chain (rate limit hit with "Chain automatically"): jump to the
+      // new session. The old one stays open and idle on the server.
+      if (payload.session) openChainedSession(payload.session);
     } else if (payload.type === 'cockpit:approval-request') {
       approvalPanel.enqueue(payload.request);
     } else if (payload.type === 'cockpit:approval-resolved') {
-      approvalPanel.resolved(payload.requestId);
+      approvalPanel.remove(payload.requestId);
     } else if (payload.type === 'cockpit:usage') {
       statsPanel.update(payload.usage, payload.context, payload.rateLimits);
       // context.autoCompact comes from src/context-usage.js server-side:
@@ -2478,22 +2827,16 @@ function connect(id, token, { reconnect = false } = {}) {
           : 'Run /compact now to free up context (auto-compact is off for this session)';
       }
     } else if (payload.type === 'cockpit:mcp-auth') {
-      // MCP "needs-auth" badge - session-registry.js pushes
-      // this whenever session.js's onElicitation catches a URL-mode auth
-      // request or its completion notice, so a settings modal left open
-      // through the flow doesn't sit on a stale badge until the next
-      // manual open/refresh. Server already re-fetched the merged list
-      // (payload.servers), but mcpPanel has no setServers() of its own -
-      // just re-running the same GET refresh() does on open is simpler
-      // than adding a second render path for one push message.
+      // MCP "needs-auth" badge - pushed whenever an elicitation catches a
+      // URL-mode auth request or completion, so a settings modal left open
+      // doesn't sit on a stale badge. mcpPanel has no setServers() of its
+      // own, so this just re-runs the same GET refresh() open does.
       if (document.getElementById('settingsModal').open) mcpPanel.refresh();
     } else if (payload.type === 'cockpit:delegate-error') {
-      // Cross-session delegation - server.js sends this
-      // straight back on the origin's own socket when delegateTask throws
-      // (unknown name, self-delegation, cross-cwd). No durable eventLog
-      // entry for this one (unlike the success marker) - it's a synchronous
-      // rejection of something that never actually got sent anywhere, so
-      // there's nothing for a reconnecting tab to replay.
+      // Cross-session delegation - sent straight back on the origin's own
+      // socket when delegateTask throws. No durable eventLog entry for
+      // this one (unlike the success marker): it's a synchronous rejection
+      // of something that never got sent anywhere, nothing to replay.
       alert(`Could not ask "${payload.targetName}": ${payload.error}`);
     } else if (payload.type === 'cockpit:queue') {
       // Always the full current queue (session-registry.js's broadcastQueue
@@ -2501,15 +2844,11 @@ function connect(id, token, { reconnect = false } = {}) {
       // change - queue-panel.js just replaces and re-renders.
       queuePanel.setQueue(payload.queue);
     } else if (payload.type === 'cockpit:tasks') {
-      // Always the full current list (session-registry.js never sends a
-      // delta), sent once on every attach/reconnect and again on every real
-      // change - detail-pane.js's Tasks tab just replaces and re-renders, no
-      // merging. It also owns the "reveal the Tasks entry points once
-      // there's something to show, never re-hide" logic, and auto-switches
-      // into the tab on that first reveal (see its own setTasks() comment) -
-      // same as selectToolCall/showText/showAgent above, force the pane on
-      // so that auto-switch is actually visible instead of switching tabs
-      // behind a collapsed panel.
+      // Always the full current list, sent on every attach/reconnect and
+      // every real change - detail-pane.js's Tasks tab just replaces and
+      // re-renders, no merging. It owns "reveal the entry point once
+      // there's something to show, never re-hide" and auto-switches into
+      // the tab on first reveal, so force the pane on here for that.
       if (payload.tasks && payload.tasks.length > 0 && !settings.isDetailPaneEnabled()) {
         settings.setDetailPaneEnabled(true);
       }
@@ -2540,7 +2879,10 @@ function connect(id, token, { reconnect = false } = {}) {
 // rename-tab tooltip (sessionLabelEl.title, set once above) still carries
 // the full path on hover for whoever needs the whole thing.
 function shortenCwd(cwd) {
-  const parts = cwd.split('/').filter(Boolean);
+  // /[\\/]/ , not '/' - a Windows cwd (`D:\Dev\AI\prompt-cockpit`) has no
+  // `/` at all, so splitting on '/' alone sees one giant "segment" and
+  // never shortens on Windows.
+  const parts = cwd.split(/[\\/]/).filter(Boolean);
   if (parts.length <= 2) return cwd; // already short - nothing to trim
   return `.../${parts.slice(-2).join('/')}`;
 }
@@ -2555,31 +2897,33 @@ function applySession(session) {
   currentProvider = providerCatalog.validate(session.provider) || session.provider || currentProvider;
   currentCwd = session.cwd;
   currentProviderSessionId = session.providerSessionId || session.claudeSessionId || null;
+  currentSubscription = session.subscription || null;
   exportBtn.disabled = !currentProviderSessionId;
   currentSessionName = session.name || null;
   compose.setDefaultPlaceholder(composePlaceholder());
   copyLastBtn.title = `Copy ${sessionAddressName()}'s most recent reply`;
   const providerLabel = sessionProviderLabel();
-  // A durable title (session.name, set via the rename prompt below or
-  // carried forward from a resumed transcript - session-titles.js) leads the
-  // line, but the starting folder still rides along after it instead of
-  // getting replaced outright - a renamed session shouldn't lose "where is
-  // this actually running" at a glance. No name yet: fall back to the usual
-  // cwd/provider/tab-count summary.
+  // A durable title (session.name) leads the line, but the starting folder
+  // still rides along after it instead of getting replaced outright - a
+  // renamed session shouldn't lose "where is this running" at a glance.
+  // No name yet: fall back to the usual cwd/provider/tab-count summary.
   sessionLabelEl.textContent = currentSessionName
     ? `${currentSessionName}  ·  ${shortenCwd(session.cwd)}`
     : `${shortenCwd(session.cwd)}  ·  ${providerLabel}${session.tabCount > 1 ? `  ·  ${session.tabCount} tabs` : ''}`;
   sessionLabelEl.title = `${session.cwd} - click to rename this session`; // full path survives on hover once the label itself is truncated
-  if (!tabChrome.isUserNamed()) tabChrome.setAutoName(currentSessionName || session.cwd.split('/').filter(Boolean).pop() || session.cwd);
+  if (session.subscriptionLabel) {
+    sessionLabelEl.textContent += `  ·  ${session.subscriptionLabel}`;
+    sessionLabelEl.title += ` (${session.subscriptionLabel} subscription)`;
+  }
+  // /[\\/]/ , same fix as shortenCwd above - a Windows cwd has no '/', so
+  // this used to always fall through to the full path instead of just its
+  // last segment.
+  if (!tabChrome.isUserNamed()) tabChrome.setAutoName(currentSessionName || session.cwd.split(/[\\/]/).filter(Boolean).pop() || session.cwd);
   setState(session.state);
-  // Turns-in-flight badge (session-registry.js's pendingTurnsCount) - debug
-  // option, off by default (settings.isPendingTurnsBadgeEnabled(), toggled
-  // via the settings modal's "Debug: show the turns-in-flight counter"
-  // checkbox); when on, only shown once there's something to explain/unstick
-  // - a healthy idle session stays at 0 and the badge never appears. Skips
-  // the update while a click is armed so a summary landing mid-confirm-window
-  // doesn't blow away the "Nothing running?" label out from under the second
-  // click.
+  // Turns-in-flight badge - debug option, off by default; when on, only
+  // shown once there's something to explain/unstick. Skips the update
+  // while a click is armed so a summary landing mid-confirm-window doesn't
+  // blow away the "Nothing running?" label out from under the second click.
   lastPendingTurnsCount = session.pendingTurnsCount || 0;
   if (!forceIdleArmed) {
     pendingTurnsBadge.textContent = String(lastPendingTurnsCount);
@@ -2590,11 +2934,10 @@ function applySession(session) {
   hasFileCheckpointing = session.hasFileCheckpointing;
   const caps = session.capabilities || {};
   canForkConversation = caps.conversationFork !== false;
+  rewindIncludesSelectedTurn = caps.rewindIncludesSelectedTurn === true;
   // Grok's and Codex's own approval responses have no project-level scope
   // (only turn/session) - offering "always in this project" for either
-  // would promise a persistence that server-side (routes/session-actions.js's
-  // approval-decision route) never happens; the option is only ever real
-  // for a provider whose capabilities say so.
+  // would promise a persistence that server-side never happens.
   const projectApprovalOption = alwaysAllowScope.querySelector('option[value="project"]');
   if (projectApprovalOption) {
     projectApprovalOption.hidden = caps.projectPersistentApprovals !== true;
@@ -2624,17 +2967,19 @@ function applySession(session) {
   // `session.maxThinkingTokens ? ... : ''` here would render Off as Default.
   thinkingBudgetBtn.value = session.maxThinkingTokens != null ? String(session.maxThinkingTokens) : '';
   thinkingDisplayBtn.value = session.thinkingDisplay || '';
+  lastThinkingState = { model: session.model, effort: session.effort || null, maxThinkingTokens: session.maxThinkingTokens ?? null };
+  applyThinkingRules();
   applyModelBadge(session);
   // Server is the source of truth (registry.js flips this false once
   // loadEarlierHistory has nothing left) - reflects it on every summary,
   // safe to repeat since it's idempotent either way.
   loadHistoryBar.hidden = !session.hasEarlierHistory;
-  // Auto-continue checkbox + banner: server is the source of truth here too
-  // (session-registry.js's setAutoContinue/handleMessage), same idempotent-
-  // repeat-on-every-summary pattern as the history bar above - a checkbox
-  // toggled from another tab, or a timer firing server-side, shows up here
-  // without this tab having done anything itself.
+  // Auto-continue checkbox + banner: server is the source of truth here
+  // too, same idempotent-repeat-on-every-summary pattern as the history
+  // bar above - a checkbox toggled from another tab, or a timer firing
+  // server-side, shows up here without this tab having done anything.
   autoContinueBtn.checked = Boolean(session.autoContinue);
+  chainUi.render(session, { supportsRateLimits: caps.autoContinue === true });
   if (session.rateLimitHit) {
     const resetsAt = session.rateLimitHit.resetsAt;
     const when = resetsAt ? new Date(resetsAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : 'unknown time';
@@ -2652,23 +2997,18 @@ function applySession(session) {
   if (session.state === 'error' || session.state === 'closed') {
     compose.setEnabled(false);
     // This session just ended on the server without going through
-    // closeSession() (crashed CLI process, closed from another tab/the
-    // API, etc.) - that path already calls refreshCount() itself, but this
-    // one doesn't otherwise touch sessionListPane, so the header's count
-    // would keep showing a session that's actually gone until something
-    // else happened to refresh it.
+    // closeSession() (crashed CLI, closed elsewhere) - that path already
+    // calls refreshCount() itself, but this one doesn't otherwise touch
+    // sessionListPane, so the header's count would stay stale otherwise.
     sessionListPane.refreshCount();
   }
 }
 
 // Drives the state icon: a static dot when idle, a classic ASCII spinner
-// (cycling | / - \) while running/reconnecting - actual motion rather than
-// a color or opacity toggle, so "busy" reads clearly even to someone who
-// can't tell the state colors apart. Driven by setInterval rather than a
-// CSS `animation: ... infinite` tied to the element holding the same class
-// - stepping the frame ourselves every SPIN_INTERVAL_MS can't drift or get
-// silently deprioritized the way a CSS keyframe animation can in a
-// background tab.
+// while running/reconnecting - actual motion rather than a color/opacity
+// toggle, so "busy" reads clearly even to someone who can't tell the state
+// colors apart. Driven by setInterval, not a CSS animation, so it can't
+// get silently deprioritized in a background tab.
 const SPIN_INTERVAL_MS = 120;
 const SPINNER_FRAMES = ['|', '/', '-', '\\'];
 // Distinct glyph set for "a subagent (Task/Agent tool) is in flight" - same
@@ -2680,11 +3020,9 @@ const IDLE_ICON = '•'; // •
 let spinTimer = null;
 let spinFrame = 0;
 // Tool-call ids for currently in-flight Agent (subagent/Task) tool calls -
-// populated/drained by the onToolCallStarted/onToolResultArrived hooks above.
-// Non-empty while the main turn is running and its own Agent tool call
-// hasn't returned yet - drives the alt-glyph spinner during that window,
-// but says nothing about the subagent itself, which usually keeps working
-// well past that (see agentLiveness below).
+// drives the alt-glyph spinner while the main turn's own Agent call hasn't
+// returned yet, but says nothing about the subagent itself, which usually
+// keeps working well past that (see agentLiveness below).
 const runningAgentToolIds = new Set();
 let currentState = 'idle'; // mirrors the last value passed to setState() - renderStateIcon()/the agentLiveness callback below both need it, and the latter fires on its own timer, independent of setState
 let agentLiveCount = 0; // count from agentLiveness's onChange - >0 means some subagent is still believed alive, regardless of what the main turn is doing
@@ -2695,6 +3033,7 @@ let agentLiveCount = 0; // count from agentLiveness's onChange - >0 means some s
 // result isn't a reliable "the subagent is done" signal. Only changes
 // anything visible while the main turn is idle - see renderStateIcon().
 const agentLiveness = createAgentLivenessTracker({
+  getSubscription: () => currentSubscription,
   onChange: (count) => {
     agentLiveCount = count;
     renderStateIcon();
@@ -2721,11 +3060,8 @@ function renderStateIcon() {
 function startSpinner() {
   if (spinTimer) return; // already running - renderStateIcon can be called repeatedly for the same state
   // Deliberately ignores prefers-reduced-motion: this one small icon is the
-  // cockpit's only "something is happening" signal, and its owner has
-  // decided the spinner beats a steady color even with reduced-motion on
-  // system-wide (their OS/browser-wide setting is left untouched - this is
-  // a single-purpose, single-user override, not a statement that motion
-  // preferences don't matter generally).
+  // cockpit's only "something is happening" signal, and the spinner beats
+  // a steady color even with reduced-motion on system-wide.
   spinTimer = setInterval(() => {
     spinFrame = (spinFrame + 1) % SPINNER_FRAMES.length;
     // Re-derived every tick (not fixed at start time) so a mode change
@@ -2777,13 +3113,10 @@ function setState(state) {
 }
 
 // Heuristic source for the prompt-suggestion ghost text: the last assistant
-// reply's first open checklist item (`- [ ] ...`), if it wrote one - mirrors
-// how the DeepSeek/Claude Code screenshot this was modeled on showed a
-// "Your move:" list and suggested its first item. Reads the DOM, same as
-// copyLastBtn above and for the same reason (stream-view.js keeps no
-// separate client-side message array - the DOM is the one place already
-// correct across every ingestion path). No open checkbox in the reply ->
-// null -> compose.js just falls back to its default placeholder text.
+// reply's first open checklist item (`- [ ] ...`), if it wrote one. Reads
+// the DOM, same as copyLastBtn above and for the same reason (stream-view.js
+// keeps no separate client-side message array). No open checkbox in the
+// reply -> null -> compose.js falls back to its default placeholder text.
 function computePromptSuggestion() {
   const replies = streamEl.querySelectorAll('.msg.assistant:not(.delegated-reply) .body');
   const last = replies[replies.length - 1];

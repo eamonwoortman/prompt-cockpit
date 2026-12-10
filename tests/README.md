@@ -1,21 +1,69 @@
 # Tests
 
-`npm test` runs the unit suite (`session-registry.test.mjs`, `session-launcher.test.mjs`,
-`server-auth.test.mjs`, `permissions.test.mjs`, `sdk-adapter.test.mjs`,
-`session-history.test.mjs`, `session.test.mjs`, `event-log.test.mjs`, `usage.test.mjs`,
-`context-usage.test.mjs`) via
-Node's built-in test runner. Fast, free, no network calls, no Claude CLI
-spawned - the registry tests inject a stubbed `startSessionImpl`, and
-`session.test.mjs` injects a stubbed `queryImpl` (same pattern, one level
-deeper - `startSession` now takes it the same way `createSession` takes
+`npm test` runs every `tests/*.test.mjs` file (40+ and growing - see the
+directory listing rather than a hand-maintained list here, which drifted
+stale in an earlier version of this doc) via Node's built-in test runner.
+Fast, free, no network calls, no Claude/Grok/Codex CLI spawned - the
+registry tests inject a stubbed `startSessionImpl`, and `session.test.mjs`
+injects a stubbed `queryImpl` (same pattern, one level deeper -
+`startSession` now takes it the same way `createSession` takes
 `startSessionImpl`) instead of the real SDK-backed ones.
+
+## Claude subscriptions
+
+`claude-subscriptions.test.mjs` verifies config parsing, automatic default
+folder resolution, opt-in accounts, account ID validation, per-session
+environments, and actual SDK history/fork operations against temporary
+transcripts in two config directories, including duplicate session IDs
+and concurrent reads. It also covers subagent lookup and earlier-history
+account propagation. Registry tests check that reset preserves Gmail;
+model tests check per-account discovery caching. `launcher-subscriptions.test.mjs`
+exercises the single agent-and-account dropdown (provider:account values,
+hidden with one choice, remembered target, fallback for an obsolete one),
+provider switching, and stale model responses
+with a DOM stub. Server route tests reject unknown or unsupported selections.
+These tests do not launch Claude or use either account's credentials.
+
+`account-usage-cache.test.mjs` checks shared quota snapshots, concurrent
+request deduplication, the 60-second minimum refresh interval across turns,
+account isolation, failure backoff, stale-value preservation, timeouts,
+subscribers and reuse of live account readers. Claude and
+Codex rate-limit tests verify that live turns and launcher reads share this
+cache. Claude's fallback lookup also checks zero model turns, account
+credentials and CLI cleanup. Registry tests verify quota broadcasts across
+sessions, cached snapshots for newly joined sessions, and account isolation.
+Server route tests verify that the launcher fetches quota once when the
+snapshot is missing or older than 60 seconds, serves a fresh snapshot without
+a lookup, and keeps the last good value when a refresh fails.
+`subscription-limits.test.mjs` covers the compact dropdown labels, local
+reset formatting, minute polling, hidden-screen suppression, partial failures,
+selection preservation and stale responses. Grok's weekly pool comes
+from the agent's `_x.ai/billing` call and is stored as the shared
+`seven_day` window. Grok has no 5-hour window. Its token and cost
+tracking stays separate from that quota.
+
+`codex-live.manual.mjs` is deliberately outside that glob. Run it by hand
+after changing Codex wiring: `node tests/codex-live.manual.mjs`. It uses the
+signed-in Codex account, so its approval and rewind probes are opt-in via
+`CODEX_LIVE_APPROVAL=1` and `CODEX_LIVE_REWIND=1`.
+
+Codex live command output and retry notices: `codex-messages.test.mjs` covers
+the `item/commandExecution/outputDelta` translation and the retryable `error`
+notice (a terminal error stays silent). `codex-session.test.mjs` covers the
+100 ms coalescing and the flush-before-result ordering. `tool-call-store.test.mjs`
+covers the pending-only accumulator and its 64 KB tail cap. Hand-verified only:
+that a real Codex turn emits `item/commandExecution/outputDelta` while a command
+runs (the name comes from the generated app-server schema, not a live capture),
+and the detail pane's Result tab updating in a browser (no jsdom here).
 
 ## MVP4 - live stats panel
 
 `usage.test.mjs` covers `src/usage.js` directly: `costForUsage` against the
 copied `src/pricing.json` (input/output/cache-read/cache-write, the legacy
-`cache_creation_input_tokens` field, an unpriced model returning `null`
-rather than guessing), and `createUsageAccumulator`'s running totals and
+`cache_creation_input_tokens` field, an unpriced model returning its real
+token breakdown with `cost: null` rather than guessing a price or dropping
+the tokens - `costForUsage` itself only returns `null` when `usage` is
+missing entirely), and `createUsageAccumulator`'s running totals and
 cache hit rate. `session-registry.test.mjs` covers the wiring one layer up:
 an assistant message with `usage` broadcasts `cockpit:usage` with updated
 totals, a fresh `attachClient` gets a zeroed snapshot immediately (not a
@@ -99,6 +147,20 @@ the correct headers; copy-last-reply reads the *last* `.msg.assistant
 clipboard. Copy reads `dataset.rawText` when the body was markdown-rendered
 (so block structure is not smashed by `textContent`), falling back to
 `textContent` for non-markdown bodies.
+
+## Tool result syntax highlighting
+
+`lang-from.test.mjs` covers `public/lang-from.js`: extension-to-Prism mapping
+(including json/js/cpp/hpp/h/sh/bat/ps1), path fields on Read-like inputs,
+shell-command inference (content filters like sed/cat/head on one language,
+not python/grep/echo or mixed-language argv), powershell `-Command` unwrap,
+JSON sniffing of result text, and `langForToolResult`'s precedence (path,
+then shell command, then JSON; Grep/Glob/WebFetch stay plain).
+
+**Not covered by unit tests, hand-verified only:** the detail pane Result
+tab actually running Prism on that `{ code, lang }` shape
+(`public/detail-pane.js` + `renderBody` in `stream-view.js`). Same
+client-side convention as the rest of `public/*.js`.
 
 ## Markdown rendering (assistant replies)
 
@@ -654,3 +716,132 @@ Unit-tested (all in `npm test`, no network, no real model; scripted workers on t
 - `superagent-routes.test.mjs`: the reply route's body checks before the supervisor (400 `ERR_INVALID_REQUEST`) and the status of `ERR_INVALID_ANSWER` (400) and `ERR_REQUEST_GONE` (409).
 
 Hand-verified only: nothing yet. Not checked in a browser: the reply box in the real Superagent tab, the companion filling the right pane's height (`.sa-companion-slot`, CSS only), and whether a real worker follows `contract.md`'s new rule to ask about each companion screen through `AskUserQuestion` (prompt-only, no real-model run).
+
+`ask-session.manual.mjs` is likewise manual-only (~2 live Haiku sessions, a few
+cents). It checks that a session's own model calls the `ask_session` tool
+(`src/cockpit-tools.js`) when told to consult a sibling session, and relays the
+answer. The tool's plumbing (peer listing, answer-as-tool-result, deadlock
+guard) is unit-tested in `delegation.test.mjs`; only the model actually choosing
+the tool needs a real session.
+
+Codex reaches the same tools through the cockpit's own MCP endpoint
+(`src/cockpit-mcp.js`, `src/routes/mcp.js`): `mcp-endpoint.test.mjs` covers the
+JSON-RPC handling, the per-session bearer auth and the thread config, and
+`codex-session.test.mjs` covers the MCP tool-call approval prompt.
+`ask-session-codex.manual.mjs` (a live Codex thread plus a live Haiku session
+and the server in-process, a few cents) is the end-to-end check; run it with
+`ASKER_MODE=default` to also exercise the approval prompt.
+
+Session-ending errors: `session-error.test.mjs` covers the classifier (an
+exhausted balance or HTTP 402 reads as a plain explanation quoting the provider,
+anything else shows its message and never the stack), `session-registry.test.mjs`
+covers that the browser broadcast carries no stack frames, and `grok-acp.test.mjs`
+covers keeping the cause from a JSON-RPC `error.data`. Hand-verified only: how the
+text renders in the transcript's error block.
+
+The ask deadlock guard is covered in `delegation.test.mjs` (it refuses only a
+real wait cycle: a mutual wait names the asker, a three-session loop names the
+chain, and an ask to a target blocked on a third session queues instead; an
+aborted or pre-aborted ask releases the asker) and `mcp-endpoint.test.mjs` (a
+dropped `/mcp` connection frees the session). Hand-verified only: that a real Codex interrupt or tool
+timeout actually closes its HTTP connection to `/mcp/:id`. A cancelled ask
+still runs on the target and its answer is discarded.
+
+## Model-aware thinking controls
+
+`src/thinking-rules.js` (shared verbatim with the browser) decides, per
+model, whether Off works (always / only at low-high effort / never) and
+whether the 4k/10k/32k presets mean anything. Unit-tested in
+`thinking-rules.test.mjs`. The `thinking` and `effort` routes reject an Off
+or effort choice the rules block; the routes and the dropdown wiring in
+`public/app.js` (`applyThinkingRules`, the "thinking on (off ignored)" badge)
+are hand-verified only - no jsdom, and the route handlers have no test
+harness.
+
+Three manual probes back the rules; none run in `npm test`, each costs a few
+cents, and from WSL they need Windows node (`node_modules` only holds the
+win32 native binary):
+
+- `thinking-default-probe.manual.mjs` - unset thinking is adaptive-on (Opus 5).
+- `thinking-off-sonnet55-probe.manual.mjs [effort]` - Off on Sonnet 5.5: works
+  at high, silently ignored at xhigh, never a 400.
+- `thinking-updates-display-probe.manual.mjs` - the SDK rejects the `updates`
+  display at runtime, so the display dropdown stays summarized/omitted.
+
+## Changes tab: net diff + git sources
+
+Unit-tested:
+- `changes-model.test.mjs` - folding Edit/MultiEdit/Write calls into one net
+  diff per file (chained edits merge, undone edits vanish, Write resets),
+  region headers, and `git diff` text split into per-file sections with counts.
+- `sdk-adapter.test.mjs` - `workspaceDiff` modes (unstaged / staged / HEAD)
+  against a real temp git repo, rejection of unknown modes, and the
+  header-only stub for an untracked file whose diff overflows the buffer.
+- `changes-model.test.mjs` also covers `diffFromResponse` (non-OK / non-JSON
+  `/diff` replies become errors, never "No changes.") and the no-phantom-line
+  rule for Write content ending in a newline.
+
+Hand-verified only (no jsdom): the source dropdown, file drilldown, Refresh
+button and the "Loading diff..." state in `detail-pane.js`. The session net
+diff is rebuilt from the edit calls, not read from disk, so edits made by
+Bash or outside the session only show under the Git sources.
+
+## Drop/paste uploads
+
+`uploads.test.mjs` covers `src/uploads.js`: filename sanitizing (path
+traversal, odd characters, length), the self-ignoring `.gitignore` in
+`.claude/cockpit-uploads/`, and the raw-body size cap.
+
+**Hand-verified only (no jsdom):** `public/drop-target.js`'s paste/drop
+handlers and caret-span replacement, and the `POST /api/sessions/:id/upload`
+route wiring in `session-actions.js` (413 on over-limit, 400 on empty body).
+
+## Tab title states and tool-call visibility
+
+No unit tests: both are pure client-side DOM behavior (no jsdom here).
+
+**Hand-verified only:** `public/tab-chrome.js`'s favicon emoji priority
+(pending approval/question, then needs-attention, then error, then running;
+idle has none) and `approval-panel.js` driving `setPendingApproval` from the
+queue (stays set until the request resolves, not cleared on focus). The Settings >
+Display "Tool calls in the transcript" select and the activity bar's "Show tool
+calls" reveal button, whose hiding is CSS-only (`:has()` keeps running or failed
+groups in Hide successful) in `style-transcript.css`.
+
+## Chain
+
+`chain-transcript.test.mjs` covers `src/chain-transcript.js` (the full markdown transcript: numbered turns, capped tool results, thinking dropped; the pointer-plus-last-exchange handoff and its whole-read vs search threshold; the 0600 temp file and week-old pruning). Hand-verified only: that a real Claude session reads the temp file without a permission prompt via `additionalDirectories`, and that Codex/Grok can read it at all (they ignore `additionalDirectories` today).
+`chain-summary.test.mjs` covers `src/chain-summary.js` (now only the fallback recap when the transcript file cannot be written; kept text including
+multi-line replies, one line per tool call, dropped tool results/thinking,
+merged assistant chunks, newest-first budget with an omitted count, empty
+history). `chain-policy.test.mjs` covers the pure rules: list order and no
+revisits (`nextTargets`), option validation, the rate-limit phrase match for
+Grok/Codex, and `presence.js` (away after the threshold, the forced switch).
+`chain.test.mjs` covers the registry against a stubbed session: ask offers,
+chain while away, offer-then-chain once the user leaves (mock timers), the
+ask-when-present switch, skipping an account that fails to start, the stop at
+the end of the list, an account never reused, Codex's structured limit cause, Grok error-text
+detection and its recovery, one in-flight chain per session, reset keeping the policy,
+the chain log, and `chain.js`'s session start (same folder, the folder's
+permission mode or inherit, accounts-used list passed on).
+
+**Hand-verified only:** `public/chain-ui.js` was exercised in a real browser
+against a synthetic session summary (list edit, add, remove, away button, the
+offer label, option fields). Not exercised: a real rate limit, a real
+cross-provider start, the Grok/Codex limit wording (neither CLI was installed
+when this was written), the presence pings from real tab activity, the chain
+log's rendering, and the `POST chain` / `POST chain-policy` / `GET chain-log`
+route wiring in `session-actions.js`.
+
+## Merge of main into feature/superagent (2026-12-10)
+
+Unit-tested:
+
+- `session.test.mjs`: `sdkOptions.noPeers` leaves out the cockpit MCP server, a worker's `disallowedTools` add to the hidden peer tools, and `additionalDirectories` from the server and from `sdkOptions` add up; the baseline option keys now include main's unconditional `env` and `additionalDirectories`.
+- `superagent-runner.test.mjs`: a live worker's Git-push review is never auto-allowed (`onApprovalRequest` returns null).
+- `autopilot.test.mjs`: a rate limit on another Claude account does not stop a default-account pilot.
+- `session-registry.test.mjs`: a crash (`onStateChange('error')` then `onError`) fires the removed listener exactly once with `'error'`; the rate-limit event carries `subscription`.
+- `launcher-subscriptions.test.mjs`: the toggle shows one radio per target for 2-4 targets with the select hidden, and both hide for one target.
+- `superagent-transcripts.test.mjs`: the `anthropic.` fallback case now uses `claude-fable-5-2`, since main's pricing lists `anthropic.claude-opus-5-5` itself.
+
+Not checked in a browser: the launcher toggle with two Claude accounts (quota labels, switching account reloads the home list), the Git-push modal next to the live-worker stepper, live-question cancellation, and reconnect.

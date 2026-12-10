@@ -1,20 +1,17 @@
-// Docked detail pane for the Trajectory-style tool-call rows (stream-view.js).
-// Shows Summary/Payload/Result/Timing for whichever tool call is selected -
-// defaults to "follow the most recent tool call live", switches to a pinned
-// historical row on click. Also hosts two independent tabs that have nothing
-// to do with tool-call selection: Tasks (the live TaskCreate/TaskUpdate list)
-// and Agent (a subagent's own transcript, tailed live) - both used to be a
-// separate docked panel / window.open'd page respectively, folded in here so
-// there's one right-hand pane instead of three competing UI surfaces. Mirrors
-// turn-chart.js's shape: init*(...) closing over its DOM refs and returning a
-// small method bag, no global event bus.
-import { renderBody, formatUsageInline, renderMessage, resetStreamView, langFromPath } from '/stream-view.js';
-import { getToolCallRecord, getMostRecentToolCallRecord } from '/tool-call-store.js';
+// Docked detail pane for the Trajectory-style tool-call rows. Shows
+// Summary/Payload/Result/Timing for the selected tool call, defaulting to
+// "follow the most recent call live" until a historical row is pinned.
+// Also hosts two independent tabs unrelated to tool-call selection (Tasks,
+// Agent), folded in here so there's one right-hand pane, not three.
+import { renderBody, formatUsageInline, renderMessage, resetStreamView, summarizeFileChange } from '/stream-view.js';
+import { langForToolResult } from '/lang-from.js';
+import { getToolCallRecord, getMostRecentToolCallRecord, getToolCallRecords } from '/tool-call-store.js';
 import { initResizablePanel } from '/resizable-panel.js';
 import { buildCompanionBlock } from '/superagent-live-turn.js';
+import { foldFileEdits, segmentsToLines, countLines, parseUnifiedDiff } from '/changes-model.js';
 
-// v1 has no Schema tab (Decision 4) - no client-side tool schema registry
-// exists to source it from. Nothing to render, nothing to wire.
+// No Schema tab: there's no client-side tool schema registry to source
+// it from, so there's nothing to render or wire.
 
 // Matches index.html's .detail-pane min-width - kept as one number here
 // rather than read back from computed style, same reasoning as compose.js's
@@ -45,14 +42,21 @@ const AGENT_POLL_MS = 2000;
 // session's own tool_result. Clicking the status line resumes it.
 const AGENT_STALL_POLLS_BEFORE_STOP = 4;
 
-export function initDetailPane({ panel, headerLabel, followLiveBtn, tabButtons, body, resizeHandle, initialWidth, onWidthChange, tasksToggleBtn }) {
+export function initDetailPane({ panel, headerLabel, followLiveBtn, tabButtons, body, resizeHandle, initialWidth, onWidthChange, tasksToggleBtn, getSubscription = () => null, loadDiff = null }) {
   let enabled = true;
   let currentContainer = null;
   let pinnedId = null; // set by an explicit row click; cleared by followLive() or reset()
   let currentRecord = null;
-  let activeTab = 'summary'; // 'summary' | 'payload' | 'result' | 'timing' | 'tasks' | 'agent' | 'companion'
+  let activeTab = 'summary'; // 'summary' | 'payload' | 'result' | 'timing' | 'changes' | 'tasks' | 'agent' | 'companion'
   let tasks = [];
+  // Changes tab: 'session' folds this session's own tool calls; the rest read
+  // `git diff` (unstaged / staged / against HEAD) through loadDiff(mode).
+  let changesSource = 'session';
+  let changesFile = null; // path of the file drilled into, or null for the table
+  let gitDiff = null; // { mode, files, error } once loaded, null while loading
+  let gitDiffGen = 0; // bumped per fetch so a slow stale response can't paint over a newer one
   const tasksTabButton = tabButtons.find((b) => b.dataset.tab === 'tasks') || null;
+  const changesTabButton = tabButtons.find((b) => b.dataset.tab === 'changes') || null;
   const agentTabButton = tabButtons.find((b) => b.dataset.tab === 'agent') || null;
   const companionTabButton = tabButtons.find((b) => b.dataset.tab === 'companion') || null;
 
@@ -70,8 +74,7 @@ export function initDetailPane({ panel, headerLabel, followLiveBtn, tabButtons, 
   // completely separate file this pane just tails, see agentPoll() below).
   let agent = null; // { claudeSessionId, toolUseId, label, renderedCount, lastMtimeMs, stallCount, stopped, timer, pollId }
   let agentPollCounter = 0; // bumped on every showAgent() call so a stale in-flight fetch from a previous agent can't paint over a newer one
-  // Set by showText() (a delegated reply's "full trace" button, see
-  // stream-view.js) - a plain-text view that bypasses the tool-call tabs
+  // Set by showText() - a plain-text view that bypasses the tool-call tabs
   // entirely. Reuses `pinnedId` for the same "something specific is pinned,
   // don't auto-follow live tool calls" gating tool rows already get; cleared
   // by anything that goes back to tool-call mode (selectToolCall, followLive,
@@ -82,51 +85,37 @@ export function initDetailPane({ panel, headerLabel, followLiveBtn, tabButtons, 
     currentContainer = container;
   }
 
-  // Drag-to-resize (same pattern as compose.js's #composeResizeHandle,
-  // mirrored horizontally: the pane is right-docked, so dragging the handle
-  // left grows it - inverted delta from a normal left-edge resize). Below
-  // the app's one responsive breakpoint (index.html's @media max-width:900px,
-  // which stacks the pane full-width below #stream instead of docking it
-  // beside it) this is a no-op: setting an inline width there would win over
-  // that breakpoint's `width: 100%` rule (inline style beats any class/id
-  // selector), silently breaking the narrow-viewport layout for a pane
-  // that's still holding a wide desktop width from before the window shrank.
+  // Drag-to-resize, mirrored horizontally from compose.js's handle: the pane
+  // is right-docked, so dragging left grows it (inverted delta). Below the
+  // app's 900px responsive breakpoint (which stacks the pane full-width
+  // instead of docking it) this must stay a no-op - an inline width would
+  // otherwise beat that breakpoint's `width: 100%` rule and break the layout.
   const isNarrowLayout = () => window.matchMedia('(max-width: 900px)').matches;
 
   // Keeps --detail-pane-offset (style.css) equal to the pane's real
   // on-screen width so #approvalBanner/#compose stop at #stream's right
-  // edge instead of running full viewport width underneath the docked
-  // pane. 0 whenever the pane isn't actually taking up horizontal space:
-  // disabled, or the narrow-viewport breakpoint stacked it below #stream
-  // (index.html's @media max-width:900px) instead of docking it beside it.
+  // edge instead of running full width underneath the docked pane. 0
+  // whenever the pane isn't taking up horizontal space: disabled, or the
+  // narrow-viewport breakpoint stacked it below #stream instead.
   function syncOffset() {
     const offset = enabled && !isNarrowLayout() ? panel.getBoundingClientRect().width : 0;
     document.documentElement.style.setProperty('--detail-pane-offset', `${offset}px`);
   }
 
   // Sets the persisted width (if any) synchronously, before the first
-  // syncOffset() call below measures the panel - resizable-panel.js only
-  // ever touches panel.style.width itself, it doesn't know about
-  // --detail-pane-offset. During a later drag, the ResizeObserver just below
-  // catches every width change and re-syncs it - ordering only matters for
-  // this first call, which needs to see the real initial width, not the
-  // pre-resize CSS default it would otherwise briefly report.
+  // syncOffset() call measures the panel - resizable-panel.js only touches
+  // panel.style.width, not --detail-pane-offset. Later drags are caught by
+  // the ResizeObserver below; ordering only matters for this first call, so
+  // it sees the real initial width, not the pre-resize CSS default.
   initResizablePanel({ panel, handle: resizeHandle, minWidthPx: MIN_WIDTH_PX, initialWidth, onWidthChange, isNarrowLayout });
 
   syncOffset();
   window.addEventListener('resize', syncOffset);
-  // The explicit syncOffset() calls above and scattered through setEnabled()/
-  // app.js's pre-banner re-measure are each correct individually, but they
-  // only cover the timing gaps we've actually caught in the wild - a resumed
-  // session where a pending approval banner can arrive before some other
-  // width-affecting change (class toggle, style write, breakpoint switch)
-  // has been re-measured slips through all of them. A ResizeObserver on the
-  // pane itself needs no call-site to remember it: it fires on the pane's
-  // real on-screen size the instant it changes, for any reason (including a
-  // resizable-panel.js drag), so #approvalBanner's offset can never go
-  // stale. Kept alongside (not instead of) the explicit calls since those
-  // are cheap and some (the isNarrowLayout() 0-when-stacked case) encode
-  // logic a bare resize observation can't.
+  // The explicit syncOffset() calls above only cover timing gaps caught in
+  // the wild - anything slipping through them would leave the offset stale.
+  // A ResizeObserver needs no call site: it fires on any real size change.
+  // Kept alongside the explicit calls, since those also encode the
+  // isNarrowLayout() 0-when-stacked case a bare resize can't.
   if (typeof ResizeObserver !== 'undefined') {
     new ResizeObserver(syncOffset).observe(panel);
   }
@@ -145,7 +134,7 @@ export function initDetailPane({ panel, headerLabel, followLiveBtn, tabButtons, 
     // An explicit click on a tool-call row is a direct request to see it -
     // bring the pane back from Tasks/Agent if that's what it was showing,
     // same reasoning as clearing textView above.
-    if (activeTab === 'tasks' || activeTab === 'agent') { setActiveTab('summary'); return; }
+    if (activeTab === 'tasks' || activeTab === 'agent' || activeTab === 'changes') { setActiveTab('summary'); return; }
     render();
   }
 
@@ -160,7 +149,7 @@ export function initDetailPane({ panel, headerLabel, followLiveBtn, tabButtons, 
     currentRecord = null;
     textView = { id, label, text };
     updateLiveIndicator();
-    if (activeTab === 'tasks' || activeTab === 'agent') { setActiveTab('summary'); return; }
+    if (activeTab === 'tasks' || activeTab === 'agent' || activeTab === 'changes') { setActiveTab('summary'); return; }
     render();
   }
 
@@ -170,6 +159,12 @@ export function initDetailPane({ panel, headerLabel, followLiveBtn, tabButtons, 
   // the point of pinning.
   function onToolCallStarted(container, record) {
     currentContainer = container;
+    // Revealed on the first file edit and never re-hidden, like Tasks; it
+    // does not take focus, only re-renders if it is already showing.
+    if (changesTabButton && summarizeFileChange(record.name, record.input).length) {
+      changesTabButton.hidden = false;
+      if (activeTab === 'changes') render();
+    }
     if (pinnedId != null) {
       updateLiveIndicator();
       return;
@@ -183,7 +178,13 @@ export function initDetailPane({ panel, headerLabel, followLiveBtn, tabButtons, 
   // only if it's currently showing that exact record (so duration/result
   // text update live without stealing focus from a pinned different row).
   function onToolResultArrived(container, id) {
-    if (currentRecord && currentRecord.id === id) render();
+    if (activeTab === 'changes' || (currentRecord && currentRecord.id === id)) render();
+  }
+
+  // Streamed output for a running command: refresh only when the Result tab
+  // is showing that exact record, so a pinned different row is left alone.
+  function onToolOutput(container, id) {
+    if (activeTab === 'result' && currentRecord && currentRecord.id === id) render();
   }
 
   function followLive() {
@@ -251,6 +252,7 @@ export function initDetailPane({ panel, headerLabel, followLiveBtn, tabButtons, 
     // Tasks/Agent are independent of the tool-call-record machinery below -
     // they stay on whatever they last showed regardless of which tool call
     // is currently live, same as textView above.
+    if (activeTab === 'changes') { renderChangesTab(); return; }
     if (activeTab === 'tasks') { renderTasksTab(); return; }
     if (activeTab === 'agent') { renderAgentTab(); return; }
     if (!currentRecord) { renderEmpty(); return; }
@@ -289,11 +291,10 @@ export function initDetailPane({ panel, headerLabel, followLiveBtn, tabButtons, 
     }
 
     // Inline preview: only worth it when both payload and result are short
-    // enough to read at a glance without turning the Summary tab into a
-    // scroll-fest that duplicates the Payload/Result tabs. Below the
-    // threshold, show both in full (reusing renderBody for diff coloring);
-    // above it, or while the result hasn't arrived yet, say nothing here -
-    // the dedicated tabs are one click away.
+    // enough to read at a glance without duplicating the Payload/Result tabs.
+    // Below the threshold, show both in full (reusing renderBody for diff
+    // coloring); above it, or while the result hasn't arrived yet, say nothing
+    // here - the dedicated tabs are one click away.
     if (record.resultText == null) return; // pending - nothing to preview yet
     const payloadText = payloadToPlainText(record.payload);
     const resultText = record.resultText;
@@ -348,22 +349,29 @@ export function initDetailPane({ panel, headerLabel, followLiveBtn, tabButtons, 
   }
 
   function renderResultTab(record) {
-    if (record.resultText == null) { line('(pending - waiting for the tool result)', 'detail-pane-note'); return; }
+    if (record.resultText == null) {
+      if (!record.liveOutput) { line('(pending - waiting for the tool result)', 'detail-pane-note'); return; }
+      line('(running - live output, replaced by the final result)', 'detail-pane-note');
+      const live = document.createElement('div');
+      live.className = 'body';
+      renderBody(live, record.liveOutput);
+      body.append(live);
+      body.scrollTop = body.scrollHeight;
+      return;
+    }
     const wrap = document.createElement('div');
     wrap.className = 'body';
     renderBody(wrap, resultBody(record));
     body.append(wrap);
   }
 
-  // Read/Edit/Write/NotebookRead results are the file's own content (or a
-  // confirmation echoing its path) - same Prism.js highlighting the payload
-  // side already gets via formatToolInput's {code, lang} shape (stream-view.js),
-  // keyed off the tool's own file_path input rather than sniffing the result
-  // text itself. Anything without a recognizable file_path/extension (Bash
-  // stdout, Grep matches, WebFetch bodies, ...) stays plain text - passed
-  // straight through as a string, same as before this existed.
+  // File-backed tools (Read/Write/Edit) still key off an explicit path
+  // field. Shell stdout is highlighted only when the command is a content
+  // filter aimed at one known extension (sed/cat/head on foo.cpp), not when
+  // the path is just an argument to python/grep/echo. JSON-shaped results
+  // without a path get a last-ditch sniff. Grep/Glob/WebFetch stay plain.
   function resultBody(record) {
-    const lang = langFromPath(record.input && record.input.file_path);
+    const lang = langForToolResult(record);
     if (!lang) return record.resultText;
     return { code: record.resultText, lang };
   }
@@ -394,6 +402,197 @@ export function initDetailPane({ panel, headerLabel, followLiveBtn, tabButtons, 
     }
     line('');
     line('Measured in the browser (render time to result-received time), including network and render lag - not the tool\'s actual server-side execution time. Historical/replayed rows may show no duration at all if no per-call timestamp was available to measure from.', 'detail-pane-note');
+  }
+
+  // --- Changes tab: one row per file edited this session, folded from the
+  // tool-call records (Edit/MultiEdit/Write). Failed calls are left out;
+  // pending ones count so the table moves as the edit lands. ---
+
+  function collectChanges() {
+    const byPath = new Map();
+    for (const record of currentContainer ? getToolCallRecords(currentContainer) : []) {
+      if (record.status === 'error') continue;
+      for (const change of summarizeFileChange(record.name, record.input)) {
+        const row = byPath.get(change.path) || { path: change.path, edits: 0, added: 0, removed: 0, counted: false, lastId: null };
+        row.edits += 1;
+        row.lastId = record.id;
+        if (change.added != null) { row.added += change.added; row.removed += change.removed; row.counted = true; }
+        byPath.set(change.path, row);
+      }
+    }
+    return [...byPath.values()];
+  }
+
+  const CHANGE_SOURCES = [
+    ['session', 'Session edits'],
+    ['unstaged', 'Git: unstaged'],
+    ['staged', 'Git: staged'],
+    ['head', 'Git: vs HEAD'],
+  ];
+
+  function fetchGitDiff() {
+    const mode = changesSource;
+    const gen = ++gitDiffGen;
+    gitDiff = null;
+    loadDiff(mode).then((data) => {
+      if (gen !== gitDiffGen) return;
+      gitDiff = { mode, files: parseUnifiedDiff(data.diff), error: data.error || null };
+    }).catch((err) => {
+      if (gen !== gitDiffGen) return;
+      gitDiff = { mode, files: [], error: String(err?.message || err) };
+    }).finally(() => {
+      if (gen === gitDiffGen && activeTab === 'changes') render();
+    });
+  }
+
+  function setChangesSource(source) {
+    changesSource = source;
+    changesFile = null;
+    if (source !== 'session') fetchGitDiff();
+    render();
+  }
+
+  function changesToolbar() {
+    const bar = document.createElement('div');
+    bar.className = 'changes-toolbar';
+    const select = document.createElement('select');
+    select.className = 'changes-source';
+    select.setAttribute('aria-label', 'Changes source');
+    for (const [value, label] of CHANGE_SOURCES) {
+      if (value !== 'session' && !loadDiff) continue;
+      select.add(new Option(label, value, false, value === changesSource));
+    }
+    select.addEventListener('change', () => setChangesSource(select.value));
+    bar.append(select);
+    if (changesSource !== 'session') {
+      const refresh = document.createElement('button');
+      refresh.type = 'button';
+      refresh.className = 'btn';
+      refresh.textContent = 'Refresh';
+      refresh.addEventListener('click', () => { changesFile = null; fetchGitDiff(); render(); });
+      bar.append(refresh);
+    }
+    return bar;
+  }
+
+  // rows: [{ path, edits?, added, removed, counted, onClick }]
+  function renderChangesTable(rows, { showEdits }) {
+    const table = document.createElement('table');
+    table.className = 'changes-table';
+    const head = table.createTHead().insertRow();
+    for (const label of showEdits ? ['File', 'Edits', '+', '-'] : ['File', '+', '-']) {
+      const th = document.createElement('th');
+      th.textContent = label;
+      head.append(th);
+    }
+    const tbody = table.createTBody();
+    const cell = (tr, text, cls) => {
+      const td = tr.insertCell();
+      td.textContent = text;
+      if (cls) td.className = cls;
+      return td;
+    };
+    for (const row of rows) {
+      const tr = tbody.insertRow();
+      const file = cell(tr, row.path, 'changes-file');
+      file.title = row.path;
+      if (showEdits) cell(tr, String(row.edits));
+      cell(tr, row.counted ? `+${row.added}` : '-', 'changes-add');
+      cell(tr, row.counted ? `-${row.removed}` : '-', 'changes-del');
+      tr.addEventListener('click', row.onClick);
+    }
+    const total = table.createTFoot().insertRow();
+    cell(total, `${rows.length} file${rows.length === 1 ? '' : 's'}`);
+    if (showEdits) cell(total, String(rows.reduce((n, r) => n + r.edits, 0)));
+    cell(total, `+${rows.reduce((n, r) => n + r.added, 0)}`, 'changes-add');
+    cell(total, `-${rows.reduce((n, r) => n + r.removed, 0)}`, 'changes-del');
+    return table;
+  }
+
+  function renderFileDiff(path, lines, { lastEditId = null, note = null } = {}) {
+    const bar = document.createElement('div');
+    bar.className = 'changes-toolbar';
+    const back = document.createElement('button');
+    back.type = 'button';
+    back.className = 'btn';
+    back.textContent = '\u2190 All files';
+    back.addEventListener('click', () => { changesFile = null; render(); });
+    bar.append(back);
+    if (lastEditId != null) {
+      const last = document.createElement('button');
+      last.type = 'button';
+      last.className = 'btn';
+      last.textContent = 'Last edit';
+      last.title = 'Open the most recent edit to this file as a tool call';
+      last.addEventListener('click', () => selectToolCall(currentContainer, lastEditId));
+      bar.append(last);
+    }
+    body.append(bar);
+    const title = document.createElement('div');
+    title.className = 'diff-meta';
+    title.textContent = path;
+    body.append(title);
+    if (note) line(note, 'detail-pane-note');
+    const wrap = document.createElement('div');
+    renderBody(wrap, { lines });
+    body.append(wrap);
+  }
+
+  function renderSessionChanges() {
+    const rows = collectChanges();
+    if (!rows.length) { line('No file changes yet.', 'detail-pane-note'); return; }
+    const calls = currentContainer
+      ? getToolCallRecords(currentContainer).filter((r) => r.status !== 'error').map((r) => ({ name: r.name, input: r.input }))
+      : [];
+    const folded = foldFileEdits(calls);
+    // Table counts are the net result (matching the drilled-in diff), not a
+    // sum over every edit call.
+    for (const row of rows) {
+      const segments = folded.get(row.path);
+      if (segments) ({ added: row.added, removed: row.removed } = countLines(segmentsToLines(segments)));
+    }
+    const current = changesFile && rows.find((r) => r.path === changesFile);
+    if (current) {
+      const segments = folded.get(current.path);
+      if (segments) {
+        const lines = segmentsToLines(segments);
+        const { added, removed } = countLines(lines);
+        renderFileDiff(current.path, lines, {
+          lastEditId: current.lastId,
+          note: `Net result of ${current.edits} edit${current.edits === 1 ? '' : 's'}: +${added} -${removed}. Rebuilt from the edit calls, not read from disk.`,
+        });
+        return;
+      }
+      changesFile = null;
+    }
+    for (const row of rows) {
+      row.onClick = () => {
+        if (folded.has(row.path)) { changesFile = row.path; render(); }
+        else selectToolCall(currentContainer, row.lastId);
+      };
+    }
+    body.append(renderChangesTable(rows, { showEdits: true }));
+  }
+
+  function renderGitChanges() {
+    if (!gitDiff || gitDiff.mode !== changesSource) {
+      line('Loading diff...', 'detail-pane-note');
+      return;
+    }
+    if (gitDiff.error) { line(`git diff failed: ${gitDiff.error}`, 'detail-pane-note'); return; }
+    if (!gitDiff.files.length) { line('No changes.', 'detail-pane-note'); return; }
+    const current = changesFile && gitDiff.files.find((f) => f.path === changesFile);
+    if (current) { renderFileDiff(current.path, current.lines); return; }
+    const rows = gitDiff.files.map((f) => ({ ...f, counted: true, onClick: () => { changesFile = f.path; render(); } }));
+    body.append(renderChangesTable(rows, { showEdits: false }));
+  }
+
+  function renderChangesTab() {
+    headerLabel.textContent = 'Changes';
+    body.textContent = '';
+    body.append(changesToolbar());
+    if (changesSource === 'session') renderSessionChanges();
+    else renderGitChanges();
   }
 
   // --- Tasks tab (folded in from the old standalone task-panel.js) ---
@@ -447,13 +646,11 @@ export function initDetailPane({ panel, headerLabel, followLiveBtn, tabButtons, 
   // Tasks tab is the one currently showing.
   function setTasks(next) {
     tasks = next || [];
-    // "Hidden until proven relevant, never re-hidden" - same treatment
-    // agentsBtn's own roster button gets for an empty command list. Doesn't
-    // force-hide again once a task list empties back out (e.g. every task
-    // got deleted) - a session that's used the feature once keeps the entry
-    // point. Auto-switches into the Tasks tab only on the 0 -> >0 transition
-    // (first reveal) - later updates just re-render in place without
-    // stealing the pane away from a tool call the user is mid-inspection of.
+    // "Hidden until proven relevant, never re-hidden" - doesn't force-hide
+    // again once a task list empties back out; a session that's used the
+    // feature once keeps the entry point. Auto-switches into the Tasks tab
+    // only on the 0 -> >0 transition (first reveal); later updates just
+    // re-render in place without stealing focus mid-inspection.
     if (tasks.length > 0 && tasksTabButton && tasksTabButton.hidden) {
       tasksTabButton.hidden = false;
       if (tasksToggleBtn) tasksToggleBtn.hidden = false;
@@ -495,12 +692,10 @@ export function initDetailPane({ panel, headerLabel, followLiveBtn, tabButtons, 
     }
   }
 
-  // --- Agent tab (folded in from the old agent-view.js "open in new tab"
-  // reader) - polls the subagent's own transcript file
-  // (src/agent-transcript.js, via GET /api/history/:id/agent/:toolUseId)
-  // since that file is written by a completely separate SDK-managed
-  // process/session this pane has no live connection to; a plain re-read on
-  // an interval is the only way to see it grow. ---
+  // --- Agent tab: polls the subagent's own transcript file (GET
+  // /api/history/:id/agent/:toolUseId) since it's written by a completely
+  // separate SDK-managed process/session this pane has no live connection
+  // to - a plain re-read on an interval is the only way to see it grow. ---
 
   function renderAgentTab() {
     headerLabel.textContent = (agent && agent.label) || 'Agent';
@@ -531,7 +726,7 @@ export function initDetailPane({ panel, headerLabel, followLiveBtn, tabButtons, 
     container.append(statusEl, streamEl);
 
     agent = {
-      claudeSessionId, toolUseId, label: label || '',
+      claudeSessionId, toolUseId, label: label || '', subscription: getSubscription(),
       renderedCount: 0, lastMtimeMs: null, stallCount: 0, stopped: false,
       timer: null, pollId, statusEl, streamEl, container,
     };
@@ -548,7 +743,9 @@ export function initDetailPane({ panel, headerLabel, followLiveBtn, tabButtons, 
     }
     let data;
     try {
-      const res = await fetch(`/api/history/${encodeURIComponent(agent.claudeSessionId)}/agent/${encodeURIComponent(agent.toolUseId)}`);
+      const params = new URLSearchParams();
+      if (agent.subscription) params.set('subscription', agent.subscription);
+      const res = await fetch(`/api/history/${encodeURIComponent(agent.claudeSessionId)}/agent/${encodeURIComponent(agent.toolUseId)}?${params}`);
       if (!res.ok) {
         const errBody = await res.json().catch(() => ({}));
         throw new Error(errBody.error || res.statusText);
@@ -624,6 +821,9 @@ export function initDetailPane({ panel, headerLabel, followLiveBtn, tabButtons, 
       tasksToggleBtn.classList.toggle('on', name === 'tasks');
       tasksToggleBtn.setAttribute('aria-pressed', name === 'tasks' ? 'true' : 'false');
     }
+    // The workspace moves on while another tab is showing; a cached git diff
+    // would be stale on return.
+    if (name === 'changes' && changesSource !== 'session') fetchGitDiff();
     render();
   }
 
@@ -647,12 +847,17 @@ export function initDetailPane({ panel, headerLabel, followLiveBtn, tabButtons, 
     textView = null;
     activeTab = 'summary';
     tasks = [];
+    changesSource = 'session';
+    changesFile = null;
+    gitDiff = null;
+    gitDiffGen += 1;
     stopAgentPoll();
     agent = null;
     companion = null;
     companionHost.textContent = '';
     if (companionTabButton) companionTabButton.hidden = true;
     if (tasksTabButton) tasksTabButton.hidden = true;
+    if (changesTabButton) changesTabButton.hidden = true;
     if (tasksToggleBtn) tasksToggleBtn.hidden = true;
     if (agentTabButton) agentTabButton.hidden = true;
     for (const b of tabButtons) {
@@ -676,6 +881,7 @@ export function initDetailPane({ panel, headerLabel, followLiveBtn, tabButtons, 
     showText,
     onToolCallStarted,
     onToolResultArrived,
+    onToolOutput,
     followLive,
     setEnabled,
     reset,
@@ -684,14 +890,11 @@ export function initDetailPane({ panel, headerLabel, followLiveBtn, tabButtons, 
     showAgent,
     setCompanion,
     isEnabled: () => enabled,
-    // Exposed for app.js: setEnabled()'s own syncOffset() call at session
-    // start fires before #streamWrap is flipped back to display:flex (it's
-    // still hidden from the pre-session/previous-session state at that
-    // point), so it measures a zero-width panel and leaves
-    // --detail-pane-offset stuck at 0 - the approval banner/#compose then
-    // run full viewport width under the docked pane for the rest of the
-    // session. app.js calls this again right after streamWrapEl becomes
-    // visible to get a real measurement.
+    // Exposed for app.js: setEnabled()'s own syncOffset() fires before
+    // #streamWrap is flipped back to display:flex, so it measures a
+    // zero-width panel and leaves --detail-pane-offset stuck at 0 - the
+    // approval banner/#compose then run full viewport width under the docked
+    // pane. app.js calls this again once streamWrapEl is actually visible.
     syncOffset,
   };
 }

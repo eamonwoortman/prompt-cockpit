@@ -11,6 +11,15 @@ export function attachSocket({ id, ws, since, registry, sessionPolicy }) {
     ws.send(JSON.stringify({ type: 'cockpit:capabilities', live: policy === 'live', watchOnly: policy === 'watch-only' }));
   }
 
+  // ws's Receiver emits 'error' when a frame exceeds maxPayload; an
+  // EventEmitter throws an unhandled 'error' as an uncaught exception if
+  // nothing listens for it, which would crash the process on the very
+  // oversized-message case maxPayload is meant to guard against. The
+  // socket is already gone by the time this fires, so just log it.
+  ws.on('error', (err) => {
+    console.error(`ws error for ${id}:`, err.message || err);
+  });
+
   ws.on('message', (raw) => {
     let payload;
     try {
@@ -30,6 +39,10 @@ export function handleClientMessage({ id, payload, ws, registry, sessionPolicy, 
   // `JSON.parse('null')` succeeds, and a throw here would be uncaught (ws
   // emits 'message' without a try/catch) and take the whole process down.
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return;
+  // Presence (presence.js): real interaction pings from a focused tab, and
+  // the manual away switch. Both feed overnight chaining's away-or-here rule.
+  if (payload.type === 'presence') registry.markPresence();
+  if (payload.type === 'away' && typeof payload.value === 'boolean') registry.setAway(payload.value);
   // A superagent worker is watched, never driven: anything that would reach
   // its input queue is refused out loud rather than dropped. A live one takes
   // the user's input but still cannot reach another session.

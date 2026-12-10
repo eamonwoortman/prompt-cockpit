@@ -8,6 +8,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { startSession } from '../src/session.js';
+import { useTestSubscriptionSettings } from './helpers/subscription-settings.mjs';
+
+useTestSubscriptionSettings();
 
 // A controllable fake for what query() returns: an async-iterable of SDK
 // messages the test pushes in from outside, plus the handful of methods
@@ -145,6 +148,27 @@ test('startSession appends the /ask system-prompt anchor to the claude_code pres
   assert.equal(systemPrompt.preset, 'claude_code');
   assert.match(systemPrompt.append, /Prompt Cockpit/);
   assert.match(systemPrompt.append, /\/ask/);
+});
+
+test('startSession passes an explicit thinking budget to query creation', () => {
+  const { getOptions } = startFakeSession({ maxThinkingTokens: 10000 });
+  assert.equal(getOptions().maxThinkingTokens, 10000);
+});
+
+test('Claude commit guard rejects a commit message outside the scoped format', async () => {
+  const { getOptions } = startFakeSession({
+    readGitGuardSettingsImpl: async () => ({ mode: 'all', validateCommitMessage: true }),
+    validateCommitCommandImpl: async () => ({
+      checked: true,
+      valid: false,
+      reason: 'the title must use "scope: description" format',
+    }),
+  });
+  const options = getOptions();
+  const bashHook = options.hooks.PreToolUse.find((entry) => entry.matcher === 'Bash').hooks[0];
+  const direct = await bashHook({ tool_input: { command: 'git commit -m "fix"' } });
+  assert.equal(direct.hookSpecificOutput.permissionDecision, 'deny');
+  assert.match(direct.hookSpecificOutput.permissionDecisionReason, /scoped format/);
 });
 
 test('a conversation_reset message (/clear) resets turnIndex back to 1, not the pre-clear offset', async () => {
@@ -649,7 +673,7 @@ test('an elicitation_complete system message clears the matching pending auth an
   assert.deepEqual(mcpAuthResolved, ['github']);
 });
 
-const BASELINE_OPTION_KEYS = ['allowDangerouslySkipPermissions', 'canUseTool', 'cwd', 'effort', 'enableFileCheckpointing', 'hooks', 'model', 'onElicitation', 'permissionMode', 'resume', 'systemPrompt'];
+const BASELINE_OPTION_KEYS = ['additionalDirectories', 'allowDangerouslySkipPermissions', 'canUseTool', 'cwd', 'effort', 'enableFileCheckpointing', 'env', 'hooks', 'model', 'onElicitation', 'permissionMode', 'resume', 'systemPrompt'];
 
 test('sdkOptions passes whitelisted keys through to query options', () => {
   const { getOptions } = startFakeSession({
@@ -701,4 +725,30 @@ test('no sdkOptions keeps the cockpit hooks and auto-allow exactly as before', a
   assert.deepEqual(Object.keys(getOptions().hooks), ['PreToolUse']);
   assert.equal(getOptions().hooks.PreToolUse.length, 1);
   assert.deepEqual(await getOptions().canUseTool('Bash', { command: 'ls' }, {}), { behavior: 'allow', updatedInput: { command: 'ls' } });
+});
+
+test('hideBuiltinPeerTools disallows the CLI ListAgents/SendMessage; off leaves them alone; peers add the cockpit MCP server', () => {
+  const off = startFakeSession().getOptions();
+  assert.equal(off.disallowedTools, undefined);
+  assert.equal(off.mcpServers, undefined);
+
+  const on = startFakeSession({
+    hideBuiltinPeerTools: true,
+    peers: { listPeers: () => [], ask: async () => ({ ok: true, text: '' }) },
+  }).getOptions();
+  assert.deepEqual(on.disallowedTools, ['ListAgents', 'SendMessage']);
+  assert.deepEqual(Object.keys(on.mcpServers), ['cockpit']);
+});
+
+test('sdkOptions.noPeers leaves out the cockpit MCP server, and worker disallowedTools add to the hidden peer tools', () => {
+  const peers = { listPeers: () => [], ask: async () => ({ ok: true, text: '' }) };
+  const worker = startFakeSession({ peers, hideBuiltinPeerTools: true, sdkOptions: { noPeers: true, disallowedTools: ['mcp__*'] } }).getOptions();
+  assert.equal(worker.mcpServers, undefined);
+  assert.deepEqual(worker.disallowedTools, ['ListAgents', 'SendMessage', 'mcp__*']);
+  assert.equal('noPeers' in worker, false);
+});
+
+test('additionalDirectories from the server and from sdkOptions add up', () => {
+  const opts = startFakeSession({ additionalDirectories: ['/a'], sdkOptions: { additionalDirectories: ['/b'] } }).getOptions();
+  assert.deepEqual(opts.additionalDirectories, ['/a', '/b']);
 });

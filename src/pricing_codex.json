@@ -1,0 +1,40 @@
+{
+  "_comment": "USD per MILLION tokens. From https://developers.openai.com/api/docs/pricing (checked 2026-10-15, cross-verified against each model's own docs page). Codex's normalized usage does not distinguish OpenAI's cache-write windows, so cache_write_5m/cache_write_1h both use the published cache-write rate where one is available; legacy entries retain input pricing where the provider publishes no separate cache-write rate. Rates are short-context standard prices; OpenAI's long-context and service-tier premiums are not modeled. Only models with confirmed pricing are listed; an unlisted Codex model falls through to costForUsage's unpriced path (tokens still show, cost flagged unpriced) rather than guessing a rate.",
+  "_rate_shape": {
+    "input": "cost per 1M uncached input tokens",
+    "output": "cost per 1M output tokens",
+    "cache_write_5m": "Codex does not expose the provider's cache-write window; use the published cache-write rate",
+    "cache_write_1h": "Codex does not expose the provider's cache-write window; use the published cache-write rate",
+    "cache_read": "cost per 1M cached input tokens"
+  },
+  "models": {
+    "gpt-6.2-sol": {"input": 2, "output": 10, "cache_write_5m": 2.5, "cache_write_1h": 2.5, "cache_read": 0.1, "confidence": "developers.openai.com/api/docs/models/gpt-6.2-sol and /pricing 2026-11-18 - standard short context (<=272K); cache write 2.5 is the 30m rate (12h is 5)"},
+    "gpt-6.2-astra": {"input": 8, "output": 40, "cache_write_5m": 10, "cache_write_1h": 10, "cache_read": 0.4, "confidence": "developers.openai.com/api/docs/models/gpt-6.2-astra and /pricing 2026-11-18 - standard short context (<=272K); cache write 10 is the 30m rate (12h is 20)"},
+    "gpt-6-astra": {"input": 10, "output": 50, "cache_write_5m": 12.5, "cache_write_1h": 12.5, "cache_read": 1, "confidence": "developers.openai.com/api/docs/models/gpt-6-astra 2026-09-22 - standard short context"},
+    "gpt-6.1-sol": {"input": 2, "output": 10, "cache_write_5m": 2.5, "cache_write_1h": 2.5, "cache_read": 0.1, "confidence": "developers.openai.com/api/docs/models/gpt-6.1-sol 2026-10-01 - standard short context; cached input is 5% of uncached (0.10), unlike gpt-6-sol's 0.20"},
+    "gpt-6.1": {"input": 2, "output": 10, "cache_write_5m": 2.5, "cache_write_1h": 2.5, "cache_read": 0.1, "confidence": "alias for gpt-6.1-sol - developers.openai.com/api/docs/pricing 2026-10-01"},
+    "gpt-6.1-terra": {"input": 1, "output": 5, "cache_write_5m": 1.25, "cache_write_1h": 1.25, "cache_read": 0.05, "confidence": "developers.openai.com/api/docs/pricing 2026-11-18 - standard short context (<=272K)"},
+    "gpt-6-sol": {"input": 2, "output": 10, "cache_write_5m": 2.5, "cache_write_1h": 2.5, "cache_read": 0.2, "confidence": "developers.openai.com/api/docs/models/gpt-6-sol 2026-09-22 - standard short context"},
+    "gpt-6-luna": {"input": 0.1, "output": 0.5, "cache_write_5m": 0.125, "cache_write_1h": 0.125, "cache_read": 0.01, "confidence": "developers.openai.com/api/docs/models/gpt-6-luna 2026-09-22 - standard short context"},
+    "gpt-5.6-sol": {"input": 4, "output": 20, "cache_write_5m": 5, "cache_write_1h": 5, "cache_read": 0.4, "confidence": "developers.openai.com/api/docs/pricing 2026-09-07 - standard short context"},
+    "gpt-5.6": {"input": 4, "output": 20, "cache_write_5m": 5, "cache_write_1h": 5, "cache_read": 0.4, "confidence": "alias for gpt-5.6-sol - developers.openai.com/api/docs/pricing 2026-09-07"},
+    "gpt-5.6-terra": {"input": 2, "output": 12, "cache_write_5m": 2.5, "cache_write_1h": 2.5, "cache_read": 0.2, "confidence": "developers.openai.com/api/docs/pricing 2026-09-07 - standard short context"},
+    "gpt-5.6-luna": {"input": 0.2, "output": 1.2, "cache_write_5m": 0.25, "cache_write_1h": 0.25, "cache_read": 0.02, "confidence": "developers.openai.com/api/docs/pricing 2026-09-07 - standard short context"},
+    "gpt-5.5": {"input": 5, "output": 30, "cache_write_5m": 5, "cache_write_1h": 5, "cache_read": 0.5, "confidence": "developers.openai.com/api/docs/models/gpt-5.5 2026-09-07"},
+    "gpt-5-codex": {"input": 1.25, "output": 10, "cache_write_5m": 1.25, "cache_write_1h": 1.25, "cache_read": 0.125, "confidence": "developers.openai.com/api/docs/models/gpt-5-codex"},
+    "gpt-5.1-codex": {"input": 1.25, "output": 10, "cache_write_5m": 1.25, "cache_write_1h": 1.25, "cache_read": 0.125, "confidence": "developers.openai.com/api/docs/pricing 2026-09-02"},
+    "gpt-5.1-codex-mini": {"input": 0.25, "output": 2, "cache_write_5m": 0.25, "cache_write_1h": 0.25, "cache_read": 0.025, "confidence": "developers.openai.com/api/docs/pricing 2026-09-02"},
+    "gpt-5.1-codex-max": {"input": 1.25, "output": 10, "cache_write_5m": 1.25, "cache_write_1h": 1.25, "cache_read": 0.125, "confidence": "developers.openai.com/api/docs/models/gpt-5.1-codex-max"},
+    "gpt-5.2-codex": {"input": 1.75, "output": 14, "cache_write_5m": 1.75, "cache_write_1h": 1.75, "cache_read": 0.175, "confidence": "developers.openai.com/api/docs/models/gpt-5.2-codex"},
+    "codex-mini-latest": {"input": 1.5, "output": 6, "cache_write_5m": 1.5, "cache_write_1h": 1.5, "cache_read": 0.375, "confidence": "developers.openai.com/api/docs/models/codex-mini-latest"},
+    "gpt-5.3-codex": {"input": 1.75, "output": 14, "cache_write_5m": 1.75, "cache_write_1h": 1.75, "cache_read": 0.175, "confidence": "developers.openai.com/api/docs/pricing 2026-09-02"},
+    "gpt-5.4": {"input": 2.5, "output": 15, "cache_write_5m": 2.5, "cache_write_1h": 2.5, "cache_read": 0.25, "confidence": "developers.openai.com/api/docs/models/gpt-5.4"},
+    "gpt-5.4-mini": {"input": 0.75, "output": 4.5, "cache_write_5m": 0.75, "cache_write_1h": 0.75, "cache_read": 0.075, "confidence": "developers.openai.com/api/docs/models/gpt-5.4-mini"},
+    "gpt-5.4-nano": {"input": 0.2, "output": 1.25, "cache_write_5m": 0.2, "cache_write_1h": 0.2, "cache_read": 0.02, "confidence": "developers.openai.com/api/docs/pricing 2026-10-15"},
+    "gpt-5.2": {"input": 1.75, "output": 14, "cache_write_5m": 1.75, "cache_write_1h": 1.75, "cache_read": 0.175, "confidence": "developers.openai.com/api/docs/pricing 2026-10-15"},
+    "gpt-5.1": {"input": 1.25, "output": 10, "cache_write_5m": 1.25, "cache_write_1h": 1.25, "cache_read": 0.125, "confidence": "developers.openai.com/api/docs/pricing 2026-10-15"},
+    "gpt-5": {"input": 1.25, "output": 10, "cache_write_5m": 1.25, "cache_write_1h": 1.25, "cache_read": 0.125, "confidence": "developers.openai.com/api/docs/pricing 2026-10-15"},
+    "gpt-5-mini": {"input": 0.25, "output": 2, "cache_write_5m": 0.25, "cache_write_1h": 0.25, "cache_read": 0.025, "confidence": "developers.openai.com/api/docs/pricing 2026-10-15"},
+    "gpt-5-nano": {"input": 0.05, "output": 0.4, "cache_write_5m": 0.05, "cache_write_1h": 0.05, "cache_read": 0.005, "confidence": "developers.openai.com/api/docs/pricing 2026-10-15"}
+  }
+}

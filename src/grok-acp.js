@@ -27,15 +27,11 @@ export function assertSafeGrokArgs(args) {
   }
 }
 
-// Official installer drops grok.exe; an npm shim is grok.cmd. Prefer a real
-// .exe anywhere we can see it (PATH or the installer dir) before accepting
-// a shim: shell:false is not enough once Windows picks .cmd, because spawn
-// still goes through cmd.exe (injection + zombie children on kill).
-//
-// PATH is searched first so a user-managed grok.exe wins, then the
-// installer's own <GROK_HOME|~/.grok>/bin, which it does not add to PATH -
-// without that second location a stock install resolves to a bare name and
-// dies ENOENT. Shims are last-resort only.
+// Official installer drops grok.exe; an npm shim is grok.cmd. Prefer a
+// real .exe over a shim: shell:false doesn't stop Windows from routing
+// .cmd/.bat through cmd.exe (injection, zombie children on kill).
+// Search PATH first (user override), then the installer's own
+// <GROK_HOME|~/.grok>/bin, which isn't on PATH by default.
 export function resolveGrokBin({
   platform = process.platform,
   pathVar = process.env.PATH,
@@ -120,6 +116,19 @@ export function killGrokProcess(proc, { platform = process.platform, spawnSyncIm
   try { proc.kill(); } catch { /* already gone */ }
 }
 
+// Grok reports many real failures (an exhausted usage balance, an API 402) as
+// a bare JSON-RPC "Internal error" and puts the actual cause in error.data.
+// Keep that cause in the message so the user sees why, not just "Internal error".
+function acpErrorMessage(error) {
+  const base = error.message || '';
+  const { data } = error;
+  const detail = typeof data === 'string' ? data
+    : data && typeof data === 'object' ? (typeof data.message === 'string' ? data.message : JSON.stringify(data))
+      : '';
+  if (!detail || detail === base) return base || JSON.stringify(error);
+  return base ? `${base}: ${detail}` : detail;
+}
+
 export function createAcpClient({ writeLine, subscribeLine }) {
   let nextId = 1;
   const pending = new Map(); // id -> { resolve, reject }
@@ -139,7 +148,7 @@ export function createAcpClient({ writeLine, subscribeLine }) {
       const waiter = pending.get(msg.id);
       if (!waiter) return;
       pending.delete(msg.id);
-      if (msg.error) waiter.reject(new Error(msg.error.message || JSON.stringify(msg.error)));
+      if (msg.error) waiter.reject(new Error(acpErrorMessage(msg.error)));
       else waiter.resolve(msg.result);
       return;
     }

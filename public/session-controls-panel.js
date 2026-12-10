@@ -1,14 +1,9 @@
-// Settings modal's git-commit-guard / delegation-handshake / permission-
-// rules sections. Same "poll-on-open, no pushed events" shape as mcp-panel.js
-// /plugin-panel.js (git-guard and permission rules are project-scoped
-// settings.local.json values another tab/session for this cwd may have
-// changed since this modal was last open; handshake trust is this tab's own
-// session token, re-checked fresh for the same reason). Unlike those two
-// panels this doesn't use list-panel.js - git-guard/handshake are single
-// controls, not lists, and permission-rules' list is simple enough not to
-// need the shared loading/error skeleton.
+// Poll-on-open, no pushed events: the server-wide git guard and per-project
+// permission rules may have changed in another tab/session, while handshake
+// trust is this tab's own session token.
 export function initSessionControlsPanel({
   gitGuardModeEl,
+  gitCommitMessageValidationEl,
   gitGuardErrorEl,
   getGitGuardMode,
   setGitGuardMode,
@@ -27,18 +22,24 @@ export function initSessionControlsPanel({
     const result = await getGitGuardMode();
     if (!result) return; // no session, or offline/blocked - select just keeps showing its last-known value
     gitGuardModeEl.value = result.mode;
+    gitCommitMessageValidationEl.checked = Boolean(result.validateCommitMessage);
   }
 
-  gitGuardModeEl.addEventListener('change', async () => {
-    const mode = gitGuardModeEl.value;
+  async function saveGitGuardSettings() {
     try {
-      await setGitGuardMode(mode);
+      await setGitGuardMode({
+        mode: gitGuardModeEl.value,
+        validateCommitMessage: gitCommitMessageValidationEl.checked,
+      });
       gitGuardErrorEl.hidden = true;
     } catch (err) {
       gitGuardErrorEl.textContent = `Couldn't save git commit guard setting: ${err.message || err}`;
       gitGuardErrorEl.hidden = false;
     }
-  });
+  }
+
+  gitGuardModeEl.addEventListener('change', saveGitGuardSettings);
+  gitCommitMessageValidationEl.addEventListener('change', saveGitGuardSettings);
 
   async function refreshHandshakeStatus() {
     handshakeErrorEl.hidden = true;

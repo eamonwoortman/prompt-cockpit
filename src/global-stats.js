@@ -1,29 +1,26 @@
-// All-projects usage stats for cockpit's Settings > Stats tab - a GitHub-
-// style heatmap plus overview numbers, in the spirit of Claude Code's own
-// `/stats`. Deliberately NOT built on `~/.claude/stats-cache.json` (the
-// CLI's own persisted cache for that screen): that file only exists/updates
-// when `/stats` has actually been opened in the terminal at least once, and
-// its `lastComputedDate` can lag real usage by a day or more - exactly the
-// "requires a previous CLI launch" and "not live" gaps flagged in review
-// (2026-08-20). This module instead re-derives everything itself, on every
-// request, straight from the same `~/.claude/projects/**/*.jsonl` transcripts
-// session-launcher.js/session-history.js already read - real per-message
-// `usage` blocks, not an estimate, and available from a fresh cockpit
-// install with no CLI warm-up step.
-//
-// The one honest limitation, not papered over: Claude Code prunes old
-// transcript files (see `~/.claude/.last-cleanup`), so history older than
-// whatever's still on disk simply isn't visible here - narrower than the
-// CLI's own cache in that one respect, but everything shown is exact for
-// the window it does cover.
+// All-projects usage stats for cockpit's Settings > Stats tab. Deliberately
+// NOT built on `~/.claude/stats-cache.json`, which only updates once
+// `/stats` has run in the terminal and can lag real usage. Instead
+// re-derives everything from local transcripts: Claude JSONL under
+// ~/.claude/projects, Grok updates.jsonl under ~/.grok/sessions, and Codex
+// rollout JSONL under ~/.codex/sessions, with thread/list activity as a
+// fallback for records that are no longer on disk.
 import { createReadStream } from 'node:fs';
 import { createInterface } from 'node:readline';
-import { homedir } from 'node:os';
 import path from 'node:path';
 import { listAllSessionFiles } from './session-launcher.js';
+import { grokSessionsRoot, listAllGrokSessionFiles } from './grok-launcher.js';
+import { scanGrokUsageFile } from './grok-history.js';
+import { scanCodexUsageSessions } from './codex-history.js';
 import { costForUsage } from './usage.js';
+import { safeListClaudeSubscriptions } from './claude-subscriptions.js';
+import { cachedScan, mapWithConcurrency, DEFAULT_SCAN_CONCURRENCY } from './scan-cache.js';
 
-const PROJECTS_DIR = path.join(homedir(), '.claude', 'projects');
+// Every configured Claude account's projects dir (deduped), so named
+// accounts count toward the totals too.
+function defaultProjectsDirs() {
+  return [...new Set(safeListClaudeSubscriptions().subscriptions.map((a) => path.join(a.configDir, 'projects')))];
+}
 
 const RANGE_DAYS = { '7d': 7, '30d': 30, all: null };
 
@@ -49,6 +46,12 @@ function addDays(key, delta) {
   const dt = dayKeyToLocalDate(key);
   dt.setDate(dt.getDate() + delta);
   return dayKey(dt.getTime());
+}
+
+const STATS_PROVIDERS = ['claude', 'grok', 'codex'];
+
+function emptyProviderTotals() {
+  return { costUsd: 0, inputTokens: 0, outputTokens: 0, sessions: 0 };
 }
 
 // Reads one session transcript down to the handful of fields the aggregator
@@ -97,12 +100,15 @@ export function aggregateGlobalStats(sessionScans, { range = 'all', now = Date.n
   const cutoff = rangeDays ? now - rangeDays * 86400000 : null;
 
   const dailyCounts = new Map(); // dayKey -> assistant-message count
+  const dailyByProvider = new Map(); // dayKey -> { claude, grok, codex }
+  const dailyTokensByProvider = new Map();
+  const perProvider = Object.fromEntries(STATS_PROVIDERS.map((id) => [id, emptyProviderTotals()]));
   const modelTokens = new Map(); // model -> input+output tokens (favorite-model ranking only)
-  // model -> {inputTokens,outputTokens,cacheReadTokens,cacheWriteTokens,costUsd,calls} for the
-  // per-model cost table. Built via costForUsage (src/usage.js) - the exact same per-message
-  // pricing math the live per-session stats panel uses, not a separate estimate - so a model
-  // missing from pricing.json/pricing_grok.json is tracked in unpricedModels below instead of
-  // silently contributing a wrong $0.
+  // model -> {inputTokens,outputTokens,cacheReadTokens,cacheWriteTokens,
+  // costUsd,calls} for the per-model cost table. Built via costForUsage
+  // (src/usage.js), the same per-message pricing math the live stats panel
+  // uses - a model missing from pricing.json/pricing_grok.json is tracked
+  // in unpricedModels below instead of silently contributing a wrong $0.
   const perModelStats = new Map();
   const unpricedModels = new Set();
   let totalInput = 0;
@@ -112,25 +118,45 @@ export function aggregateGlobalStats(sessionScans, { range = 'all', now = Date.n
   let sessionsInRange = 0;
   let longestSessionMs = 0;
 
-  for (const { rows, firstTs, lastTs } of sessionScans) {
+  for (const { rows, firstTs, lastTs, provider } of sessionScans) {
+    const knownProvider = STATS_PROVIDERS.includes(provider);
     const inRangeRows = cutoff ? rows.filter((r) => r.ts && r.ts >= cutoff) : rows;
     if (inRangeRows.length === 0) continue;
     sessionsInRange += 1;
+    if (provider && perProvider[provider]) perProvider[provider].sessions += 1;
     // "Longest session" must be the span WITHIN the selected range, not the
-    // whole file's firstTs/lastTs (2026-08-24 review) - a session with one
-    // message inside a `range=7d` window but a real span going back a
-    // month used to report that full month as its duration here. When the
-    // range is 'all' there's no filtering to do, so the whole-file span
-    // (cheaper - scanSessionFile already tracked it) is exact either way.
-    const inRangeTimestamps = cutoff ? inRangeRows.map((r) => r.ts).filter((ts) => ts != null) : null;
-    const rangeFirstTs = cutoff ? (inRangeTimestamps.length ? Math.min(...inRangeTimestamps) : null) : firstTs;
-    const rangeLastTs = cutoff ? (inRangeTimestamps.length ? Math.max(...inRangeTimestamps) : null) : lastTs;
+    // whole file's firstTs/lastTs - otherwise one message inside a `range=7d`
+    // window but a real span going back a month would report that full
+    // month as its duration. 'all' needs no filtering, so the whole-file
+    // span (already tracked by scanSessionFile) is exact either way.
+    let rangeFirstTs = firstTs;
+    let rangeLastTs = lastTs;
+    if (cutoff) {
+      // Loop instead of Math.min/max(...inRangeTimestamps) - spreading a
+      // single session's in-range rows as call arguments can exceed the
+      // engine's argument-count limit for a session with tens of thousands
+      // of usage-bearing messages (a real, if rare, shape for a long
+      // scripted/automated run).
+      rangeFirstTs = null;
+      rangeLastTs = null;
+      for (const row of inRangeRows) {
+        const ts = row.ts;
+        if (ts == null) continue;
+        if (rangeFirstTs == null || ts < rangeFirstTs) rangeFirstTs = ts;
+        if (rangeLastTs == null || ts > rangeLastTs) rangeLastTs = ts;
+      }
+    }
     if (rangeFirstTs != null && rangeLastTs != null) longestSessionMs = Math.max(longestSessionMs, rangeLastTs - rangeFirstTs);
 
     for (const row of inRangeRows) {
-      if (row.ts) {
-        const key = dayKey(row.ts);
+      const key = row.ts == null ? null : dayKey(row.ts);
+      if (key) {
         dailyCounts.set(key, (dailyCounts.get(key) || 0) + 1);
+        if (knownProvider) {
+          const byP = dailyByProvider.get(key) || {};
+          byP[provider] = (byP[provider] || 0) + 1;
+          dailyByProvider.set(key, byP);
+        }
       }
       const u = row.usage || {};
       const input = u.input_tokens || 0;
@@ -139,6 +165,12 @@ export function aggregateGlobalStats(sessionScans, { range = 'all', now = Date.n
       const cc = u.cache_creation || {};
       const cacheWrite = (cc.ephemeral_5m_input_tokens || 0) + (cc.ephemeral_1h_input_tokens || 0)
         + (!u.cache_creation && u.cache_creation_input_tokens ? u.cache_creation_input_tokens : 0);
+      const tokens = input + output + cacheRead + cacheWrite;
+      if (key && knownProvider && tokens > 0) {
+        const byProvider = dailyTokensByProvider.get(key) || {};
+        byProvider[provider] = (byProvider[provider] || 0) + tokens;
+        dailyTokensByProvider.set(key, byProvider);
+      }
       totalInput += input;
       totalOutput += output;
       totalCacheRead += cacheRead;
@@ -147,6 +179,10 @@ export function aggregateGlobalStats(sessionScans, { range = 'all', now = Date.n
 
       if (row.model) {
         const info = costForUsage(row.model, row.usage);
+        // info is only null when row.usage itself is missing now - an
+        // unpriced model still returns its real token breakdown (cost:
+        // null), so it stays in the per-model table with a $0 cost line
+        // instead of getting excluded from it entirely.
         if (info) {
           const m = perModelStats.get(row.model)
             || { model: row.model, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, costUsd: 0, calls: 0 };
@@ -154,11 +190,15 @@ export function aggregateGlobalStats(sessionScans, { range = 'all', now = Date.n
           m.outputTokens += info.outputTokens;
           m.cacheReadTokens += info.readTokens;
           m.cacheWriteTokens += info.writeTokens;
-          m.costUsd += info.cost;
+          if (info.cost == null) unpricedModels.add(row.model);
+          else m.costUsd += info.cost;
           m.calls += 1;
           perModelStats.set(row.model, m);
-        } else {
-          unpricedModels.add(row.model);
+          if (provider && perProvider[provider]) {
+            perProvider[provider].inputTokens += info.inputTokens;
+            perProvider[provider].outputTokens += info.outputTokens;
+            if (info.cost != null) perProvider[provider].costUsd += info.cost;
+          }
         }
       }
     }
@@ -185,6 +225,9 @@ export function aggregateGlobalStats(sessionScans, { range = 'all', now = Date.n
 
   return {
     dailyCounts: Object.fromEntries(dailyCounts),
+    dailyByProvider: Object.fromEntries(dailyByProvider),
+    dailyTokensByProvider: Object.fromEntries(dailyTokensByProvider),
+    perProvider,
     favoriteModel,
     totalTokens: totalInput + totalOutput + totalCacheRead + totalCacheWrite,
     inputTokens: totalInput,
@@ -229,42 +272,110 @@ function computeStreaks(sortedDayKeys, now) {
   return { longestStreak: longest, currentStreak: current };
 }
 
-// /api/stats (route module) has no session token gate - like /api/browse
-// and /api/account-limits, Origin/Host allowlisting is the only boundary
-// (an operator-level token to close that gap across all three is still an
-// open idea). Unlike the other two this one re-reads and re-parses EVERY
-// transcript under ~/.claude/projects on every call with no cache at all (2026-08-24
-// review) - a short TTL here means a burst of Stats-tab opens/refreshes
-// (or anyone else hitting the route) shares one scan instead of paying the
-// full re-parse each time. Scoped to real usage only: keyed on `range`,
-// and only engaged when `projectsDir` is the real default - a caller that
-// passes its own dir (every test in global-stats.test.mjs does) always
-// gets a fresh, uncached scan, so this can't leak stale data across a
-// custom-dir caller or make tests order-dependent.
+// /api/stats has no session token gate, only Origin/Host allowlisting,
+// and re-parses every local transcript per call. This TTL lets a burst of
+// Stats-tab opens share one scan instead of paying the full re-parse each
+// time, and a STALE hit (past the TTL) is still served immediately rather
+// than blocking the request - see getCachedStats below. Only engaged when
+// `projectsDir` is the real default, so tests passing their own dir always
+// get a fresh scan.
 const STATS_CACHE_TTL_MS = 15_000;
 const statsCache = new Map(); // range -> { result, atMs }
 const statsInFlight = new Map(); // range -> Promise
 
-export async function computeGlobalStats(projectsDir = PROJECTS_DIR, { range = 'all', now = Date.now() } = {}) {
-  const cacheable = projectsDir === PROJECTS_DIR;
-  if (cacheable) {
-    const hit = statsCache.get(range);
-    if (hit && now - hit.atMs < STATS_CACHE_TTL_MS) return hit.result;
-    const pending = statsInFlight.get(range);
-    if (pending) return pending;
+// Stale-while-revalidate, split out for direct unit testing (fake cache/
+// in-flight Maps, controlled `now`) without touching the real filesystem -
+// same reasoning as aggregateGlobalStats being split from
+// computeGlobalStats. A fresh hit returns immediately with no work done. A
+// STALE hit also returns immediately (a caller never blocks on a rescan
+// once anything has been cached once) but kicks a background refresh,
+// deduped against any refresh already in flight. Only a key with no cached
+// value at all blocks on the real scan - there's nothing else to serve.
+export async function getCachedStats(cache, inFlight, key, ttlMs, scanFn, now = Date.now()) {
+  const hit = cache.get(key);
+  if (hit) {
+    if (now - hit.atMs < ttlMs) return hit.result;
+    scheduleBackgroundRefresh(cache, inFlight, key, scanFn);
+    return hit.result;
   }
-  const run = (async () => {
-    const files = await listAllSessionFiles(projectsDir);
-    const scans = await Promise.all(files.map((f) => scanSessionFile(f.filePath)));
-    return aggregateGlobalStats(scans, { range, now });
-  })();
-  if (!cacheable) return run;
-  const tracked = run.then((result) => {
-    statsCache.set(range, { result, atMs: Date.now() });
+  const pending = inFlight.get(key);
+  if (pending) return pending;
+  return trackRefresh(cache, inFlight, key, scanFn);
+}
+
+function scheduleBackgroundRefresh(cache, inFlight, key, scanFn) {
+  if (inFlight.has(key)) return; // a refresh for this key is already running
+  // Fire-and-forget: nothing is awaiting this branch, and a failed
+  // background refresh just leaves the existing stale value in place for
+  // the next request to retry, rather than surfacing an error nobody asked
+  // for right now.
+  trackRefresh(cache, inFlight, key, scanFn).catch(() => {});
+}
+
+function trackRefresh(cache, inFlight, key, scanFn) {
+  const tracked = scanFn().then((result) => {
+    cache.set(key, { result, atMs: Date.now() });
     return result;
-  }).finally(() => {
-    statsInFlight.delete(range);
-  });
-  statsInFlight.set(range, tracked);
+  }).finally(() => inFlight.delete(key));
+  inFlight.set(key, tracked);
   return tracked;
+}
+
+async function scanAllProviders(projectsDir, grokSessionsDir, scanCodex) {
+  const dirs = Array.isArray(projectsDir) ? projectsDir : [projectsDir];
+  const claudeFiles = (await Promise.all(dirs.map((dir) => listAllSessionFiles(dir)))).flat();
+  const scans = await mapWithConcurrency(claudeFiles, DEFAULT_SCAN_CONCURRENCY, async (f) => ({
+    ...await cachedScan(f.filePath, f.mtimeMs, scanSessionFile),
+    provider: 'claude',
+  }));
+  if (grokSessionsDir) {
+    const grokFiles = await listAllGrokSessionFiles(grokSessionsDir);
+    scans.push(...await mapWithConcurrency(grokFiles, DEFAULT_SCAN_CONCURRENCY, async (f) => ({
+      // summary.json (session model fallback) isn't itself mtime-tracked,
+      // only updates.jsonl is - an accepted staleness tradeoff for keeping
+      // this cache in-memory-simple (scan-cache.js), not a bug: the two
+      // files are written together in practice.
+      ...await cachedScan(f.filePath, f.mtimeMs, (filePath) => scanGrokUsageFile(filePath, { summaryPath: f.summaryPath })),
+      provider: 'grok',
+    })));
+  }
+  if (scanCodex) {
+    try {
+      const codexScans = await scanCodex();
+      scans.push(...codexScans.map((scan) => ({ ...scan, provider: 'codex' })));
+    } catch {
+      // Codex missing or app-server down: keep Claude/Grok totals.
+    }
+  }
+  return scans;
+}
+
+export async function computeGlobalStats(projectsDirArg, {
+  range = 'all', now = Date.now(), grokSessionsDir, scanCodexSessions,
+} = {}) {
+  const isDefault = projectsDirArg === undefined;
+  const projectsDir = isDefault ? defaultProjectsDirs() : projectsDirArg;
+  const grokDir = grokSessionsDir === undefined
+    ? (isDefault ? grokSessionsRoot() : null)
+    : grokSessionsDir;
+  const codexScan = scanCodexSessions === undefined
+    ? (isDefault ? () => scanCodexUsageSessions() : null)
+    : scanCodexSessions;
+  const cacheable = isDefault
+    && grokSessionsDir === undefined
+    && scanCodexSessions === undefined;
+  if (!cacheable) {
+    const scans = await scanAllProviders(projectsDir, grokDir, codexScan);
+    return aggregateGlobalStats(scans, { range, now });
+  }
+  // Aggregation uses a fresh Date.now() (not the possibly-stale `now`
+  // captured above) - correct for a background refresh that completes
+  // later, and equivalent for every real caller today, since system.js's
+  // route never passes an explicit `now` and the blocking first-ever-call
+  // path runs immediately anyway.
+  const scanFn = async () => {
+    const scans = await scanAllProviders(projectsDir, grokDir, codexScan);
+    return aggregateGlobalStats(scans, { range, now: Date.now() });
+  };
+  return getCachedStats(statsCache, statsInFlight, range, STATS_CACHE_TTL_MS, scanFn, now);
 }

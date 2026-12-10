@@ -1,18 +1,40 @@
 // Long-lived Codex thread backed by the shared app-server manager. Exposes
 // the same handle contract as session.js and grok-session.js.
+import { listCodexModels } from './codex-models.js';
+import { rewindCodexConversation } from './codex-rewind.js';
+import { createCodexExtensions } from './codex-extensions.js';
 import { randomUUID } from 'node:crypto';
 import { getCodexAppServerManager } from './codex-app-server.js';
 import { codexNotificationToMessages } from './codex-messages.js';
 import { createResultEpochTracker } from './result-epoch.js';
+import { commandHasGitPush, evaluateGitGuardCommand, guardDeniedMessage, shellCommandFromToolInput } from './git-commit-guard.js';
+import { rootFolderGuard } from './root-folder-guard.js';
 
 function unsupported(name) {
   return async () => { throw new Error(`${name} is not supported on Codex sessions yet`); };
 }
 
-function eventBelongsToTurn(params, threadId, activeTurnId) {
-  if (params?.threadId) return params.threadId === threadId;
+const OUTPUT_FLUSH_MS = 100;
+const COMPACT_START_WAIT_MS = 5000;
+
+// The cockpit's Compact button sends the CLI-style "/compact [note]". Codex
+// compaction takes no custom instructions, so any note is dropped.
+export function isCompactCommand(text) {
+  return /^\/compact(\s|$)/.test(String(text || '').trim());
+}
+
+function eventBelongsToHandle(params, threadId, ownedTurnIds, recentTurnIds, method) {
+  if (!params?.threadId || params.threadId !== threadId) return false;
   const eventTurnId = params?.turnId || params?.turn?.id;
-  return Boolean(activeTurnId && eventTurnId === activeTurnId);
+  if (!eventTurnId) return true;
+  // Token usage is cumulative for the whole thread, including resume/fork
+  // replay after the RPC returns and late updates after turn/completed.
+  if (method === 'thread/tokenUsage/updated') return true;
+  return ownedTurnIds.has(eventTurnId) || recentTurnIds.has(eventTurnId);
+}
+
+function requestBelongsToThread(params, threadId) {
+  return params?.threadId === threadId || params?.conversationId === threadId;
 }
 
 function approvalAction(mode, method) {
@@ -32,7 +54,34 @@ function turnPermissionParams(mode) {
   if (mode === 'dontAsk') {
     return { approvalPolicy: 'never', sandboxPolicy: { type: 'workspaceWrite' } };
   }
-  return { approvalPolicy: 'onRequest', sandboxPolicy: { type: 'workspaceWrite' } };
+  return { approvalPolicy: 'on-request', sandboxPolicy: { type: 'workspaceWrite' } };
+}
+
+const MAX_RECENT_TURN_IDS = 64;
+const MAX_RECENT_ITEM_IDS = 256;
+
+function rememberBounded(set, value, maxSize) {
+  if (!value) return;
+  set.add(value);
+  while (set.size > maxSize) set.delete(set.values().next().value);
+}
+
+// Per-thread config override adding the cockpit's own MCP server (cockpit-mcp.js),
+// so this thread's model can call ask_session. The tool blocks for a whole turn
+// of the other session, so the call timeout is lifted well past Codex's 60s default.
+export function cockpitMcpThreadConfig(cockpitMcp) {
+  if (!cockpitMcp) return {};
+  return {
+    config: {
+      mcp_servers: {
+        cockpit: {
+          url: cockpitMcp.url,
+          http_headers: { Authorization: `Bearer ${cockpitMcp.token}` },
+          tool_timeout_sec: 3600,
+        },
+      },
+    },
+  };
 }
 
 export function startCodexSession({
@@ -46,7 +95,11 @@ export function startCodexSession({
   onStateChange,
   onError,
   onApprovalRequest,
+  onApprovalResolved,
+  onMcpAuthRequest,
+  onMcpAuthResolved,
   onQueueChange,
+  cockpitMcp,
   manager = getCodexAppServerManager(),
 }) {
   // Read-only here. The app-server's pid is retained with child-tracker by
@@ -59,14 +112,25 @@ export function startCodexSession({
   let currentModel = model || null;
   let currentEffort = effort || null;
   let activeTurnId = null;
+  let startPending = false;
+  const ownedTurnIds = new Set();
+  // Keep a bounded tail because item/completed and other turn-scoped events
+  // can arrive just after turn/completed. Unlike ownedTurnIds, these ids are
+  // never allowed to grow with the lifetime of the session.
+  const recentTurnIds = new Set();
   let turnCounter = turnIndexOffset;
   let closed = false;
   let pumping = false;
   const pending = [];
   const resultEpoch = createResultEpochTracker();
   const pendingApprovals = new Map();
+  const mcpAuthPending = new Map();
+  const startedItemIds = new Set();
+  const startedItemTurns = new Map();
+  const recentStartedItemIds = new Set();
   const completedTurns = new Map();
   const completionWaiters = new Map();
+  const extensions = createCodexExtensions({ cwd, manager, getThreadId: () => threadId });
 
   let resolveReady;
   let rejectReady;
@@ -81,13 +145,90 @@ export function startCodexSession({
     onQueueChange?.(queueSnapshot());
   }
 
+  // Command output arrives as many tiny deltas. Emitting each one would flood
+  // the byte-capped replay log and evict real history, so they are merged per
+  // command and flushed on a short timer, and always before the command's
+  // final result so ordering holds.
+  const outputBuffers = new Map(); // itemId -> text
+  let outputTimer = null;
+
+  function flushOutput() {
+    if (outputTimer) { clearTimeout(outputTimer); outputTimer = null; }
+    if (closed) { outputBuffers.clear(); return; }
+    const buffered = [...outputBuffers];
+    outputBuffers.clear();
+    for (const [itemId, delta] of buffered) {
+      for (const message of codexNotificationToMessages('item/commandExecution/outputDelta', { itemId, delta }, threadId)) {
+        resultEpoch.stamp(message);
+        onMessage(message);
+      }
+    }
+  }
+
+  function bufferOutput(params) {
+    if (!params?.itemId || !params.delta) return;
+    outputBuffers.set(params.itemId, (outputBuffers.get(params.itemId) || '') + params.delta);
+    if (!outputTimer) {
+      outputTimer = setTimeout(flushOutput, OUTPUT_FLUSH_MS);
+      outputTimer.unref?.();
+    }
+  }
+
   function settleTurn(turnId, params) {
-    completedTurns.set(turnId, params);
+    if (turnId) {
+      ownedTurnIds.delete(turnId);
+      rememberBounded(recentTurnIds, turnId, MAX_RECENT_TURN_IDS);
+    }
+    // Keep enough item ids to turn a late item/completed into a result-only
+    // row, but do not retain every interrupted/pending item forever. Only
+    // move items belonging to this turn; a late completion for an older turn
+    // must not clear the next turn's still-pending tool rows.
+    for (const [itemId, itemTurnId] of startedItemTurns) {
+      if (itemTurnId !== turnId) continue;
+      startedItemTurns.delete(itemId);
+      if (startedItemIds.delete(itemId)) rememberBounded(recentStartedItemIds, itemId, MAX_RECENT_ITEM_IDS);
+    }
+
     const waiter = completionWaiters.get(turnId);
     if (waiter) {
+      completedTurns.set(turnId, params);
       completionWaiters.delete(turnId);
       waiter.resolve(params);
+    } else if (turnId === activeTurnId) {
+      // The notification can beat the turn/start response. Keep the result so
+      // waitForTurn() can consume it after the RPC settles. A duplicate/late
+      // completion after the turn has already been consumed need not be
+      // retained in completedTurns.
+      completedTurns.set(turnId, params);
     }
+  }
+
+  // Undoes an optimistic turn/started claim that the turn/start response
+  // proved wrong. Deliberately not routed through recentTurnIds: that tail
+  // exists to keep accepting late events for turns this handle really ran,
+  // and a sibling's turn is not one of them.
+  function releaseMisclaimedTurn(turnId) {
+    ownedTurnIds.delete(turnId);
+    completedTurns.delete(turnId);
+    for (const [itemId, itemTurnId] of startedItemTurns) {
+      if (itemTurnId !== turnId) continue;
+      startedItemTurns.delete(itemId);
+      startedItemIds.delete(itemId);
+    }
+  }
+
+  let compactStartWaiter = null;
+  function waitForCompactTurnStart() {
+    return new Promise((resolve) => {
+      const timer = setTimeout(done, COMPACT_START_WAIT_MS);
+      timer.unref?.();
+      function done() {
+        clearTimeout(timer);
+        compactStartWaiter = null;
+        resolve();
+      }
+      compactStartWaiter = done;
+    });
   }
 
   function waitForTurn(turnId) {
@@ -95,17 +236,41 @@ export function startCodexSession({
     return new Promise((resolve, reject) => completionWaiters.set(turnId, { resolve, reject }));
   }
 
-  // The app-server is a shared, long-lived process (see codex-app-server.js) -
-  // if it crashes or exits mid-turn, rejectAll() only reaches in-flight RPC
-  // requests, not a waitForTurn() promise parked with no request behind it.
-  // Without this, the session sits in 'running' forever. Mirrors how
-  // grok-session.js's own proc 'exit'/'error' handlers fail() a session
-  // whose process died out from under it.
+  function clearApproval(requestId) {
+    const key = String(requestId);
+    const pending = pendingApprovals.get(key);
+    if (!pending) return false;
+    pendingApprovals.delete(key);
+    const result = pending.kind === 'mcpToolCall'
+      ? { action: 'cancel' }
+      : pending.kind === 'permissions'
+      ? { permissions: [], scope: 'turn' }
+      : pending.kind === 'userInput'
+        ? { answers: {} }
+        : pending.kind === 'legacyDecision'
+          ? { decision: 'abort' }
+          : { decision: 'cancel' };
+    pending.resolve({ handled: true, result });
+    onApprovalResolved?.(key);
+    return true;
+  }
+
+  // If the shared app-server crashes mid-turn, rejectAll() only reaches
+  // in-flight RPC requests, not a waitForTurn() promise parked with no
+  // request behind it - without this the session sits in 'running' forever.
   const unsubscribeManagerClose = manager.onClose((err) => {
     if (closed) return;
     closed = true;
+    startPending = false;
+    activeTurnId = null;
+    ownedTurnIds.clear();
+    recentTurnIds.clear();
+    startedItemIds.clear();
+    startedItemTurns.clear();
+    recentStartedItemIds.clear();
     for (const waiter of completionWaiters.values()) waiter.reject(err);
     completionWaiters.clear();
+    extensions.dispose();
     unsubscribe();
     unsubscribeRequests();
     onStateChange('error');
@@ -113,17 +278,105 @@ export function startCodexSession({
   });
 
   const unsubscribe = manager.subscribe((method, params) => {
-    if (closed || !threadId || !eventBelongsToTurn(params, threadId, activeTurnId)) return;
-    for (const message of codexNotificationToMessages(method, params, threadId, { model: currentModel })) {
+    if (closed || !threadId) return;
+    if (method === 'serverRequest/resolved') {
+      if (params?.threadId && params.threadId !== threadId) return;
+      if (params?.requestId != null) clearApproval(params.requestId);
+      return;
+    }
+    if (method === 'mcpServer/oauthLogin/completed') {
+      if (params?.threadId && params.threadId !== threadId) return;
+      if (params?.success && params?.name && mcpAuthPending.delete(params.name)) onMcpAuthResolved?.({ serverName: params.name });
+      return;
+    }
+    if (method === 'mcpServer/startupStatus/updated' && params?.threadId && params.threadId !== threadId) return;
+    if (method === 'mcpServer/startupStatus/updated' && params?.status === 'ready' && params?.name
+      && mcpAuthPending.delete(params.name)) onMcpAuthResolved?.({ serverName: params.name });
+    // app-server can publish turn/started before the turn/start response
+    // settles. Claim that id while this handle has a start in flight so the
+    // event stream and Stop button are live during that window. Other handles
+    // on the same thread have no startPending flag and cannot claim it.
+    if (method === 'turn/started' && startPending && !activeTurnId
+      && params?.threadId === threadId) {
+      const startedTurnId = params?.turn?.id || params?.turnId;
+      if (startedTurnId) {
+        activeTurnId = startedTurnId;
+        ownedTurnIds.add(startedTurnId);
+        compactStartWaiter?.();
+      }
+    }
+    if (!eventBelongsToHandle(params, threadId, ownedTurnIds, recentTurnIds, method)) return;
+    if (method === 'item/commandExecution/outputDelta') { bufferOutput(params); return; }
+    if (method === 'item/completed' || method === 'turn/completed') flushOutput();
+    // thread/start and thread/resume expose the resolved model at the
+    // response's top level, while a later safety reroute is a notification.
+    // Keep the model current because token-usage notifications do not carry
+    // one of their own and costForUsage needs the effective model id.
+    if (method === 'model/rerouted' && params?.toModel) currentModel = params.toModel;
+    for (const message of codexNotificationToMessages(method, params, threadId, {
+      model: currentModel,
+      startedItemIds,
+      recentStartedItemIds,
+    })) {
       resultEpoch.stamp(message);
       onMessage(message);
     }
-    if (method === 'turn/started' && params.turn?.id) activeTurnId = params.turn.id;
-    if (method === 'turn/completed') settleTurn(params.turn?.id || activeTurnId, params);
+    if (method === 'item/started' && params?.item?.id) {
+      startedItemTurns.set(params.item.id, params.turnId || params.turn?.id || activeTurnId);
+    } else if (method === 'item/completed' && params?.item?.id) {
+      startedItemTurns.delete(params.item.id);
+    }
+    if (method === 'turn/completed') settleTurn(params.turn?.id || params.turnId || activeTurnId, params);
   });
 
   const unsubscribeRequests = manager.onServerRequest(async (method, params, requestId) => {
-    if (closed || !threadId || params?.threadId !== threadId) return { handled: false };
+    if (closed || !threadId || !requestBelongsToThread(params, threadId)) return { handled: false };
+    if (method === 'mcpServer/elicitation/request') {
+      if (params._meta?.codex_approval_kind === 'mcp_tool_call') return mcpToolCallApproval(params, requestId);
+      if (params.mode !== 'url' || !params.url || !params.serverName) {
+        // Form-mode elicitation needs a dynamic schema editor that the
+        // settings UI does not provide. Decline it explicitly so the MCP
+        // server gets a protocol response instead of a JSON-RPC -32601.
+        return { handled: true, result: { action: 'decline' } };
+      }
+      mcpAuthPending.set(params.serverName, {
+        url: params.url,
+        message: params.message || '',
+        elicitationId: params.elicitationId || null,
+      });
+      onMcpAuthRequest?.({
+        serverName: params.serverName,
+        url: params.url,
+        message: params.message || '',
+      });
+      return { handled: true, result: { action: 'accept' } };
+    }
+    if (method === 'item/tool/requestUserInput') {
+      return new Promise((resolve) => {
+        const id = String(requestId);
+        pendingApprovals.set(id, { resolve, kind: 'userInput', toolName: 'AskUserQuestion' });
+        onApprovalRequest?.({
+          requestId: id,
+          toolName: 'AskUserQuestion',
+          displayName: 'Codex asks for input',
+          input: { itemId: params.itemId, questions: params.questions || [] },
+          answerFormat: 'question-ids',
+          title: 'Codex asks for input',
+        });
+      });
+    }
+    if (method === 'item/tool/call') {
+      return {
+        handled: true,
+        result: {
+          contentItems: [{
+            type: 'inputText',
+            text: `Prompt Cockpit cannot execute Codex client tool "${params.tool || 'unknown'}"`,
+          }],
+          success: false,
+        },
+      };
+    }
     if (method === 'item/permissions/requestApproval') {
       const permissions = params.permissions ?? [];
       if (currentMode === 'bypassPermissions' || currentMode === 'dontAsk' || currentMode === 'auto') {
@@ -146,6 +399,115 @@ export function startCodexSession({
           displayName: 'Additional permissions',
           input: params,
           title: params.reason || 'Codex requests additional permissions',
+        });
+      });
+    }
+    const legacyApproval = method === 'execCommandApproval' || method === 'applyPatchApproval';
+    const commandApproval = method === 'item/commandExecution/requestApproval' || method === 'execCommandApproval';
+    if (commandApproval) {
+      const command = shellCommandFromToolInput(params);
+      if (command) {
+        const rootDenial = await rootFolderGuard(command, typeof params.cwd === 'string' ? params.cwd : cwd);
+        if (rootDenial) {
+          onMessage({ ...guardDeniedMessage(threadId, rootDenial), decision_reason: rootDenial });
+          const turnId = params.turnId || activeTurnId;
+          if (turnId) {
+            try { await manager.request('turn/steer', { threadId, expectedTurnId: turnId, input: [{ type: 'text', text: rootDenial }] }, { timeoutMs: 2000 }); } catch { /* Still deny if steering fails. */ }
+          }
+          return { handled: true, result: legacyApproval ? { decision: 'denied' } : { decision: 'decline' } };
+        }
+        let gitPushApproved = false;
+        if (commandHasGitPush(command)) {
+          if (!onApprovalRequest) {
+            return {
+              handled: true,
+              result: legacyApproval ? { decision: 'denied' } : { decision: 'decline' },
+            };
+          }
+          const approved = await new Promise((resolve) => {
+            const id = String(requestId);
+            pendingApprovals.set(id, {
+              resolve,
+              kind: legacyApproval ? 'legacyDecision' : 'gitPush',
+              toolName: 'GitPush',
+            });
+            onApprovalRequest({
+              requestId: id,
+              approvalKind: 'git-push',
+              toolName: 'GitPush',
+              displayName: 'Git push',
+              title: 'Review this Git push',
+              input: { command, cwd: typeof params.cwd === 'string' ? params.cwd : cwd },
+            });
+          });
+          if (!approved) {
+            return {
+              handled: true,
+              result: legacyApproval ? { decision: 'denied' } : { decision: 'decline' },
+            };
+          }
+          gitPushApproved = true;
+        }
+        let guardResult;
+        try {
+          const commandCwd = typeof params.cwd === 'string' ? params.cwd : cwd;
+          guardResult = await evaluateGitGuardCommand(command, commandCwd);
+        } catch (err) {
+          guardResult = { blocked: true, reason: `Cockpit could not read its git guard settings: ${err.message || err}` };
+        }
+        if (guardResult.blocked) {
+          const denial = guardDeniedMessage(threadId, guardResult.reason);
+          onMessage(denial);
+          const turnId = params.turnId || activeTurnId;
+          if (turnId) {
+            // Queue the explanation before declining so Codex can use it
+            // when it processes the rejected command.
+            try {
+              await manager.request('turn/steer', {
+                threadId,
+                expectedTurnId: turnId,
+                input: [{ type: 'text', text: denial.decision_reason }],
+              }, { timeoutMs: 2000 });
+            } catch {
+              // A finished turn or unavailable RPC must still receive a denial.
+            }
+          }
+          return {
+            handled: true,
+            result: legacyApproval ? { decision: 'denied' } : { decision: 'decline' },
+          };
+        }
+        if (gitPushApproved) {
+          return {
+            handled: true,
+            result: legacyApproval ? { decision: 'approved' } : { decision: 'accept' },
+          };
+        }
+      }
+    }
+    if (legacyApproval) {
+      const approvalMethod = method === 'applyPatchApproval'
+        ? 'item/fileChange/requestApproval'
+        : 'item/commandExecution/requestApproval';
+      const action = approvalAction(currentMode, approvalMethod);
+      if (action !== 'ask') {
+        return { handled: true, result: { decision: action === 'accept' ? 'approved' : 'denied' } };
+      }
+      return new Promise((resolve) => {
+        const id = String(requestId);
+        pendingApprovals.set(id, {
+          resolve,
+          kind: 'legacyDecision',
+          toolName: method === 'applyPatchApproval' ? 'Edit' : 'Bash',
+        });
+        onApprovalRequest?.({
+          requestId: id,
+          toolName: method === 'applyPatchApproval' ? 'Edit' : 'Bash',
+          displayName: method === 'applyPatchApproval' ? 'File change' : 'Command',
+          input: method === 'applyPatchApproval'
+            ? { fileChanges: params.fileChanges || [], reason: params.reason }
+            : { command: params.command, cwd: params.cwd, reason: params.reason },
+          title: params.reason || null,
         });
       });
     }
@@ -176,12 +538,12 @@ export function startCodexSession({
     try {
       await manager.ready();
       const result = resume
-        ? await manager.request('thread/resume', { threadId: resume, cwd, model: currentModel || undefined })
-        : await manager.request('thread/start', { cwd, model: currentModel || undefined });
+        ? await manager.request('thread/resume', { threadId: resume, cwd, model: currentModel || undefined, ...cockpitMcpThreadConfig(cockpitMcp) })
+        : await manager.request('thread/start', { cwd, model: currentModel || undefined, ...cockpitMcpThreadConfig(cockpitMcp) });
       threadId = result?.thread?.id || threadId;
       if (!threadId) throw new Error('Codex app-server did not return a thread id');
       manager.retainThread(threadId);
-      currentModel = result?.thread?.model || currentModel;
+      currentModel = result?.model || result?.thread?.model || currentModel;
       onMessage({
         type: 'system', subtype: 'init', session_id: threadId,
         model: currentModel, cwd, permissionMode: currentMode,
@@ -190,6 +552,12 @@ export function startCodexSession({
       resolveReady();
       pump();
     } catch (err) {
+      if (closed) return;
+      closed = true;
+      extensions.dispose();
+      unsubscribe();
+      unsubscribeRequests();
+      unsubscribeManagerClose();
       rejectReady(err);
       onStateChange('error');
       onError(err);
@@ -211,11 +579,48 @@ export function startCodexSession({
     };
     if (currentModel) params.model = currentModel;
     if (currentEffort) params.effort = currentEffort;
-    const result = await manager.request('turn/start', params);
-    activeTurnId = result?.turn?.id || activeTurnId;
+    startPending = true;
+    let result;
+    try {
+      if (isCompactCommand(entry.text)) {
+        // Codex has no slash commands over app-server: "/compact" sent as turn
+        // text is just a chat message. Compaction is its own RPC, whose empty
+        // response carries no turn id - the turn it spawns is claimed from the
+        // turn/started notification instead.
+        await manager.request('thread/compact/start', { threadId });
+        if (!activeTurnId) await waitForCompactTurnStart();
+        result = {};
+      } else {
+        result = await manager.request('turn/start', params);
+      }
+    } finally {
+      startPending = false;
+    }
+    if (isCompactCommand(entry.text) && !activeTurnId && !closed) {
+      // Nothing to compact (no turn was spawned): finish quietly.
+      resultEpoch.consume(entry.id);
+      return;
+    }
+    if (closed) {
+      resultEpoch.consume(entry.id);
+      return;
+    }
+    const responseTurnId = result?.turn?.id;
+    // Two handles starting a turn on a shared thread in the same instant both
+    // see a turn/started they cannot attribute, so the earlier claim can be a
+    // sibling's turn. The turn/start response is authoritative: drop the wrong
+    // id (and anything attributed to it) and adopt the real one, rather than
+    // failing the session over a race neither side could have resolved.
+    if (activeTurnId && responseTurnId && activeTurnId !== responseTurnId) {
+      releaseMisclaimedTurn(activeTurnId);
+      activeTurnId = null;
+    }
+    activeTurnId = responseTurnId || activeTurnId;
     if (!activeTurnId) throw new Error('Codex app-server did not return a turn id');
-    await waitForTurn(activeTurnId);
-    completedTurns.delete(activeTurnId);
+    if (!completedTurns.has(activeTurnId)) ownedTurnIds.add(activeTurnId);
+    const turnId = activeTurnId;
+    await waitForTurn(turnId);
+    completedTurns.delete(turnId);
     activeTurnId = null;
     resultEpoch.consume(entry.id);
   }
@@ -237,6 +642,17 @@ export function startCodexSession({
           const consumed = resultEpoch.consume(entry.id);
           resultEpoch.applyResultStamp(message, consumed);
           onMessage(message);
+          // onError reaps this row elsewhere, so `closed` must agree here too
+          // or this loop keeps driving turn/start RPCs against a session
+          // nobody can see anymore. manager.onClose covers the whole-app-
+          // server-died case; this covers the per-turn failure case.
+          closed = true;
+          ownedTurnIds.clear();
+          recentTurnIds.clear();
+          startedItemIds.clear();
+          startedItemTurns.clear();
+          recentStartedItemIds.clear();
+          extensions.dispose();
           onError(err);
         }
       }
@@ -248,7 +664,12 @@ export function startCodexSession({
   }
 
   function pushInput(text) {
-    if (closed) return undefined;
+    // `null`, not undefined - pushTurn checks for this exact sentinel
+    // ("did not enqueue anything, no result will ever come") to decide
+    // whether to register a delegation tag for the turn. Returning undefined
+    // instead lets a closed-session push slip past that check and strand a
+    // delegation origin waiting on a result that will never arrive.
+    if (closed) return null;
     const id = randomUUID();
     const meta = resultEpoch.push(id);
     turnCounter += 1;
@@ -279,26 +700,34 @@ export function startCodexSession({
   function close() {
     if (closed) return;
     closed = true;
+    extensions.dispose();
     for (const pending of pendingApprovals.values()) {
-      const result = pending.kind === 'permissions'
+      const result = pending.kind === 'mcpToolCall'
+        ? { action: 'cancel' }
+        : pending.kind === 'permissions'
         ? { permissions: [], scope: 'turn' }
-        : { decision: 'cancel' };
+        : pending.kind === 'userInput'
+          ? { answers: {} }
+          : pending.kind === 'legacyDecision'
+            ? { decision: 'abort' }
+            : { decision: 'cancel' };
       pending.resolve({ handled: true, result });
     }
     pendingApprovals.clear();
+    ownedTurnIds.clear();
+    recentTurnIds.clear();
+    startedItemIds.clear();
+    startedItemTurns.clear();
+    recentStartedItemIds.clear();
     unsubscribe();
     unsubscribeRequests();
     unsubscribeManagerClose();
     if (threadId) {
-      // Per the Codex app-server protocol, thread/unsubscribe only detaches
-      // this connection from the thread - the thread itself (and any turn
-      // still running on it) stays alive server-side for up to 30 minutes.
-      // That's not cancellation: an active turn's commands/file writes would
-      // otherwise keep running invisibly after the cockpit tab is closed.
-      // turn/interrupt has to be sent - and given the chance to reach the
-      // server - before we unsubscribe. Always sent regardless of ref
-      // count: it targets this session's own turn, not the shared
-      // subscription.
+      // thread/unsubscribe only detaches this connection - the thread (and
+      // any running turn) stays alive server-side for up to 30 minutes, so
+      // an active turn's commands/file writes would keep running invisibly
+      // after the tab closes unless turn/interrupt is sent first. Always
+      // sent regardless of ref count: it targets this session's own turn.
       const interrupted = activeTurnId
         ? manager.request('turn/interrupt', { threadId, turnId: activeTurnId }).catch(() => {})
         : Promise.resolve();
@@ -312,22 +741,64 @@ export function startCodexSession({
     onStateChange('closed');
   }
 
+  // Codex asks before running an MCP tool (including the cockpit's own
+  // ask_session) as a form-mode elicitation tagged codex_approval_kind. Modes
+  // that auto-approve or auto-deny tools answer it the same way they answer
+  // permission requests; otherwise it becomes an ordinary Allow/Deny prompt.
+  function mcpToolCallApproval(params, requestId) {
+    if (currentMode === 'bypassPermissions' || currentMode === 'dontAsk' || currentMode === 'auto') {
+      return { handled: true, result: { action: 'accept' } };
+    }
+    if (currentMode === 'plan') return { handled: true, result: { action: 'decline' } };
+    const tool = /tool "([^"]+)"/.exec(params.message || '')?.[1] || 'tool';
+    const toolName = `mcp__${params.serverName}__${tool}`;
+    return new Promise((resolve) => {
+      const id = String(requestId);
+      pendingApprovals.set(id, { resolve, kind: 'mcpToolCall', toolName });
+      onApprovalRequest?.({
+        requestId: id,
+        toolName,
+        displayName: `${params.serverName}: ${tool}`,
+        input: params._meta.tool_params || {},
+        title: params.message || null,
+      });
+    });
+  }
+
   function resolveApproval(requestId, decision) {
     const pending = pendingApprovals.get(String(requestId));
     if (!pending) return false;
     pendingApprovals.delete(String(requestId));
     const allow = decision?.behavior === 'allow';
-    const result = pending.kind === 'permissions'
+    const result = pending.kind === 'mcpToolCall'
+      ? {
+          action: allow ? 'accept' : 'decline',
+          ...(allow && decision?.alwaysAllow ? { _meta: { persist: 'session' } } : {}),
+        }
+      : pending.kind === 'permissions'
       ? {
           permissions: allow ? pending.permissions : [],
           scope: allow && decision?.alwaysAllow ? 'session' : 'turn',
         }
-      : {
-          decision: allow && decision?.alwaysAllow
-            ? 'acceptForSession'
-            : allow ? 'accept' : 'decline',
-        };
+      : pending.kind === 'userInput'
+        ? {
+            answers: allow && decision?.updatedInput?.answers && typeof decision.updatedInput.answers === 'object'
+              ? decision.updatedInput.answers
+              : {},
+          }
+        : pending.kind === 'legacyDecision'
+          ? {
+              decision: allow && decision?.alwaysAllow
+                ? 'approved_for_session'
+                : allow ? 'approved' : 'denied',
+            }
+          : {
+              decision: allow && decision?.alwaysAllow
+                ? 'acceptForSession'
+                : allow ? 'accept' : 'decline',
+            };
     pending.resolve({ handled: true, result });
+    onApprovalResolved?.(String(requestId));
     return true;
   }
 
@@ -357,6 +828,9 @@ export function startCodexSession({
   }
 
   return {
+    // See session.js's own `turns` comment - result-epoch.js owns turn
+    // identity for every provider, the registry keeps no copy.
+    turns: resultEpoch,
     pushInput,
     close,
     interrupt,
@@ -372,6 +846,14 @@ export function startCodexSession({
     },
     setMode: async (mode) => { currentMode = mode; },
     resolveApproval,
+    getMcpAuthPending: () => [...mcpAuthPending.entries()].map(([name, entry]) => ({
+      name, url: entry.url, message: entry.message,
+    })),
+    rewindConversation: async (turnIndex, options) => {
+      await ready;
+      if (closed) throw new Error('Codex session is closed');
+      return rewindCodexConversation(manager, threadId, cwd, turnIndex, options);
+    },
     getMode: () => currentMode,
     listQueue,
     removeQueued,
@@ -379,32 +861,19 @@ export function startCodexSession({
     sendNow,
     debugSnapshot: () => ({ threadId, activeTurnId, queuedTurns: pending.length, currentMode, ...resultEpoch.snapshot() }),
     query: {
-      supportedModels: async () => {
-        const result = await manager.request('model/list', { limit: 100, includeHidden: false });
-        return (result?.data || []).map((entry) => ({
-          value: entry.model || entry.id,
-          displayName: entry.displayName || entry.model || entry.id,
-          description: entry.description || '',
-          resolvedModel: entry.model || entry.id,
-          // Not every model supports every value in CODEX_EFFORTS
-          // (provider-registry.js) - e.g. some models don't support
-          // 'none'/'minimal', others don't support 'ultra'. Carried through
-          // here so provider-registry.js's resolveEfforts() can validate
-          // against what the currently-selected model actually accepts
-          // instead of the global advertised list.
-          supportedEfforts: Array.isArray(entry.supportedReasoningEfforts) ? entry.supportedReasoningEfforts : null,
-        }));
-      },
+      supportedModels: () => listCodexModels(manager),
       setModel: async (next) => { currentModel = next || null; },
       setEffort: async (next) => { currentEffort = next || null; },
       setMaxThinkingTokens: unsupported('setMaxThinkingTokens'),
-      supportedCommands: async () => [],
-      supportedAgents: async () => [],
-      mcpServerStatus: async () => [],
-      toggleMcpServer: unsupported('toggleMcpServer'),
-      reconnectMcpServer: unsupported('reconnectMcpServer'),
-      reloadPlugins: async () => ({ plugins: [] }),
-      setPluginEnabled: unsupported('setPluginEnabled'),
+      supportedCommands: extensions.supportedCommands,
+      supportedAgents: extensions.supportedAgents,
+      mcpServerStatus: extensions.mcpServerStatus,
+      toggleMcpServer: extensions.toggleMcpServer,
+      reconnectMcpServer: extensions.reconnectMcpServer,
+      mcpOauthLogin: extensions.mcpOauthLogin,
+      reloadPlugins: extensions.reloadPlugins,
+      setPluginEnabled: extensions.setPluginEnabled,
+      codexRateLimits: extensions.codexRateLimits,
     },
   };
 }

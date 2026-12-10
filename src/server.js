@@ -1,12 +1,8 @@
-// HTTP + ws, bound to 127.0.0.1. Origin validation and a per-session token
-// are both required from the first commit (see plan Decisions: a websocket
-// does not enforce same-origin, so 127.0.0.1 binding alone is not auth).
-//
-// Route handlers live in src/routes/* (registered on the router below);
-// this file keeps only what genuinely has to sit at the top level: the raw
-// http server, the Origin/Host spoof check every request goes through
-// first, static file fallback, and the websocket upgrade/message wiring
-// (tightly coupled to the http server itself, not worth its own module).
+// HTTP + ws, bound to 127.0.0.1. Origin validation and a per-session
+// token are both required - a websocket doesn't enforce same-origin, so
+// 127.0.0.1 binding alone isn't auth. Route handlers live in
+// src/routes/*; this file keeps only the raw http server, the spoof
+// check every request goes through first, static fallback, and ws wiring.
 import { createServer } from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -15,11 +11,14 @@ import readline from 'node:readline';
 import { WebSocketServer } from 'ws';
 
 import * as registry from './session-registry.js';
+import { chainRunner } from './chain.js';
 import { createRouter } from './router.js';
 import { registerSessionRoutes, seedSessionDefaults } from './routes/sessions.js';
 import { registerHistoryRoutes } from './routes/history.js';
 import { registerSystemRoutes } from './routes/system.js';
 import { registerSessionActionRoutes } from './routes/session-actions.js';
+import { registerMcpRoutes } from './routes/mcp.js';
+import { setCockpitBaseUrl } from './cockpit-endpoint.js';
 import { serveStatic } from './static-files.js';
 import { checkOperatorToken, getOperatorToken } from './operator-auth.js';
 import { getChildTracker } from './child-tracker.js';
@@ -35,6 +34,8 @@ import { registerSuperagentRoutes } from './routes/superagent.js';
 import { createSuperagentHost } from './superagent-host.js';
 import { wireSuperagent } from './superagent-wiring.js';
 import { attachSocket } from './ws-input.js';
+import { BodyTooLargeError, MAX_BODY_BYTES } from './http-utils.js';
+import { listClaudeModels } from './claude-models.js';
 
 const HOST = '127.0.0.1';
 const PORT = Number(process.env.PORT) || 4317;
@@ -52,7 +53,10 @@ const autopilotLog = createAutopilotLog();
 // One store per process; wireAutopilot owns load(). Writes queued before it
 // runs wait for it (provider-cooldowns.js's enqueue).
 const cooldowns = createProviderCooldowns();
-registry.addRateLimitListener(({ provider, rateLimitHit }) => {
+// Pilots always run on a provider's default account, so a limit on another
+// account (a second Claude subscription) must not hold them back.
+registry.addRateLimitListener(({ provider, subscription, rateLimitHit }) => {
+  if (subscription && subscription !== 'default') return;
   (rateLimitHit ? cooldowns.record(provider, rateLimitHit) : cooldowns.clear(provider))
     .catch((err) => console.error('provider cooldown write failed:', err));
 });
@@ -76,6 +80,7 @@ const router = createRouter();
 // catch-all would otherwise swallow GET /api/sessions/:id/attach-token.
 registerSessionRoutes(router, { isSupervisorOwned, sessionPolicy });
 registerHistoryRoutes(router);
+registerMcpRoutes(router);
 registerSystemRoutes(router);
 registerAutopilotRoutes(router, { store: autopilotStore, log: autopilotLog, supervisor: autopilot, registry });
 registerSuperagentRoutes(router, { host: superagentHost, registry, retrospective: { seedDefaults: seedSessionDefaults } });
@@ -84,23 +89,21 @@ registerSessionActionRoutes(router, { sessionPolicy, companionForSession: (id) =
 
 const server = createServer((req, res) => {
   handleRequest(req, res).catch((err) => {
+    if (err instanceof BodyTooLargeError) {
+      if (!res.headersSent) res.writeHead(413, { 'content-type': 'text/plain' });
+      return res.end('request body too large');
+    }
     console.error('request error:', err);
     if (!res.headersSent) res.writeHead(500, { 'content-type': 'text/plain' });
     res.end('internal error');
   });
 });
 
-// Only the websocket upgrade checked Origin before this - every plain HTTP
-// /api/* route was reachable by any page's cross-origin fetch (a browser
-// does not block the request server-side; that's this server's job) with
-// nothing but the target session's UUID to guess. Host is checked too and
-// required (every HTTP request carries one): Origin alone doesn't survive
-// DNS rebinding, where the attacker's own domain is what resolves to
-// 127.0.0.1, so the request's Origin is the *page's* origin, not ours -
-// but Host would then also read as the attacker's domain, not
-// 127.0.0.1:PORT/localhost:PORT, and that's what actually catches it.
-// Origin itself is allowed to be absent (curl, direct API use from this
-// machine); Host is not.
+// Every plain HTTP /api/* route is reachable by any page's cross-origin
+// fetch, so Host is checked alongside Origin: DNS rebinding makes the
+// attacker's domain resolve to 127.0.0.1, so Origin alone would read as
+// the page's real origin, but Host would still read as the attacker's
+// domain - which is what catches it. Origin may be absent; Host may not.
 function isSpoofedRequest(req) {
   if (!ALLOWED_HOSTS.has(req.headers.host)) return true;
   const origin = req.headers.origin;
@@ -108,7 +111,24 @@ function isSpoofedRequest(req) {
   return false;
 }
 
+// This app has no inline scripts/styles and loads nothing cross-origin, so
+// the CSP can be strict. Doesn't replace the Origin/Host check above - a
+// compliant browser honors these; isSpoofedRequest is what actually stops
+// a request from reaching a handler.
+function applySecurityHeaders(res) {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  res.setHeader(
+    'Content-Security-Policy',
+    `default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self' ws://127.0.0.1:${PORT} ws://localhost:${PORT}; frame-ancestors 'none'`
+  );
+  res.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
+  res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+}
+
 async function handleRequest(req, res) {
+  applySecurityHeaders(res);
   if (isSpoofedRequest(req)) {
     res.writeHead(403, { 'content-type': 'text/plain' });
     return res.end('forbidden');
@@ -131,7 +151,11 @@ async function handleRequest(req, res) {
 
 // --- websocket -------------------------------------------------------------
 
-const wss = new WebSocketServer({ noServer: true });
+// maxPayload matches readJsonBody's own HTTP body cap - the ws transport was
+// otherwise unbounded (ws's own default is 100 MB) while HTTP already had a
+// 1 MB ceiling (2026-09-02 review). A frame over this size closes the
+// socket with code 1009 (message too big) rather than buffering it.
+const wss = new WebSocketServer({ noServer: true, maxPayload: MAX_BODY_BYTES });
 
 server.on('upgrade', (req, socket, head) => {
   // Host, not just Origin - see isSpoofedRequest's comment on why Origin
@@ -186,6 +210,8 @@ server.on('upgrade', (req, socket, head) => {
 wss.on('connection', (ws, req, id, since) => {
   attachSocket({ id, ws, since, registry, sessionPolicy });
 });
+
+registry.setChainRunner(chainRunner); // chain.js imports the registry, so it is injected rather than imported back
 
 export { server, PORT, HOST, seedSessionDefaults, shutdown, tracker, autopilot, cooldowns, superagentHost };
 
@@ -289,7 +315,18 @@ if (isMain) {
     process.on(signal, () => { exitNow(signal); });
   }
 
+  // Warms listClaudeModels()'s in-memory cache at process start instead of
+  // on the first browser tab's launcher open - it spawns a throwaway CLI
+  // process (see claude-models.js), so this moves that one-time latency to
+  // `npm start` instead of the first person who opens the launcher. Errors
+  // are swallowed: the /api/providers/claude/models route retries the same
+  // call lazily, so a failure here just means no warm cache yet.
+  listClaudeModels().catch((err) => {
+    console.error(`Claude model catalog warm-up failed (will retry on first request): ${err.message || err}`);
+  });
+
   server.listen(PORT, HOST, () => {
+    setCockpitBaseUrl(`http://${HOST}:${PORT}`);
     // Anything still in runtime.json belongs to a cockpit process that died
     // without running shutdown(). Reaping AFTER listen() succeeds is what
     // makes a second `npm start` on the same port harmless: it dies on

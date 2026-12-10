@@ -12,6 +12,11 @@ import * as registry from '../src/session-registry.js';
 import { setSessionDefaults } from '../src/session-defaults.js';
 import { settingsPath } from '../src/settings-file.js';
 import { readAllowRules, addAllowRule } from '../src/permission-rules.js';
+import { useTestSubscriptionSettings } from './helpers/subscription-settings.mjs';
+import { getProvider } from '../src/provider-registry.js';
+import { accountUsageCache } from '../src/account-usage-cache.js';
+
+useTestSubscriptionSettings();
 
 process.env.COCKPIT_OPERATOR_TOKEN = process.env.COCKPIT_OPERATOR_TOKEN || 'test-operator-token-16plus';
 process.env.PORT = process.env.PORT || '4319';
@@ -51,6 +56,32 @@ after(() => new Promise((resolve) => server.close(resolve)));
 after(() => rm(runtimeDir, { recursive: true, force: true }));
 after(() => rm(cockpitHomeDir, { recursive: true, force: true }));
 
+test('subscription routes reject unknown IDs and selections for unsupported providers before starting a CLI', async () => {
+  for (const endpoint of [
+    '/api/resumable?subscription=unknown',
+    '/api/providers/claude/models?subscription=unknown',
+    '/api/providers/claude/limits?subscription=unknown',
+    '/api/providers/claude/limits?subscription=../.claudegmail',
+    '/api/providers/unknown/limits',
+    '/api/providers/codex/limits?subscription=gmail',
+    '/api/history/test-session?subscription=unknown',
+    '/api/history/test-session/markdown?subscription=unknown',
+    '/api/history/test-session/agent/tool-1?subscription=unknown',
+    '/api/resumable?provider=codex&subscription=gmail',
+  ]) {
+    const res = await fetch(`${ORIGIN}${endpoint}`);
+    assert.equal(res.status, 400, endpoint);
+  }
+  for (const subscription of ['unknown', '../.claudegmail', {}]) {
+    const res = await fetch(`${ORIGIN}/api/sessions`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ cwd: process.cwd(), subscription }),
+    });
+    assert.equal(res.status, 400);
+    assert.match((await res.json()).error, /subscription/);
+  }
+});
+
 // The thinking/auto-continue/reload-plugins/plugin-enabled routes each
 // persist to <cwd>/.claude/settings.local.json (session-defaults.js/
 // plugin-settings.js) as a side effect of a successful call - unlike every
@@ -76,7 +107,7 @@ function fakeStartSession() {
     close: () => {},
     interrupt: async () => { lastInterruptCalled = true; },
     // interruptTurn() (session-registry.js) reads this before calling
-    // interrupt(), to splice pendingResultTags for anything Stop drops from
+    // interrupt(), to fail the delegation tag of anything Stop drops from
     // the local queue - real sessions always have it (session.js's return
     // shape), this stub just needs it to exist.
     listQueue: () => [],
@@ -103,6 +134,7 @@ function fakeStartSession() {
       mcpServerStatus: async () => [{ name: 'example', status: 'connected' }],
       toggleMcpServer: async () => {},
       reconnectMcpServer: async () => {},
+      mcpOauthLogin: async (name) => { lastMcpAuthName = name; return 'https://example.com/oauth'; },
       reloadPlugins: async () => ({ plugins: [{ name: 'formatter', source: 'anthropic-tools' }] }),
       setPluginEnabled: async (pluginKey, enabled) => {
         lastPluginEnabled = { pluginKey, enabled };
@@ -112,17 +144,46 @@ function fakeStartSession() {
 }
 
 let lastPluginEnabled = null;
+let lastMcpAuthName = null;
 let lastInterruptCalled = false;
 
-// Fix round 1 (cheap item 5): `registry._reset()` (called throughout this
-// file, once per test) nulls the registry's own process-global hooks
-// (session-removed listener, approval interceptor) but has no reach into
-// `autopilot`'s internal state - the supervisor's constructor registers its
-// own session-removed listener directly against this same module instance
-// (autopilot.js: "registered in the CONSTRUCTOR, not in start()"), and that
-// registration survives every `_reset()` in this file. Harmless today since
-// no test here drives a real pilot run, but the next person adding one
-// should know `_reset()` alone will not un-wire it.
+test('launcher quota endpoints require the operator token and fetch missing or expired usage through the shared cache', async (t) => {
+  registry._reset();
+  const originalNow = Date.now;
+  let time = originalNow();
+  Date.now = () => time;
+  t.after(() => { Date.now = originalNow; });
+  try {
+    for (const provider of ['claude', 'codex', 'grok']) {
+      const endpoint = `${ORIGIN}/api/providers/${provider}/limits`;
+      const denied = await fetch(endpoint, { headers: { 'x-cockpit-operator': '' } });
+      assert.equal(denied.status, 401);
+      let reads = 0;
+      let fail = false;
+      const rateLimits = { five_hour: { utilization: 42 } };
+      // A live session's reader stands in for the provider CLI.
+      accountUsageCache.subscribe(getProvider(provider).accountLimitsKey(), () => {}, async () => {
+        reads++;
+        if (fail) throw new Error('quota lookup failed');
+        return rateLimits;
+      });
+      const first = await fetch(endpoint);
+      assert.equal(first.status, 200);
+      const snapshot = await first.json();
+      assert.deepEqual(snapshot.rateLimits, rateLimits);
+      assert.equal(reads, 1, 'an empty cache triggers one lookup');
+      const cached = await fetch(endpoint);
+      assert.deepEqual(await cached.json(), snapshot);
+      assert.equal(reads, 1, 'a fresh snapshot is served without a lookup');
+      time += 120_000;
+      fail = true;
+      const failed = await fetch(endpoint);
+      assert.equal(failed.status, 200);
+      assert.deepEqual(await failed.json(), snapshot, 'a failed refresh keeps the last good snapshot');
+      assert.equal(reads, 2, 'an expired snapshot triggers one lookup');
+    }
+  } finally { registry._reset(); }
+});
 
 test('GET / serves the launcher page', async () => {
   const res = await fetch(`${ORIGIN}/`);
@@ -170,6 +231,32 @@ test('GET /api/history/:sessionId/markdown on an unknown session id returns an e
 test('a malformed percent-escape in a route param returns 400, not a generic 500', async () => {
   const res = await fetch(`${ORIGIN}/api/history/%/markdown`);
   assert.equal(res.status, 400);
+});
+
+// 2026-09-02 review: /api/history/:id used to trust each provider's own
+// fetchHistory to validate `id` before touching disk - true for Claude/Grok
+// (session-history.js/grok-history.js both call isSafeSessionId), but
+// Codex's fetchCodexSessionHistory never did. The route now validates once,
+// for every provider, before ever calling fetchHistory.
+test('GET /api/history/:id rejects a path-traversal id before it reaches any provider', async () => {
+  const jsonRes = await fetch(`${ORIGIN}/api/history/..%2F..%2F..%2Fetc?cwd=/tmp`);
+  assert.equal(jsonRes.status, 400);
+  assert.match((await jsonRes.json()).error, /invalid session id/);
+
+  const mdRes = await fetch(`${ORIGIN}/api/history/..%2F..%2F..%2Fetc/markdown?cwd=/tmp`);
+  assert.equal(mdRes.status, 400);
+  assert.match((await mdRes.json()).error, /invalid session id/);
+});
+
+// A `"` in an id can't come from a real Claude/Grok/Codex session id, but
+// isSafeSessionId (a plain path.basename check) does not itself reject one -
+// belt-and-suspenders stripped separately so it can never break out of the
+// quoted filename attribute in Content-Disposition.
+test('GET /api/history/:id/markdown strips a stray quote from the Content-Disposition filename', async () => {
+  const sessionId = 'weird"session';
+  const res = await fetch(`${ORIGIN}/api/history/${encodeURIComponent(sessionId)}/markdown?cwd=/tmp`);
+  assert.equal(res.status, 200);
+  assert.equal(res.headers.get('content-disposition'), 'attachment; filename="session-weirdsession.md"');
 });
 
 test('POST /api/sessions rejects a cwd that is not a directory', async () => {
@@ -706,6 +793,20 @@ test('POST /api/sessions/:id/mcp-toggle and mcp-reconnect require a name and oth
   assert.deepEqual(await reconnected.json(), { reconnected: true });
 });
 
+test('POST /api/sessions/:id/mcp-auth returns the Codex authorization URL', async () => {
+  registry._reset();
+  lastMcpAuthName = null;
+  const row = registry.createSession({ cwd: '/tmp', provider: 'codex', startSessionImpl: fakeStartSession });
+  const res = await fetch(`${ORIGIN}/api/sessions/${row.id}/mcp-auth`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: `Bearer ${row.token}` },
+    body: JSON.stringify({ name: 'github' }),
+  });
+  assert.equal(res.status, 200);
+  assert.deepEqual(await res.json(), { authorizationUrl: 'https://example.com/oauth' });
+  assert.equal(lastMcpAuthName, 'github');
+});
+
 test('POST /api/sessions/:id/reload-plugins merges the on-disk enabledPlugins map into the SDK plugin list', async () => {
   registry._reset();
   const cwd = await makeTmpCwd();
@@ -747,17 +848,20 @@ test('POST /api/sessions/:id/plugin-enabled on a grok session uses grok plugin, 
   }
 });
 
-test('POST /api/sessions/:id/plugin-enabled on a codex session is rejected instead of writing settings.local.json', async () => {
+test('POST /api/sessions/:id/plugin-enabled on a codex session uses the handle, not settings.local.json', async () => {
   registry._reset();
   const cwd = await makeTmpCwd();
   try {
+    lastPluginEnabled = null;
     const row = registry.createSession({ cwd, provider: 'codex', startSessionImpl: fakeStartSession });
     const res = await fetch(`${ORIGIN}/api/sessions/${row.id}/plugin-enabled`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', authorization: `Bearer ${row.token}` },
       body: JSON.stringify({ pluginKey: 'formatter@anthropic-tools', enabled: true }),
     });
-    assert.equal(res.status, 400);
+    assert.equal(res.status, 200);
+    assert.deepEqual(await res.json(), { enabled: true });
+    assert.deepEqual(lastPluginEnabled, { pluginKey: 'formatter@anthropic-tools', enabled: true });
     const settingsFile = settingsPath(cwd);
     await assert.rejects(readFile(settingsFile), /ENOENT/);
   } finally {
@@ -1015,6 +1119,34 @@ test('a delegate ws payload with an unknown target name gets a cockpit:delegate-
     const errorPayload = await errorPromise;
     assert.equal(errorPayload.targetName, 'NoSuchName');
     assert.match(errorPayload.error, /no session named/);
+  } finally {
+    ws.close();
+  }
+});
+
+// 2026-09-02 review: the ws transport had no maxPayload set (ws's own
+// default is 100 MB) while HTTP's readJsonBody already capped bodies at
+// 1 MB - a client could stream an arbitrarily large ws message into memory.
+// server.js now sets maxPayload to that same 1 MB limit; `ws` enforces it by
+// closing the socket with code 1009 (message too big) before 'message' ever
+// fires, rather than buffering the oversized frame.
+test('a ws message over the 1MB payload cap closes the socket with code 1009, not silently buffered', async () => {
+  registry._reset();
+  const row = registry.createSession({ cwd: '/tmp', name: 'Claude', startSessionImpl: fakeStartSession });
+
+  const ws = new WebSocket(wsUrl(`/ws?id=${row.id}&token=${row.token}`), {
+    headers: { Origin: ORIGIN },
+  });
+  try {
+    await new Promise((resolve, reject) => {
+      ws.on('open', resolve);
+      ws.on('error', reject);
+    });
+    const closePromise = new Promise((resolve) => ws.on('close', (code) => resolve(code)));
+    const oversized = 'x'.repeat(2 * 1024 * 1024); // 2MB, well over the 1MB cap
+    ws.send(JSON.stringify({ type: 'input', text: oversized }));
+    const code = await closePromise;
+    assert.equal(code, 1009);
   } finally {
     ws.close();
   }

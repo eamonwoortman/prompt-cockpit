@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { useTestSubscriptionSettings } from './helpers/subscription-settings.mjs';
 import {
   InvalidProviderError,
   getProvider,
@@ -7,6 +8,8 @@ import {
   parseProvider,
   providerDetails,
 } from '../src/provider-registry.js';
+
+useTestSubscriptionSettings();
 
 test('provider parsing defaults only when omitted and rejects an explicit unknown value', () => {
   assert.equal(parseProvider().id, 'claude');
@@ -40,15 +43,19 @@ test('descriptors own launch, history, and capability metadata', () => {
   assert.equal(typeof codex.startSession, 'function');
   assert.equal(typeof codex.listResumableSessions, 'function');
   assert.equal(typeof codex.fetchHistory, 'function');
-  assert.equal(codex.capabilities.conversationFork, false);
-  assert.equal(codex.capabilities.mcpToggle, false);
-  assert.equal(codex.capabilities.pluginToggleViaHandle, false);
+  assert.equal(codex.capabilities.conversationFork, true);
+  assert.equal(claude.capabilities.rewindIncludesSelectedTurn, false);
+  assert.equal(grok.capabilities.rewindIncludesSelectedTurn, false);
+  assert.equal(codex.capabilities.rewindIncludesSelectedTurn, true);
+  assert.equal(typeof codex.rewind, 'function');
+  assert.equal(codex.capabilities.mcpToggle, true);
+  assert.equal(codex.capabilities.pluginToggleViaHandle, true);
   assert.equal(codex.capabilities.pluginToggleViaFile, false);
   assert.ok(codex.efforts.includes('high'));
 
   // Only Claude's approval responses can persist an "always allow" choice
-  // across a restart (permission-rules.js) - Grok's ACP replies and Codex's
-  // app-server decisions both only ever carry a turn/session-scoped grant.
+  // through Cockpit's project rule store. Codex's app-server plugin/MCP
+  // config is separate, and its approval response remains turn/session scoped.
   assert.equal(claude.capabilities.projectPersistentApprovals, true);
   assert.equal(grok.capabilities.projectPersistentApprovals, false);
   assert.equal(codex.capabilities.projectPersistentApprovals, false);
@@ -57,7 +64,24 @@ test('descriptors own launch, history, and capability metadata', () => {
     id: 'grok',
     label: 'Grok',
     capabilities: { ...grok.capabilities },
-    launch: { efforts: ['low', 'medium', 'high', 'xhigh'] },
+    launch: {
+      efforts: ['low', 'medium', 'high', 'xhigh'],
+      models: grok.models,
+      effortOptions: grok.effortOptions,
+      accountLimits: true,
+    },
+  });
+
+  // Codex advertises live model discovery instead of a static catalog.
+  assert.deepEqual(providerDetails('codex').launch, { efforts: codex.efforts, dynamicModels: true, accountLimits: true });
+
+  // Claude is also dynamic now (listClaudeModels) - no static models array.
+  assert.deepEqual(providerDetails('claude').launch, {
+    efforts: claude.efforts,
+    dynamicModels: true,
+    accountLimits: true,
+    effortOptions: claude.effortOptions,
+    subscriptions: claude.listSubscriptions().subscriptions,
   });
 });
 
@@ -73,6 +97,15 @@ test('codex.resolveEfforts narrows to the current model\'s supported values, fal
   });
   assert.deepEqual(modelSpecific, ['low', 'medium']);
 
+  const defaultModel = await codex.resolveEfforts({
+    model: null,
+    handle: { query: { supportedModels: async () => [
+      { value: 'fallback', supportedEfforts: ['high'] },
+      { value: 'recommended', isDefault: true, supportedEfforts: ['minimal'] },
+    ] } },
+  });
+  assert.deepEqual(defaultModel, ['minimal']);
+
   // A model the catalog doesn't (yet) annotate with supportedEfforts falls
   // back to the advertised superset rather than rejecting everything.
   const noAnnotation = await codex.resolveEfforts({
@@ -81,11 +114,14 @@ test('codex.resolveEfforts narrows to the current model\'s supported values, fal
   });
   assert.deepEqual(noAnnotation, codex.efforts);
 
-  // A live catalog fetch failure (app-server hiccup) must not block every
-  // effort change - fall back rather than propagate.
+  // A live catalog fetch failure (app-server hiccup) fails closed (null),
+  // rather than falling back to the static superset - that fallback used
+  // to let session-actions.js's effort route accept a value the current
+  // model can't actually honor during exactly the failure this check
+  // exists to catch. See session-actions.js's own null handling.
   const fetchFails = await codex.resolveEfforts({
     model: 'gpt-5-codex',
     handle: { query: { supportedModels: async () => { throw new Error('app-server unreachable'); } } },
   });
-  assert.deepEqual(fetchFails, codex.efforts);
+  assert.equal(fetchFails, null);
 });

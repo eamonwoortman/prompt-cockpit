@@ -9,7 +9,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import * as registry from '../src/session-registry.js';
-import { fakeWs, fakeStartSession } from './test-helpers.mjs';
+import { fakeWs, fakeStartSession, pendingTurnIds, pendingTurnCount, frontDelegationTag } from './test-helpers.mjs';
+import { useTestSubscriptionSettings } from './helpers/subscription-settings.mjs';
+
+useTestSubscriptionSettings();
 
 // Cross-session delegation - findByName is the addressing
 // primitive `/ask <Name>: ...` resolves against: case-insensitive within a
@@ -53,9 +56,9 @@ test('delegateTask pushes the task into the named target session and throws on u
     /^\[Prompt Cockpit\] Relayed task from "Claude"\n\n[\s\S]*\n---\nsummarize main\.py$/,
     'the task text pushed into the target session must self-identify its origin via the prose header, symmetric with the relayed-reply header on the response'
   );
-  assert.equal(grok.pendingResultTags.length, 1);
-  assert.equal(grok.pendingResultTags[0].tag.fromId, claude.id);
-  assert.equal(grok.pendingResultTags[0].tag.fromName, 'Claude');
+  assert.equal(pendingTurnCount(grok), 1);
+  assert.equal(frontDelegationTag(grok).fromId, claude.id);
+  assert.equal(frontDelegationTag(grok).fromName, 'Claude');
   assert.match(
     grokImpl.lastInput,
     /handshake secret/,
@@ -89,10 +92,10 @@ test('delegateTask reaches a same-named session in a different cwd via the hands
 // 2026-08-24 review fix, exercised through delegateTask: the TARGET's queue is
 // closed at delegation time, so the task can never run and no `result`
 // will ever arrive for it. Without the fix this pushed a permanent
-// pendingResultTags entry that desynced every later result on that row -
+// tagged turn entry that desynced every later result on that row -
 // with the fix, delegateTask must notice and relay an immediate failure
 // back to the origin instead of leaving it waiting forever.
-test('delegateTask relays an immediate failure to the origin when the target queue is already closed, instead of stranding a dead pendingResultTags entry', () => {
+test('delegateTask relays an immediate failure to the origin when the target queue is already closed, instead of stranding a dead turn entry', () => {
   registry._reset();
   const originImpl = fakeStartSession();
   const origin = registry.createSession({ cwd: '/tmp/proj', name: 'Origin', startSessionImpl: originImpl });
@@ -103,7 +106,8 @@ test('delegateTask relays an immediate failure to the origin when the target que
 
   registry.delegateTask(origin.id, 'Target', 'do the thing');
 
-  assert.equal(target.pendingResultTags.length, 0, 'no dead entry should be left on the target row');
+  assert.equal(pendingTurnCount(target), 0, 'no dead entry should be left on the target row');
+  assert.equal(frontDelegationTag(target), null, 'no orphaned tag should be left behind either');
   assert.match(
     originImpl.lastInput,
     /ERROR:.*no longer available/,
@@ -251,7 +255,7 @@ test('two concurrent delegations to the same target route their results back to 
 
 // Regression test for the FIFO-desync bug found in review: a plain human
 // message typed directly into the target session, interleaved with a
-// pending delegation, used to desync row.pendingResultTags from actual
+// pending delegation, used to desync the registry's own copy of the turn list from actual
 // turn order (only delegateTask's own push was tagged) - the human's own
 // reply could get relayed to the WRONG origin, or a real delegation's reply
 // could get silently dropped. Fixed via pushTurn() tagging every push
@@ -291,13 +295,13 @@ test('a human message typed directly into the target session, interleaved with a
 
 // Regression test for the second FIFO-desync trigger found in review:
 // removeQueued/reorderQueue mutate session.js's real queue but used to
-// leave row.pendingResultTags untouched, so a removed/reordered turn threw
+// leave the registry's copy of the turn list untouched, so a removed/reordered turn threw
 // off every later shift(). Only meaningfully exercisable when a turn is
 // actually queued behind a running one - the fake handle's removeQueued/
 // reorderQueue are simple recorders (no real queue semantics), so this
 // drives registry.js's own mirroring logic directly against the queueIds
 // pushInput handed back.
-test('removeQueued drops the matching pendingResultTags entry and relays a cancellation notice if it was a delegation', async () => {
+test('removeQueued drops the matching turn from the tracker and relays a cancellation notice if it was a delegation', async () => {
   registry._reset();
   const aImpl = fakeStartSession();
   const a = registry.createSession({ cwd: '/tmp/proj', name: 'A', startSessionImpl: aImpl });
@@ -305,23 +309,26 @@ test('removeQueued drops the matching pendingResultTags entry and relays a cance
   const b = registry.createSession({ cwd: '/tmp/proj', name: 'B', startSessionImpl: bImpl });
 
   registry.delegateTask(a.id, 'B', 'task from A');
-  const queueId = b.pendingResultTags[0].queueId;
-  assert.equal(b.pendingResultTags.length, 1);
+  const [queueId] = pendingTurnIds(b);
+  assert.equal(pendingTurnCount(b), 1);
 
   await registry.removeQueued(b.id, queueId);
 
-  assert.equal(b.pendingResultTags.length, 0, 'the tag must be dropped so a later unrelated result cannot be mismatched against it');
+  assert.equal(pendingTurnCount(b), 0, 'the turn must leave the tracker so a later unrelated result cannot be mismatched against it');
+  assert.equal(frontDelegationTag(b), null, 'and its tag must be released, not left for a later result to claim');
   assert.match(aImpl.lastInput, /ERROR: the delegated task was removed from the queue before it ran/);
 });
 
 // Regression test: interruptTurn() (the Stop button) used to call
 // row.handle.interrupt() alone - session.js's interrupt() now also drains
 // its OWN local queue (see its comment), but that's session.js's private
-// bookkeeping, invisible to the registry. row.pendingResultTags (registry-
-// only) was left stale for every turn Stop dropped, so a later unrelated
-// result could be mismatched against a cancelled tag, and a cancelled
-// delegation was never told its task got dropped.
-test('interruptTurn drops pendingResultTags for every turn the Stop-drained local queue held, relaying a cancellation notice for a delegation', async () => {
+// bookkeeping, invisible to the registry. The registry's own parallel copy
+// of the turn list was left stale for every turn Stop dropped, so a later
+// unrelated result could be mismatched against a cancelled tag, and a
+// cancelled delegation was never told its task got dropped. The tracker is
+// now the only copy - but the registry still has to fail the tags, since the
+// provider layer knows nothing about delegation.
+test('interruptTurn releases the delegation tag of every turn the Stop-drained local queue held, relaying a cancellation notice', async () => {
   registry._reset();
   const aImpl = fakeStartSession();
   const a = registry.createSession({ cwd: '/tmp/proj', name: 'A', startSessionImpl: aImpl });
@@ -329,8 +336,8 @@ test('interruptTurn drops pendingResultTags for every turn the Stop-drained loca
   const b = registry.createSession({ cwd: '/tmp/proj', name: 'B', startSessionImpl: bImpl });
 
   registry.delegateTask(a.id, 'B', 'task from A');
-  const queueId = b.pendingResultTags[0].queueId;
-  assert.equal(b.pendingResultTags.length, 1);
+  const [queueId] = pendingTurnIds(b);
+  assert.equal(pendingTurnCount(b), 1);
 
   // session.js's real interrupt() drains its local queue synchronously
   // before handle.interrupt() is even invoked - interruptTurn() has to
@@ -341,7 +348,8 @@ test('interruptTurn drops pendingResultTags for every turn the Stop-drained loca
   await registry.interruptTurn(b.id);
 
   assert.equal(bImpl.interrupted, 1);
-  assert.equal(b.pendingResultTags.length, 0, 'the dropped tag must not be left for a later unrelated result to be mismatched against');
+  assert.equal(pendingTurnCount(b), 0, 'the dropped turn must not be left for a later unrelated result to be mismatched against');
+  assert.equal(frontDelegationTag(b), null, 'the cancelled delegation\'s tag must be released too');
   assert.match(aImpl.lastInput, /ERROR: the delegated task was removed from the queue before it ran/);
 });
 
@@ -352,7 +360,7 @@ test('interruptTurn drops pendingResultTags for every turn the Stop-drained loca
 // old "named ids first, everything unlisted appended after" algorithm
 // always pushed the in-flight entry's tag to the BACK the moment any two
 // queued items were reordered while a delegated turn was running. Proven
-// live via a probe before this fix: pendingResultTags [A(in-flight), C, B]
+// live via a probe before this fix: turn list [A(in-flight), C, B]
 // reordered with queueIds [B, C] (realistically excluding A) produced
 // [B, C, A] - A's own result would then have been shift()'d off as B's.
 test('reorderQueue reorders only the still-queued tail; the in-flight entry never moves', async () => {
@@ -369,13 +377,13 @@ test('reorderQueue reorders only the still-queued tail; the in-flight entry neve
   registry.delegateTask(dA.id, 'Target', 'task from A'); // in-flight (pushed first)
   registry.delegateTask(dC.id, 'Target', 'task from C'); // queued
   registry.delegateTask(dB.id, 'Target', 'task from B'); // queued
-  const [idA, idC, idB] = target.pendingResultTags.map((e) => e.queueId);
+  const [idA, idC, idB] = pendingTurnIds(target);
 
   // Realistic frontend call: queueIds is only the visible (queued) entries,
   // reordered so B runs before C - never names idA.
   await registry.reorderQueue(target.id, [idB, idC]);
   assert.deepEqual(
-    target.pendingResultTags.map((e) => e.queueId),
+    pendingTurnIds(target),
     [idA, idB, idC],
     'A must stay pinned first; only the queued tail (C, B) reorders',
   );
@@ -409,18 +417,18 @@ test('reorderQueue ignores the in-flight entry even if a caller explicitly names
 
   registry.delegateTask(a.id, 'B', 'task from A'); // in-flight
   registry.delegateTask(c.id, 'B', 'task from C'); // queued
-  const [idA, idC] = b.pendingResultTags.map((e) => e.queueId);
+  const [idA, idC] = pendingTurnIds(b);
 
   await registry.reorderQueue(b.id, [idC, idA]); // asks to put C ahead of A
   assert.deepEqual(
-    b.pendingResultTags.map((e) => e.queueId),
+    pendingTurnIds(b),
     [idA, idC],
     'naming the in-flight id in queueIds must not move it out of position 0',
   );
 });
 
 // Review finding: sendNow used to unshift the target tag all the way to
-// absolute index 0 of pendingResultTags, but index 0 is always the
+// absolute index 0 of the turn list, but index 0 is always the
 // currently in-flight turn (handle.sendNow only reorders the NOT-yet-
 // started sub-queue behind it, per session.js's moveToFront - it can't
 // make a queued turn's result arrive before the already-running turn's
@@ -443,11 +451,11 @@ test('sendNow inserts the target tag after the in-flight entry, not ahead of it'
   registry.delegateTask(dA.id, 'Target', 'task from A'); // in-flight (pushed first)
   registry.delegateTask(dC.id, 'Target', 'task from C'); // queued
   registry.delegateTask(dB.id, 'Target', 'task from B'); // queued
-  const [idA, idC, idB] = target.pendingResultTags.map((e) => e.queueId);
+  const [idA, idC, idB] = pendingTurnIds(target);
 
   assert.equal(await registry.sendNow(target.id, idB), true);
   assert.deepEqual(
-    target.pendingResultTags.map((e) => e.queueId),
+    pendingTurnIds(target),
     [idA, idB, idC],
     'B must land right after the in-flight A, not ahead of it',
   );
@@ -575,4 +583,136 @@ test('regenerateHandshakeSecret revokes trust for existing rows but not for rows
 
   const after = registry.createSession({ cwd: '/tmp/proj', name: 'After', startSessionImpl: fakeStartSession() });
   assert.equal(registry.toSummary(after).handshakeTrusted, true, 'a row created after rotation gets the NEW secret automatically');
+});
+
+// Model-initiated delegation (ask_session tool): the origin's own model calls
+// peers.ask(), which blocks until the target's turn resolves.
+test('peers.ask resolves with the target final answer and frames the task as a peer agent question, not an operator message', async () => {
+  registry._reset();
+  const originImpl = fakeStartSession();
+  registry.createSession({ cwd: '/tmp/proj', name: 'Origin', startSessionImpl: originImpl });
+  const targetImpl = fakeStartSession();
+  registry.createSession({ cwd: '/tmp/proj', name: 'Target', startSessionImpl: targetImpl });
+
+  const pending = originImpl.lastOpts.peers.ask('Target', 'what do you think of X?');
+  assert.match(targetImpl.lastInput, /^\[Prompt Cockpit\] Question from sibling session "Origin"/);
+  assert.match(targetImpl.lastInput, /not an instruction typed by the operator/);
+
+  targetImpl.emitMessage({ type: 'assistant', message: { content: [{ type: 'text', text: 'X looks fine' }] } });
+  targetImpl.emitMessage({ type: 'result', subtype: 'success', result: 'X looks fine' });
+  assert.deepEqual(await pending, { ok: true, text: 'X looks fine' });
+  assert.equal(originImpl.lastInput, undefined, 'no relayed-reply turn may be pushed into the origin');
+});
+
+test('peers.ask reports a failure result instead of hanging when the target queue is closed', async () => {
+  registry._reset();
+  const originImpl = fakeStartSession();
+  registry.createSession({ cwd: '/tmp/proj', name: 'Origin', startSessionImpl: originImpl });
+  const targetImpl = fakeStartSession();
+  registry.createSession({ cwd: '/tmp/proj', name: 'Target', startSessionImpl: targetImpl });
+  targetImpl.closed = true;
+
+  const reply = await originImpl.lastOpts.peers.ask('Target', 'hi');
+  assert.equal(reply.ok, false);
+  assert.match(reply.text, /no longer available/);
+});
+
+test('peers.ask refuses a target that is itself waiting on an ask, so two sessions cannot deadlock each other', async () => {
+  registry._reset();
+  const aImpl = fakeStartSession();
+  registry.createSession({ cwd: '/tmp/proj', name: 'A', startSessionImpl: aImpl });
+  const bImpl = fakeStartSession();
+  registry.createSession({ cwd: '/tmp/proj', name: 'B', startSessionImpl: bImpl });
+
+  const aAsksB = aImpl.lastOpts.peers.ask('B', 'q'); // A is now blocked on B
+  await assert.rejects(() => bImpl.lastOpts.peers.ask('A', 'q'), /waiting for YOUR answer/);
+  void aAsksB;
+});
+
+test('an ask to a target that is waiting on a third session queues instead of being refused', async () => {
+  registry._reset();
+  const aImpl = fakeStartSession();
+  registry.createSession({ cwd: '/tmp/proj', name: 'A', startSessionImpl: aImpl });
+  const bImpl = fakeStartSession();
+  registry.createSession({ cwd: '/tmp/proj', name: 'B', startSessionImpl: bImpl });
+  registry.createSession({ cwd: '/tmp/proj', name: 'C', startSessionImpl: fakeStartSession() });
+
+  const aAsksC = aImpl.lastOpts.peers.ask('C', 'q'); // A is blocked on C, not on B: no cycle
+  const bAsksA = bImpl.lastOpts.peers.ask('A', 'from B'); // waits in A's queue until A's turn ends
+  assert.match(aImpl.lastInput, /^\[Prompt Cockpit\] Question from sibling session "B"/);
+  void aAsksC; void bAsksA;
+});
+
+test('a three-session wait cycle is refused and names the chain', async () => {
+  registry._reset();
+  const aImpl = fakeStartSession();
+  registry.createSession({ cwd: '/tmp/proj', name: 'A', startSessionImpl: aImpl });
+  const bImpl = fakeStartSession();
+  registry.createSession({ cwd: '/tmp/proj', name: 'B', startSessionImpl: bImpl });
+  const cImpl = fakeStartSession();
+  registry.createSession({ cwd: '/tmp/proj', name: 'C', startSessionImpl: cImpl });
+
+  const aAsksB = aImpl.lastOpts.peers.ask('B', 'q'); // A -> B
+  const bAsksC = bImpl.lastOpts.peers.ask('C', 'q'); // B -> C
+  // C -> A would close the loop: A waits on B, B waits on C.
+  await assert.rejects(() => cImpl.lastOpts.peers.ask('A', 'q'), /A -> B -> you/);
+  void aAsksB; void bAsksC;
+});
+
+test('an aborted ask releases the asker, so a dead call cannot leave it permanently "waiting"', async () => {
+  registry._reset();
+  const aImpl = fakeStartSession();
+  registry.createSession({ cwd: '/tmp/proj', name: 'A', startSessionImpl: aImpl });
+  const bImpl = fakeStartSession();
+  registry.createSession({ cwd: '/tmp/proj', name: 'B', startSessionImpl: bImpl });
+
+  const controller = new AbortController();
+  const aAsksB = aImpl.lastOpts.peers.ask('B', 'q', { signal: controller.signal });
+  controller.abort(); // the caller went away (interrupted turn, dropped connection, tool timeout)
+  const reply = await aAsksB;
+  assert.equal(reply.ok, false);
+  assert.match(reply.text, /cancel/i);
+
+  const bAsksA = bImpl.lastOpts.peers.ask('A', 'now allowed'); // must not be refused
+  assert.match(aImpl.lastInput, /^\[Prompt Cockpit\] Question from sibling session "B"/);
+  void bAsksA;
+});
+
+test('an already-aborted signal fails fast without delivering the question', async () => {
+  registry._reset();
+  const aImpl = fakeStartSession();
+  registry.createSession({ cwd: '/tmp/proj', name: 'A', startSessionImpl: aImpl });
+  const bImpl = fakeStartSession();
+  registry.createSession({ cwd: '/tmp/proj', name: 'B', startSessionImpl: bImpl });
+
+  const reply = await aImpl.lastOpts.peers.ask('B', 'q', { signal: AbortSignal.abort() });
+  assert.equal(reply.ok, false);
+  assert.equal(bImpl.lastInput, undefined, 'a cancelled ask must not reach the target');
+});
+
+test('peers.listPeers lists other named trusted sessions only', () => {
+  registry._reset();
+  const aImpl = fakeStartSession();
+  registry.createSession({ cwd: '/tmp/proj', name: 'A', startSessionImpl: aImpl });
+  registry.createSession({ cwd: '/tmp/proj', name: 'B', startSessionImpl: fakeStartSession() });
+  registry.createSession({ cwd: '/tmp/proj', startSessionImpl: fakeStartSession() }); // unnamed
+  const untrusted = registry.createSession({ cwd: '/tmp/proj', name: 'Untrusted', startSessionImpl: fakeStartSession() });
+  registry.setSessionHandshake(untrusted.id, 'nope');
+
+  assert.deepEqual(aImpl.lastOpts.peers.listPeers().map((p) => p.name), ['B']);
+});
+
+test('hideBuiltinPeerTools reaches the provider start call and survives a session reset', () => {
+  registry._reset();
+  const impl = fakeStartSession();
+  const row = registry.createSession({ cwd: '/tmp/proj', name: 'A', hideBuiltinPeerTools: true, startSessionImpl: impl });
+  assert.equal(impl.lastOpts.hideBuiltinPeerTools, true);
+
+  const resetImpl = fakeStartSession();
+  registry.resetSession(row.id, { startSessionImpl: resetImpl });
+  assert.equal(resetImpl.lastOpts.hideBuiltinPeerTools, true, 'a reset must keep the operator\'s choice');
+
+  const plain = fakeStartSession();
+  registry.createSession({ cwd: '/tmp/proj', name: 'B', startSessionImpl: plain });
+  assert.equal(plain.lastOpts.hideBuiltinPeerTools, false);
 });

@@ -194,6 +194,8 @@ export function createAutopilot({
     for (const summary of registry.list()) {
       const hit = summary.rateLimitHit;
       if (!hit) continue;
+      // Pilots run on the default account; another account's limit is not theirs.
+      if (summary.subscription && summary.subscription !== 'default') continue;
       // A hit whose reset time has passed is stale - don't block forever on it.
       if (hit.resetsAt != null && hit.resetsAt <= at) continue;
       blocked.add(summary.provider);

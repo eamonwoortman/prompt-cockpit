@@ -4,26 +4,43 @@
 // create a circular import, since server.js is what wires the route modules
 // together).
 
-// `maxBytes` (optional) caps the body: an oversized request is drained rather
-// than buffered, then rejected with ERR_BODY_TOO_LARGE so the caller can still
-// answer on the same connection.
+// 1 MB is generous for this app's actual bodies (session config, chat
+// text, file paths) - it exists to stop a runaway or malicious client
+// from streaming an unbounded request into memory, not to constrain
+// real usage. Exported so server.js's WebSocketServer can cap
+// `maxPayload` at the same limit instead of leaving ws unbounded.
+export const MAX_BODY_BYTES = 1024 * 1024;
+
+export class BodyTooLargeError extends Error {
+  constructor(message) {
+    super(message);
+    this.code = 'ERR_BODY_TOO_LARGE';
+  }
+}
+
+// A caller-supplied `maxBytes` (a route expecting larger bodies) drains an
+// oversized request rather than destroying it, so the caller can still answer
+// on the same connection; the default cap destroys the request.
 export async function readJsonBody(req, { maxBytes } = {}) {
+  const limit = maxBytes ?? MAX_BODY_BYTES;
   const chunks = [];
-  let size = 0;
+  let total = 0;
   let tooLarge = false;
   for await (const chunk of req) {
     if (tooLarge) continue;
-    size += chunk.length;
-    if (maxBytes != null && size > maxBytes) {
+    total += chunk.length;
+    if (total > limit) {
+      if (maxBytes == null) {
+        req.destroy();
+        throw new BodyTooLargeError('request body exceeds 1MB limit');
+      }
       tooLarge = true;
       chunks.length = 0;
       continue;
     }
     chunks.push(chunk);
   }
-  if (tooLarge) {
-    throw Object.assign(new Error(`request body too large (max ${maxBytes} bytes)`), { code: 'ERR_BODY_TOO_LARGE' });
-  }
+  if (tooLarge) throw new BodyTooLargeError(`request body too large (max ${maxBytes} bytes)`);
   if (chunks.length === 0) return {};
   try {
     const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));

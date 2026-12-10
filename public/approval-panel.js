@@ -1,11 +1,8 @@
 import { renderQuestionStepper, createStepperState } from './question-stepper.js';
 
-// Approval banner (plain tool-call allow/deny, ExitPlanMode's plan review,
-// and AskUserQuestion's pill-form) - the one gate every tool call routes
-// through (session.js's canUseTool). Owns the queue/pending-request state
-// that used to be scattered module-level `let`s in app.js; nothing outside
-// this module reads them (confirmed - see the 2026-08-26 review's app.js
-// finding on this chunk having outgrown "wiring").
+// Approval UI for plain tool calls, Git pushes, ExitPlanMode review, and
+// AskUserQuestion. Owns all queue/pending-request state; nothing outside
+// this module should read it directly.
 export function initApprovalPanel({
   approvalBanner,
   approvalPlain,
@@ -20,6 +17,11 @@ export function initApprovalPanel({
   planNoteText,
   questionForm,
   approvalQueueCountEl,
+  gitPushModal,
+  gitPushCommandEl,
+  gitPushErrorEl,
+  gitPushAllowBtn,
+  gitPushBlockBtn,
   detailPane,
   tabChrome,
   postDecision, // async ({ requestId, decision, updatedInput, alwaysAllow, message }) => void
@@ -28,6 +30,7 @@ export function initApprovalPanel({
 }) {
   let pendingApprovalRequestId = null;
   let pendingApprovalToolName = null; // gates planReviewControls/rejectBtn's label - only ExitPlanMode gets the plan-review treatment
+  let pendingApprovalKind = null;
   const approvalQueue = [];
   const drafts = new Map(); // requestId -> stepper state, survives a re-render of the same request
   let stepper = null;
@@ -38,6 +41,7 @@ export function initApprovalPanel({
       stepper = null;
     }
     approvalBanner.hidden = true;
+    if (gitPushModal?.open) gitPushModal.close();
     questionForm.hidden = true;
     questionForm.innerHTML = '';
     questionForm.onsubmit = null;
@@ -45,6 +49,7 @@ export function initApprovalPanel({
     planReviewControls.hidden = true;
     pendingApprovalRequestId = null;
     pendingApprovalToolName = null;
+    pendingApprovalKind = null;
   }
 
   function updateApprovalQueueCount() {
@@ -62,21 +67,36 @@ export function initApprovalPanel({
     if (!request || !request.requestId) return;
     if (approvalQueue.some((r) => r.requestId === request.requestId)) return;
     approvalQueue.push(request);
+    tabChrome.setPendingApproval(true);
     if (approvalQueue.length === 1) renderBanner(request);
     else updateApprovalQueueCount();
   }
 
   function renderBanner(request) {
     pendingApprovalRequestId = request.requestId;
+    pendingApprovalKind = request.approvalKind || null;
 
-    // Belt-and-suspenders re-measure right before the banner actually needs
-    // the offset to be right, instead of only trusting whatever earlier
-    // lifecycle event (session connect, resize, drag) last computed it. The
-    // connect()-time call this used to rely on exclusively measures
-    // #detailPane while #streamWrap may still be display:none mid-setup
-    // (see detail-pane.js's syncOffset comment) - that's now patched at the
-    // one call site we found, but a banner is worth getting right every time
-    // it appears, not just when every upstream timing assumption holds.
+    if (pendingApprovalKind === 'git-push' && gitPushModal) {
+      approvalBanner.hidden = true;
+      questionForm.hidden = true;
+      const lines = [request.input?.command || 'git push'];
+      if (request.input?.cwd) lines.push(`folder: ${request.input.cwd}`);
+      if (gitPushCommandEl) gitPushCommandEl.textContent = lines.join('\n');
+      if (gitPushErrorEl) {
+        gitPushErrorEl.hidden = true;
+        gitPushErrorEl.textContent = '';
+      }
+      if (!gitPushModal.open) gitPushModal.showModal();
+      tabChrome.setNeedsAttention(true);
+      updateApprovalQueueCount();
+      gitPushBlockBtn?.focus();
+      return;
+    }
+    if (gitPushModal?.open) gitPushModal.close();
+
+    // Re-measure right before the banner needs the offset, rather than
+    // trusting an earlier lifecycle event (connect/resize/drag): #streamWrap
+    // may still be display:none when those fire, so its offset can be stale.
     detailPane.syncOffset();
 
     if (request.toolName === 'AskUserQuestion' && Array.isArray(request.input?.questions)) {
@@ -109,7 +129,7 @@ export function initApprovalPanel({
 
     approvalDetail.textContent = isPlan && request.input?.plan
       ? request.input.plan
-      : JSON.stringify(request.input, null, 2);
+      : formatApprovalDetail(request);
     approvalDetail.classList.toggle('plan-detail', isPlan);
 
     // Plan review - preview + comment/revise, only for
@@ -126,13 +146,8 @@ export function initApprovalPanel({
     updateApprovalQueueCount();
   }
 
-  // Builds the AskUserQuestion form: one block per question (pill-style
-  // options, single-select or multi-select per `q.multiSelect`, plus a free-
-  // text "Other" fallback per the tool's own description - "Users will
-  // always be able to select 'Other' to provide custom text input"), and one
-  // Submit for the whole set. `answers` must be keyed by the *exact* question
-  // text (confirmed against the tool's own schema/checkPermissions handler -
-  // see the investigation that found this) - not an index, not the header.
+  // A live superagent worker's AskUserQuestion: one question at a time
+  // (question-stepper.js), with its draft kept per request across re-renders.
   function renderLiveStepper(request) {
     if (stepper) stepper.destroy();
     questionForm.innerHTML = '';
@@ -148,6 +163,11 @@ export function initApprovalPanel({
     });
   }
 
+  // Builds the AskUserQuestion form: one block per question (pill options,
+  // single/multi-select per `q.multiSelect`, plus a free-text "Other"
+  // fallback), and one Submit for the whole set. Default keys answers by
+  // question text; `question-ids` keys them by question id and wraps each
+  // value in an `answers` array.
   function renderQuestionForm(request) {
     if (stepper) {
       stepper.destroy();
@@ -155,6 +175,7 @@ export function initApprovalPanel({
     }
     questionForm.innerHTML = '';
     const questions = request.input.questions || [];
+    const keyedById = request.answerFormat === 'question-ids';
     const state = new Map(); // question text -> { selected: Set<label>, otherEl }
 
     for (const q of questions) {
@@ -206,13 +227,14 @@ export function initApprovalPanel({
       block.append(optionsEl);
 
       const other = document.createElement('input');
-      other.type = 'text';
+      other.type = q.isSecret ? 'password' : 'text';
       other.className = 'q-other';
       other.placeholder = 'Other (type your own answer)…';
+      if (keyedById && !q.isOther) other.hidden = true;
       block.append(other);
 
       questionForm.append(block);
-      state.set(q.question, { selected, otherEl: other });
+      state.set(keyedById ? (q.id || q.question) : q.question, { selected, otherEl: other });
     }
 
     const actions = document.createElement('div');
@@ -226,12 +248,14 @@ export function initApprovalPanel({
     questionForm.onsubmit = (event) => {
       event.preventDefault();
       const answers = {};
-      for (const [questionText, { selected, otherEl }] of state) {
+      for (const [questionKey, { selected, otherEl }] of state) {
         const typed = otherEl.value.trim();
-        if (typed) answers[questionText] = typed;
-        else if (selected.size > 0) answers[questionText] = [...selected].join(', ');
+        const values = typed ? [typed] : [...selected];
+        if (keyedById) answers[questionKey] = { answers: values };
+        else if (typed) answers[questionKey] = typed;
+        else if (selected.size > 0) answers[questionKey] = values.join(', ');
       }
-      sendDecision('allow', { questions, answers });
+      sendDecision('allow', keyedById ? { answers } : { questions, answers });
     };
 
     const skipBtn = document.createElement('button');
@@ -245,40 +269,78 @@ export function initApprovalPanel({
     questionForm.append(actions);
   }
 
-  // One-off per action - the terminal's own "proceed? y/n", not a mode
-  // change. Every gated tool call routes here now (session.js's
-  // canUseTool), not just ExitPlanMode. `updatedInput` is what
-  // AskUserQuestion's answer actually rides back on (see
-  // renderQuestionForm) - every other caller omits it, same as before.
-  // `alwaysAllow` only ever comes from approveBtn's own click
-  // below - session.js strips it back off before handing the decision to the
-  // SDK, it's cockpit-only bookkeeping (remembers the tool name for the rest
-  // of this session, nothing persisted to disk). `message` is the plan
-  // review "request changes" reason below; server.js falls back to its own
-  // default when this is undefined, same as it always has for a plain deny.
+  // One-off per action, not a mode change. `updatedInput` carries
+  // AskUserQuestion's answers (see renderQuestionForm); other callers omit
+  // it. `alwaysAllow` is cockpit-only bookkeeping, stripped by session.js
+  // before the SDK sees it. `message` carries the plan review's "request
+  // changes" reason; server.js defaults it when omitted.
   async function sendDecision(decision, updatedInput, alwaysAllow, message) {
     if (!pendingApprovalRequestId) return;
     const requestId = pendingApprovalRequestId;
-    await postDecision({ requestId, decision, updatedInput, alwaysAllow, message });
-    resolved(requestId);
+    const isGitPush = pendingApprovalKind === 'git-push';
+    if (isGitPush) {
+      if (gitPushAllowBtn) gitPushAllowBtn.disabled = true;
+      if (gitPushBlockBtn) gitPushBlockBtn.disabled = true;
+    }
+    try {
+      const response = await postDecision({ requestId, decision, updatedInput, alwaysAllow, message });
+      if (isGitPush && response?.ok === false) {
+        const body = await response.json().catch(() => ({}));
+        throw new Error(body.error || `server returned ${response.status}`);
+      }
+    } catch (err) {
+      if (!isGitPush) throw err;
+      if (gitPushErrorEl) {
+        gitPushErrorEl.textContent = `Couldn't send your choice: ${err.message || err}`;
+        gitPushErrorEl.hidden = false;
+      }
+      return;
+    } finally {
+      if (isGitPush) {
+        if (gitPushAllowBtn) gitPushAllowBtn.disabled = false;
+        if (gitPushBlockBtn) gitPushBlockBtn.disabled = false;
+      }
+    }
+    remove(requestId);
+  }
+
+  function formatApprovalDetail(request) {
+    const input = request.input || {};
+    if (request.toolName === 'Bash' && input.command) {
+      const lines = [input.command];
+      if (input.cwd) lines.push(`cwd: ${input.cwd}`);
+      if (input.reason) lines.push(`reason: ${input.reason}`);
+      return lines.join('\n');
+    }
+    if (request.toolName === 'Edit' && Array.isArray(input.fileChanges)) {
+      const paths = input.fileChanges.map((change) => change?.path || change?.file_path).filter(Boolean);
+      return [paths.length ? paths.join('\n') : 'File changes requested', input.reason ? `reason: ${input.reason}` : ''].filter(Boolean).join('\n');
+    }
+    if (request.toolName === 'RequestPermissions' && Array.isArray(input.permissions)) {
+      const permissions = input.permissions.map((permission) => permission?.description || permission?.type || JSON.stringify(permission));
+      return [permissions.join('\n'), input.reason ? `reason: ${input.reason}` : ''].filter(Boolean).join('\n');
+    }
+    return JSON.stringify(input, null, 2);
   }
 
   // The request is gone (answered here, answered elsewhere, or cancelled):
   // drop it from the queue and, if it was the one on screen, clear the banner
   // and show the next. A no-op for an id already removed by a frame that
   // arrived before sendDecision's own await resolved.
-  function resolved(requestId) {
+  function remove(requestId) {
     drafts.delete(requestId);
-    const i = approvalQueue.findIndex((r) => r.requestId === requestId);
-    if (i < 0) return;
-    approvalQueue.splice(i, 1);
-    if (requestId === pendingApprovalRequestId) {
-      clearBanner();
-      if (approvalQueue.length) renderBanner(approvalQueue[0]);
-      else updateApprovalQueueCount();
-    } else {
+    const index = approvalQueue.findIndex((request) => String(request.requestId) === String(requestId));
+    if (index < 0) return;
+    const wasCurrent = String(pendingApprovalRequestId) === String(requestId);
+    approvalQueue.splice(index, 1);
+    tabChrome.setPendingApproval(approvalQueue.length > 0);
+    if (!wasCurrent) {
       updateApprovalQueueCount();
+      return;
     }
+    clearBanner();
+    if (approvalQueue.length) renderBanner(approvalQueue[0]);
+    else updateApprovalQueueCount();
   }
 
   approveBtn.addEventListener('click', () => {
@@ -305,6 +367,16 @@ export function initApprovalPanel({
     sendDecision('deny', undefined, false, feedback || undefined);
   });
 
+  gitPushAllowBtn?.addEventListener('click', () => sendDecision('allow'));
+  gitPushBlockBtn?.addEventListener('click', () => sendDecision('deny'));
+  gitPushModal?.addEventListener('cancel', (event) => {
+    event.preventDefault();
+    sendDecision('deny');
+  });
+  gitPushModal?.addEventListener('click', (event) => {
+    if (event.target === gitPushModal) sendDecision('deny');
+  });
+
   // Drop any in-banner request - attachClient replays the full pending
   // list. Called on every connect(), reconnect included: a second
   // overlapping prompt resolved while the socket was down would otherwise
@@ -312,9 +384,10 @@ export function initApprovalPanel({
   function reset() {
     approvalQueue.length = 0;
     drafts.clear();
+    tabChrome.setPendingApproval(false);
     clearBanner();
     updateApprovalQueueCount();
   }
 
-  return { enqueue, reset, resolved };
+  return { enqueue, remove, reset };
 }

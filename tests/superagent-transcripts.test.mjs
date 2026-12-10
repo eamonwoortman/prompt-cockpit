@@ -163,10 +163,12 @@ test('summarizeUsage reports an unpriced model as incomplete with tokens but no 
 });
 
 test('summarizeUsage keys a model priced through the anthropic. fallback by the bare id, so both spellings share one row', () => {
-  const s = summarizeUsage([row('m1', `anthropic.${OPUS}`, USAGE), row('m2', OPUS, USAGE), row('m3', 'anthropic.mystery-model', USAGE)], { truncated: false });
-  assert.deepEqual(Object.keys(s.byModel).sort(), ['anthropic.mystery-model', OPUS]);
-  assert.equal(s.byModel[OPUS].tokens, 76);
-  assert.ok(s.byModel[OPUS].costUsd > 0);
+  // pricing.json lists anthropic.claude-opus-5-5 itself; claude-fable-5-2 has no prefixed entry.
+  const FABLE = 'claude-fable-5-2';
+  const s = summarizeUsage([row('m1', `anthropic.${FABLE}`, USAGE), row('m2', FABLE, USAGE), row('m3', 'anthropic.mystery-model', USAGE)], { truncated: false });
+  assert.deepEqual(Object.keys(s.byModel).sort(), ['anthropic.mystery-model', FABLE]);
+  assert.equal(s.byModel[FABLE].tokens, 76);
+  assert.ok(s.byModel[FABLE].costUsd > 0);
   assert.deepEqual(s.unpricedModels, ['anthropic.mystery-model']);
 });
 

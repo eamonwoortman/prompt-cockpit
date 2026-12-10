@@ -725,6 +725,7 @@ export function createRunner({
           maxTurns: action.maxTurns ?? undefined,
           appendSystemPrompt: prompt.system,
           interceptEveryPermission: true,
+          noPeers: true,
           hooks: { PreCompact: [{ hooks: [preCompactHook(jobId, attemptId)] }] },
           ...(live.readOnly ? { tools: [...READ_ONLY_TOOLS], disallowedTools: ['mcp__*'] } : {}),
         },
@@ -835,7 +836,8 @@ export function createRunner({
     if (phaseKind === undefined) return null;
     if (!isLiveChat(row.id)) return { behavior: 'deny', message: denyMessageFor(phaseKind) };
     const job = store.get(bySession.get(row.id).jobId);
-    return AUTO_ALLOW_MODES.has(job?.workerPermissionMode) && request?.toolName !== 'AskUserQuestion' ? { behavior: 'allow', updatedInput: request.input } : null;
+    const needsUser = request?.toolName === 'AskUserQuestion' || request?.approvalKind === 'git-push';
+    return AUTO_ALLOW_MODES.has(job?.workerPermissionMode) && !needsUser ? { behavior: 'allow', updatedInput: request.input } : null;
   }
 
   async function handOver(jobId, attemptId) {

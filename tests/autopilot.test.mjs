@@ -53,7 +53,7 @@ function fakeRegistry() {
       return row;
     },
     get: (id) => rows.get(id),
-    list: () => [...rows.values()].map((r) => ({ id: r.id, provider: r.provider, rateLimitHit: r.rateLimitHit })),
+    list: () => [...rows.values()].map((r) => ({ id: r.id, provider: r.provider, subscription: r.subscription ?? null, rateLimitHit: r.rateLimitHit })),
     findByName: (cwd, name) => [...rows.values()].find((r) => r.cwd === cwd && r.name === name) || null,
     closeSession(id) {
       if (!rows.delete(id)) return false;
@@ -362,6 +362,21 @@ test('rate-limit back-off is keyed by provider - a Claude limit does not stop a 
     assert.deepEqual(h.registry.created.map((c) => c.provider), ['grok']);
     const skips = (await h.log.tail({})).filter((e) => e.event === 'skipped');
     assert.ok(skips.some((e) => /rate limit/i.test(e.reason)));
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('a limit on another Claude account does not stop a pilot, which runs on the default account', async () => {
+  const h = await harness();
+  try {
+    await h.store.createPilot(pilotInput());
+    h.registry.rows.set('other', {
+      id: 'other', provider: 'claude', subscription: 'gmail',
+      rateLimitHit: { resetsAt: h.now() + 60 * MIN, rateLimitType: 'five_hour' },
+    });
+    await h.supervisor.tick();
+    assert.equal(h.registry.created.length, 1);
   } finally {
     await h.cleanup();
   }
