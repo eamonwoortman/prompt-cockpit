@@ -40,6 +40,10 @@ export function initAutopilotPanel({
   // run strips every time a bare snapshot arrives.
   let lastHistory = null;
   let openMenu = null;
+  // A poll that lands while a more-actions menu is open must not rebuild the
+  // cards (that would close the menu under the user's hands); it is remembered
+  // here and rendered once the menu closes.
+  let renderDeferred = false;
   // Logs' own last-known cache, same reasoning as lastSnapshot above (the
   // best-effort-poll constraint): a failed or still-in-flight poll must
   // leave whatever entries are already on screen alone rather than wiping
@@ -118,6 +122,7 @@ export function initAutopilotPanel({
     menu.hidden = true;
     button.setAttribute('aria-expanded', 'false');
     if (restoreFocus) button.focus();
+    if (renderDeferred && open && tab === 'pilots' && lastSnapshot) renderPilots(lastSnapshot);
   }
 
   function buildMoreMenu(pilot, live, row) {
@@ -254,6 +259,7 @@ export function initAutopilotPanel({
 
   function renderPilotCard(pilot, runningById, at) {
     const card = el('div', 'ap-card');
+    card.dataset.pilotId = pilot.id;
     const live = runningById.get(pilot.id);
     const badge = stateBadge(pilot, live, at, SCHEDULE);
     if (live) card.classList.add(live.blocked ? 'needs-input' : 'running');
@@ -351,6 +357,10 @@ export function initAutopilotPanel({
   }
 
   function showRowError(row, err) {
+    // A deferred rebuild may have replaced the card this action started on.
+    if (!row.isConnected && row.dataset.pilotId) {
+      row = body.querySelector(`[data-pilot-id="${CSS.escape(row.dataset.pilotId)}"]`) || row;
+    }
     let box = row.querySelector('.autopilot-row-error');
     if (!box) {
       box = el('div', 'autopilot-row-error mcp-error');
@@ -361,8 +371,17 @@ export function initAutopilotPanel({
   }
 
   function renderPilots(snapshot) {
+    if (openMenu) {
+      renderDeferred = true;
+      return;
+    }
+    renderDeferred = false;
     const at = now();
-    closeMenu();
+    // A rebuild replaces every node, so remember which control had focus and
+    // give it back to its successor (controls carry data-focus-key for this).
+    const focusKey = body.contains(document.activeElement)
+      ? document.activeElement.dataset?.focusKey
+      : null;
     body.textContent = '';
     if (!snapshot.pilots.length) {
       const empty = el('div', 'ap-empty');
@@ -373,12 +392,24 @@ export function initAutopilotPanel({
       create.addEventListener('click', () => onCreate?.());
       empty.append(create);
       body.append(empty);
+      restoreFocusKey(focusKey);
       return;
     }
     const runningById = new Map(snapshot.running.map((r) => [r.pilotId, r]));
     const list = el('div', 'ap-list');
     for (const pilot of snapshot.pilots) list.append(renderPilotCard(pilot, runningById, at));
     body.append(list);
+    restoreFocusKey(focusKey);
+  }
+
+  function restoreFocusKey(focusKey) {
+    if (!focusKey) return;
+    for (const node of body.querySelectorAll('[data-focus-key]')) {
+      if (node.dataset.focusKey === focusKey) {
+        node.focus();
+        return;
+      }
+    }
   }
 
   async function renderLogs() {
