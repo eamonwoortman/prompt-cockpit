@@ -258,3 +258,54 @@ export function groupLogsByDay(entries, atMs) {
   }
   return groups;
 }
+
+// ---- Form helpers (permission-mode cards, schedule preview) ----
+
+export const PERMISSION_MODE_INFO = {
+  default: { label: 'default', text: 'Stops and waits for you on each permission prompt.' },
+  acceptEdits: { label: 'acceptEdits', text: 'Edits files without asking; other tools still ask.' },
+  plan: { label: 'plan', text: 'Plans only; does not change files.' },
+  dontAsk: { label: 'dontAsk', text: 'Never prompts: runs what your rules allow.' },
+  auto: { label: 'auto', text: 'Approves routine actions itself; asks for risky ones.' },
+  bypassPermissions: { label: 'bypassPermissions', text: 'Runs every tool without asking.' },
+};
+
+// `autoAllow` is AUTO_ALLOW_MODES (a Set), passed in so this file stays
+// import-free and the unattended mark can never drift from the real policy.
+export function modeCards(modes, autoAllow) {
+  return (modes || []).map((mode) => {
+    const info = PERMISSION_MODE_INFO[mode] || { label: mode, text: '' };
+    return { mode, label: info.label, text: info.text, unattended: Boolean(autoAllow?.has(mode)) };
+  });
+}
+
+export function upcomingRuns(pilotLike, atMs, count, { nextRunAt }) {
+  const times = [];
+  let t = nextRunAt(pilotLike, atMs);
+  while (t !== null && t !== undefined && times.length < count) {
+    if (times.length > 0 && t <= times[times.length - 1]) break;
+    times.push(t);
+    t = nextRunAt({ ...pilotLike, lastRunAt: t, consecutiveFailures: 0 }, t);
+  }
+  return times;
+}
+
+export function describeUpcoming(times, atMs) {
+  if (!times || times.length === 0) return 'No run in the next 8 days: the window never opens.';
+  const clock = (ms) => {
+    const d = new Date(ms);
+    return formatMinuteOfDay(d.getHours() * 60 + d.getMinutes());
+  };
+  const dayOf = (ms) => {
+    const key = dayKey(ms);
+    if (key === dayKey(atMs)) return 'today';
+    if (key === dayKey(atMs + DAY)) return 'tomorrow';
+    return WEEKDAY_LABELS[new Date(ms).getDay()];
+  };
+  const labels = times.map((t, i) => {
+    if (i === 0 && t - atMs <= MIN) return 'now';
+    if (i > 0 && dayKey(times[i - 1]) === dayKey(t)) return clock(t);
+    return `${dayOf(t)} ${clock(t)}`;
+  });
+  return `Next: ${labels[0]}${labels.length > 1 ? `, then ${labels.slice(1).join(', ')}` : ''}`;
+}
