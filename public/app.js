@@ -217,6 +217,14 @@ const autopilotPanel = initAutopilotPanel({
   onWidthChange: (width) => patchSettings({ autopilotPaneWidth: width }),
   onEdit: (pilot) => autopilotForm.openEdit(pilot),
   onCreate: () => autopilotForm.openCreate(),
+  onOpenRun: (open, label) => historyPane.open({
+    sessionId: open.providerSessionId,
+    cwd: open.cwd,
+    provider: open.provider,
+    label,
+    assistantLabel: providerCatalog.label(open.provider),
+  }),
+  providerLabel: (id) => providerCatalog.label(id),
 });
 
 const autopilotForm = initAutopilotForm({
