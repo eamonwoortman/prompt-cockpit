@@ -22,7 +22,7 @@ test('provider parsing defaults only when omitted and rejects an explicit unknow
 
 test('descriptors own launch, history, and capability metadata', () => {
   const ids = listProviders().map(({ id }) => id);
-  assert.deepEqual(ids, ['claude', 'grok', 'codex']);
+  assert.deepEqual(ids, ['claude', 'grok', 'codex', 'antigravity']);
 
   const claude = getProvider('claude');
   const grok = getProvider('grok');
@@ -82,6 +82,20 @@ test('descriptors own launch, history, and capability metadata', () => {
     accountLimits: true,
     effortOptions: claude.effortOptions,
     subscriptions: claude.listSubscriptions().subscriptions,
+  });
+
+  const antigravity = getProvider('antigravity');
+  assert.equal(typeof antigravity.startSession, 'function');
+  assert.equal(typeof antigravity.listResumableSessions, 'function');
+  assert.equal(typeof antigravity.fetchHistory, 'function');
+  assert.equal(antigravity.capabilities.conversationFork, false);
+  assert.equal(antigravity.capabilities.autoContinue, true);
+  assert.equal(antigravity.capabilities.projectPersistentApprovals, false);
+  assert.deepEqual(providerDetails('antigravity').launch, {
+    efforts: antigravity.efforts,
+    dynamicModels: true,
+    accountLimits: true,
+    effortOptions: antigravity.effortOptions,
   });
 });
 

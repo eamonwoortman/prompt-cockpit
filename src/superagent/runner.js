@@ -836,7 +836,7 @@ export function createRunner({
     if (phaseKind === undefined) return null;
     if (!isLiveChat(row.id)) return { behavior: 'deny', message: denyMessageFor(phaseKind) };
     const job = store.get(bySession.get(row.id).jobId);
-    const needsUser = request?.toolName === 'AskUserQuestion' || request?.approvalKind === 'git-push';
+    const needsUser = request?.toolName === 'AskUserQuestion' || request?.approvalKind === 'git-push' || request?.safetyCheck === true;
     return AUTO_ALLOW_MODES.has(job?.workerPermissionMode) && !needsUser ? { behavior: 'allow', updatedInput: request.input } : null;
   }
 

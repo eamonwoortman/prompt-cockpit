@@ -88,6 +88,8 @@ export function initSessionListPane({ panel, body, closeBtn, countBtn, headerEl,
     let sessions = [];
     try {
       const res = await fetch('/api/sessions');
+      // An error body (e.g. 401 before sign-in) has no length to show.
+      if (!res.ok) return sessions;
       sessions = await res.json();
     } catch {
       // Best-effort - a failed fetch just leaves the last-known count

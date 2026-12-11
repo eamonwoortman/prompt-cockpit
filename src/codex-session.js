@@ -7,8 +7,10 @@ import { randomUUID } from 'node:crypto';
 import { getCodexAppServerManager } from './codex-app-server.js';
 import { codexNotificationToMessages } from './codex-messages.js';
 import { createResultEpochTracker } from './result-epoch.js';
-import { commandHasGitPush, evaluateGitGuardCommand, guardDeniedMessage, shellCommandFromToolInput } from './git-commit-guard.js';
+import { evaluateGitGuardCommand, guardDeniedMessage, shellCommandFromToolInput } from './git-commit-guard.js';
 import { rootFolderGuard } from './root-folder-guard.js';
+import { commandDenial, commandConfirmation } from './command-rules.js';
+import { pullGuardDenial, blockedCommandMessage } from './git-pull-guard.js';
 
 function unsupported(name) {
   return async () => { throw new Error(`${name} is not supported on Codex sessions yet`); };
@@ -92,6 +94,7 @@ export function startCodexSession({
   permissionMode,
   turnIndexOffset = 0,
   onMessage,
+  onTerminalOutput,
   onStateChange,
   onError,
   onApprovalRequest,
@@ -158,6 +161,9 @@ export function startCodexSession({
     const buffered = [...outputBuffers];
     outputBuffers.clear();
     for (const [itemId, delta] of buffered) {
+      onTerminalOutput?.('item/commandExecution/outputDelta', {
+        itemId, delta, turnId: startedItemTurns.get(itemId) || activeTurnId,
+      });
       for (const message of codexNotificationToMessages('item/commandExecution/outputDelta', { itemId, delta }, threadId)) {
         resultEpoch.stamp(message);
         onMessage(message);
@@ -308,6 +314,10 @@ export function startCodexSession({
     if (!eventBelongsToHandle(params, threadId, ownedTurnIds, recentTurnIds, method)) return;
     if (method === 'item/commandExecution/outputDelta') { bufferOutput(params); return; }
     if (method === 'item/completed' || method === 'turn/completed') flushOutput();
+    if (method === 'turn/completed'
+      || (params.item?.type === 'commandExecution' && (method === 'item/started' || method === 'item/completed'))) {
+      onTerminalOutput?.(method, { ...params, turnId: params.turnId || activeTurnId });
+    }
     // thread/start and thread/resume expose the resolved model at the
     // response's top level, while a later safety reroute is a notification.
     // Keep the model current because token-usage notifications do not carry
@@ -416,8 +426,28 @@ export function startCodexSession({
           }
           return { handled: true, result: legacyApproval ? { decision: 'denied' } : { decision: 'decline' } };
         }
+        const pullDenial = await pullGuardDenial(command);
+        if (pullDenial) {
+          onMessage({ ...blockedCommandMessage(command, pullDenial), session_id: threadId });
+          const turnId = params.turnId || activeTurnId;
+          if (turnId) {
+            try { await manager.request('turn/steer', { threadId, expectedTurnId: turnId, input: [{ type: 'text', text: pullDenial }] }, { timeoutMs: 2000 }); } catch { /* Still deny if steering fails. */ }
+          }
+          return { handled: true, result: legacyApproval ? { decision: 'denied' } : { decision: 'decline' } };
+        }
+        const blocked = await commandDenial(command);
+        if (blocked) {
+          onMessage({ ...guardDeniedMessage(threadId, blocked), decision_reason: blocked });
+          const turnId = params.turnId || activeTurnId;
+          if (turnId) {
+            try { await manager.request('turn/steer', { threadId, expectedTurnId: turnId, input: [{ type: 'text', text: blocked }] }, { timeoutMs: 2000 }); } catch { /* Still deny if steering fails. */ }
+          }
+          return { handled: true, result: legacyApproval ? { decision: 'denied' } : { decision: 'decline' } };
+        }
         let gitPushApproved = false;
-        if (commandHasGitPush(command)) {
+        const confirmation = await commandConfirmation(command, typeof params.cwd === 'string' ? params.cwd : cwd);
+        if (confirmation) {
+          const { denial: _refusal, ...prompt } = confirmation;
           if (!onApprovalRequest) {
             return {
               handled: true,
@@ -429,14 +459,12 @@ export function startCodexSession({
             pendingApprovals.set(id, {
               resolve,
               kind: legacyApproval ? 'legacyDecision' : 'gitPush',
-              toolName: 'GitPush',
+              toolName: prompt.toolName,
             });
             onApprovalRequest({
               requestId: id,
               approvalKind: 'git-push',
-              toolName: 'GitPush',
-              displayName: 'Git push',
-              title: 'Review this Git push',
+              ...prompt,
               input: { command, cwd: typeof params.cwd === 'string' ? params.cwd : cwd },
             });
           });
@@ -632,6 +660,14 @@ export function startCodexSession({
       while (!closed && pending.length) {
         const entry = pending.shift();
         emitQueue();
+        // Echoed here, not in pushInput: a queued prompt joins the transcript
+        // (and takes a turn number) only once its turn starts.
+        turnCounter += 1;
+        onMessage({
+          type: 'user', session_id: threadId,
+          message: { role: 'user', content: entry.text }, turnIndex: turnCounter, queueId: entry.id,
+          _cockpitEpoch: entry.epoch, _cockpitQueueId: entry.id,
+        });
         try {
           await runTurn(entry);
         } catch (err) {
@@ -672,13 +708,7 @@ export function startCodexSession({
     if (closed) return null;
     const id = randomUUID();
     const meta = resultEpoch.push(id);
-    turnCounter += 1;
     pending.push({ id, text, epoch: meta.epoch });
-    onMessage({
-      type: 'user', session_id: threadId,
-      message: { role: 'user', content: text }, turnIndex: turnCounter, queueId: id,
-      _cockpitEpoch: meta.epoch, _cockpitQueueId: id,
-    });
     emitQueue();
     onStateChange('running');
     pump();

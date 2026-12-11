@@ -34,6 +34,7 @@ import { describeSessionError } from './session-error.js';
 import { appendChainLog } from './chain-log.js';
 import * as presence from './presence.js';
 import { getCockpitBaseUrl } from './cockpit-endpoint.js';
+import { createTerminalOutput } from './terminal-output.js';
 const sessions = new Map();
 
 // Auto-pilot's terminal-outcome classifier (src/autopilot.js). Rows leave
@@ -321,13 +322,14 @@ export function createSession({ cwd, resume, name, model, permissionMode, histor
     row.usageAcc.primeCumulativeUsageBaseline();
   }
   for (const message of tail) appendEvent(row.eventLog, message);
+  row.terminalOutput = createTerminalOutput();
   sessions.set(id, row);
 
   // A synchronous start failure must not leave a handle-less row behind,
   // and emits no removal event (the row never really existed).
   try {
     row.handle = startSessionImpl({
-        additionalDirectories,
+      additionalDirectories,
       hideBuiltinPeerTools: row.hideBuiltinPeerTools,
       cwd,
       subscription: row.subscription,
@@ -348,6 +350,7 @@ export function createSession({ cwd, resume, name, model, permissionMode, histor
       peers: peersFor(id),
       cockpitMcp: getCockpitBaseUrl() ? { url: `${getCockpitBaseUrl()}/mcp/${id}`, token: row.token } : undefined,
       onMessage: (msg) => handleMessage(id, msg),
+      onTerminalOutput: row.terminalOutput?.accept,
       onStateChange: (state) => setState(id, state),
       onError: (err) => handleError(id, err),
       onApprovalRequest: (request) => handleApprovalRequest(id, request),
@@ -365,6 +368,7 @@ export function createSession({ cwd, resume, name, model, permissionMode, histor
       onMcpAuthResolved: () => broadcastMcpAuth(id),
     });
   } catch (err) {
+    row.terminalOutput?.close();
     sessions.delete(id);
     throw err;
   }
@@ -491,6 +495,7 @@ export function closeSession(id) {
   // and skip the tag-claim/relay - stranding a delegation origin forever if
   // not failed explicitly here first.
   delegation.failPendingDelegations(row, 'the target session was closed before it replied');
+  row.terminalOutput?.close();
   row.handle.close();
   removeSession(id, 'closed');
   return true;
@@ -502,7 +507,10 @@ export function closeSession(id) {
 // listeners, legacy slots included), for the same reason - one registered by one test file would
 // otherwise keep firing for every other file's sessions.
 export function _reset() {
-  for (const row of sessions.values()) row.unsubscribeAccountLimits?.();
+  for (const row of sessions.values()) {
+    row.unsubscribeAccountLimits?.();
+    row.terminalOutput?.close();
+  }
   sessions.clear();
   removedRegistrations.clear();
   legacyRemoved = null;
@@ -694,12 +702,23 @@ export async function setPermissionMode(id, mode) {
 // session.js's interrupt() also drains the local input queue, but can't
 // notify a delegation origin (the provider layer knows nothing about
 // delegation) - so snapshot the about-to-be-dropped ids and fail their tags.
+// Resolves to the text of the discarded prompts, so the caller can recover it.
 export async function interruptTurn(id) {
-  return queryPassthrough(id, async (row) => {
-    const queuedIds = row.handle.listQueue().map((e) => e.id);
+  let dropped = [];
+  await queryPassthrough(id, async (row) => {
+    const queued = row.handle.listQueue();
+    dropped = recoverableTexts(row, queued);
     await row.handle.interrupt();
-    for (const queueId of queuedIds) failDroppedTurn(row, queueId);
+    for (const { id: queueId } of queued) failDroppedTurn(row, queueId);
   });
+  return dropped;
+}
+
+// Prompts the operator typed that are about to be discarded unsent. Delegated
+// ones are left out: their origin session is told instead. Call before the
+// tags are claimed.
+function recoverableTexts(row, queued) {
+  return queued.filter((e) => !row.handle.turns?.peekTag(e.id)).map((e) => e.text);
 }
 
 // Manual last-resort recovery for "pendingTurnsCount never reaches 0" -
@@ -709,9 +728,11 @@ export async function interruptTurn(id) {
 export async function forceIdle(id) {
   const row = sessions.get(id);
   if (!row) throw new Error(`unknown session: ${id}`);
+  const dropped = recoverableTexts(row, row.handle.listQueue());
   delegation.failPendingDelegations(row, 'session was manually unstuck (force-idle) before this delegation replied');
   row.handle.forceIdle();
   broadcastSummary(id);
+  return dropped;
 }
 
 // Same shape as setPermissionMode above, for the CLI's own /model - one
@@ -1071,6 +1092,7 @@ function setState(id, state) {
   // lookup empty and silently skip that cleanup.
   if (state === 'closed') {
     row.unsubscribeAccountLimits?.();
+    row.terminalOutput?.close();
     removeSession(id, 'closed');
   }
 }
@@ -1691,6 +1713,7 @@ function handleError(id, err) {
   broadcast(id, { type: 'cockpit:error', error: described.text });
   // The only reap for an errored row - setState deliberately skips 'error'
   // so this cleanup runs first against a still-live row.
+  row.terminalOutput?.close();
   removeSession(id, 'error');
 }
 

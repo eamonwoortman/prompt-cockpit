@@ -19,12 +19,18 @@ import { listCodexSessions, fetchCodexSessionHistory } from './codex-history.js'
 import { isCodexAvailable } from './codex-app-server.js';
 import { forkConversation, rewindFiles as rewindFilesSdk, resolveTurnUuid } from './rewind.js';
 import { resolveGrokPromptIndex } from './grok-rewind.js';
+import { isAntigravityAvailable } from './antigravity-cli.js';
+import { startAntigravitySession } from './antigravity-session.js';
+import { listAntigravitySessions, fetchAntigravitySessionHistory } from './antigravity-history.js';
+import { listAntigravityModels } from './antigravity-models.js';
+import { fetchAntigravityRateLimits, antigravityAccountUsageKey } from './antigravity-rate-limits.js';
 import path from 'node:path';
 import { safeListClaudeSubscriptions, resolveClaudeSubscription } from './claude-subscriptions.js';
 
 export const CLAUDE_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
 export const GROK_EFFORTS = ['low', 'medium', 'high', 'xhigh'];
 export const CODEX_EFFORTS = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
+export const ANTIGRAVITY_EFFORTS = ['low', 'medium', 'high', 'xhigh'];
 
 // Static launch-time catalogs - what the launcher's model/effort
 // dropdowns show before a session exists. Codex and Claude both discover
@@ -199,6 +205,37 @@ const PROVIDERS = Object.freeze({
       // only turn-scoped or session-scoped. codex-session.js's resolveApproval
       // only ever produces 'acceptForSession'; this capability stops the UI
       // from offering "always in this project" as if it would be honored.
+      projectPersistentApprovals: false,
+    }),
+  }),
+  antigravity: Object.freeze({
+    id: 'antigravity',
+    label: 'Antigravity',
+    isAvailable: isAntigravityAvailable,
+    startSession: startAntigravitySession,
+    listResumableSessions: listAntigravitySessions,
+    fetchHistory: (id, cwd) => fetchAntigravitySessionHistory(id, cwd),
+    efforts: ANTIGRAVITY_EFFORTS,
+    listModels: () => listAntigravityModels(),
+    accountLimits: fetchAntigravityRateLimits,
+    accountLimitsKey: antigravityAccountUsageKey,
+    effortOptions: [
+      { value: '', label: 'Default' },
+      { value: 'low', label: 'Low' },
+      { value: 'medium', label: 'Medium' },
+      { value: 'high', label: 'High' },
+      { value: 'xhigh', label: 'Extra high' },
+    ],
+    capabilities: Object.freeze({
+      fileRewind: false,
+      thinkingBudget: false,
+      effort: true,
+      autoContinue: true,
+      mcpToggle: true,
+      pluginToggleViaHandle: true,
+      pluginToggleViaFile: false,
+      conversationFork: false,
+      rewindIncludesSelectedTurn: false,
       projectPersistentApprovals: false,
     }),
   }),

@@ -6,17 +6,18 @@
 const DELEGATED_HEADER_RE = /^\[Prompt Cockpit\] Relayed (task|reply) from "([^"]*)"\n\n[\s\S]*?\n---\n([\s\S]*)$/;
 
 export function createDelegateView({ appendBlock, closeGroup }) {
-  // Delegated-reply bubbles awaiting a possible cockpit:delegate-full-trace
-  // marker - container -> Map<queueId, roleRowEl>. The marker always
-  // arrives after the bubble it belongs to (the turn echoes synchronously
-  // before the marker broadcasts), so there's no "marker beats bubble"
-  // race - only "marker never comes" (no extra content beyond the answer).
+  // Delegated-reply bubbles and cockpit:delegate-full-trace markers pair up
+  // by queueId, in either order: a reply queued behind a running turn is
+  // echoed only when taken, so its marker arrives first.
+  // container -> Map<queueId, bubble> and container -> Map<queueId, marker args>.
   const delegatedBubblesByContainer = new WeakMap();
+  const earlyTracesByContainer = new WeakMap();
 
   // Call once per fresh session view (stream-view.js's resetStreamView does
   // this) so stale bubble references from a previous session don't linger.
   function reset(container) {
     delegatedBubblesByContainer.set(container, new Map());
+    earlyTracesByContainer.set(container, new Map());
   }
 
   // `kind` distinguishes the two delegation directions so the caller can style
@@ -38,17 +39,23 @@ export function createDelegateView({ appendBlock, closeGroup }) {
     if (queueId == null) return;
     if (!delegatedBubblesByContainer.has(container)) delegatedBubblesByContainer.set(container, new Map());
     delegatedBubblesByContainer.get(container).set(queueId, wrap);
+    const early = earlyTracesByContainer.get(container)?.get(queueId);
+    if (!early) return;
+    earlyTracesByContainer.get(container).delete(queueId);
+    attachDelegatedTrace(container, queueId, ...early);
   }
 
   // cockpit:delegate-full-trace marker handler - adds a corner button to the
   // matching delegated-reply bubble that opens the full (narration-included)
-  // text in the detail pane. No bubble found is a silent no-op, not an
-  // error: the marker always arrives after its bubble, so a miss here just
-  // means the bubble's container was reset/replaced - the marker is stale.
+  // text in the detail pane. With no bubble yet, the marker waits for it.
   function attachDelegatedTrace(container, queueId, label, text, onShowDelegatedTrace) {
     const bubbles = delegatedBubblesByContainer.get(container);
     const wrap = bubbles?.get(queueId);
-    if (!wrap) return;
+    if (!wrap) {
+      if (!earlyTracesByContainer.has(container)) earlyTracesByContainer.set(container, new Map());
+      earlyTracesByContainer.get(container).set(queueId, [label, text, onShowDelegatedTrace]);
+      return;
+    }
     const roleRow = wrap.querySelector(':scope > .role');
     if (roleRow) {
       const btn = document.createElement('button');

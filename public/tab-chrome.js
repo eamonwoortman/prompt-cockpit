@@ -34,6 +34,7 @@ const IDLE_FAVICON = faviconDataUrl(IDLE_COLOR);
 export function initTabChrome({ faviconEl = document.getElementById('favicon'), defaultName = 'Prompt Cockpit' } = {}) {
   let autoName = defaultName;
   let userName = null; // set once the user renames the tab; auto-naming stops touching it from then on
+  let sshMarked = false;
   let needsAttention = false;
   let pendingApproval = false; // unlike needsAttention, only cleared when the request is actually resolved - not on focus
   let sessionState = 'idle';
@@ -41,7 +42,7 @@ export function initTabChrome({ faviconEl = document.getElementById('favicon'), 
   function render() {
     const name = userName || autoName;
     const emoji = pendingApproval ? PENDING_EMOJI : needsAttention ? ATTENTION_EMOJI : STATE_TO_EMOJI[sessionState] || '';
-    document.title = name;
+    document.title = sshMarked ? `${name} 📶` : name;
     faviconEl.href = emoji ? emojiFaviconUrl(emoji) : IDLE_FAVICON;
   }
 
@@ -63,6 +64,11 @@ export function initTabChrome({ faviconEl = document.getElementById('favicon'), 
     render();
   }
 
+  function setSshMarked(value) {
+    sshMarked = value;
+    render();
+  }
+
   function setNeedsAttention(value) {
     needsAttention = value;
     render();
@@ -80,5 +86,5 @@ export function initTabChrome({ faviconEl = document.getElementById('favicon'), 
 
   render();
 
-  return { setAutoName, rename, setState, setNeedsAttention, setPendingApproval, isUserNamed: () => userName !== null };
+  return { setAutoName, rename, setSshMarked, setState, setNeedsAttention, setPendingApproval, isUserNamed: () => userName !== null };
 }

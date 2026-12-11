@@ -25,6 +25,15 @@ export function formatSubscriptionLimits(rateLimits) {
   return parts;
 }
 
+export async function fetchSubscriptionLimits(provider, account, fetchImpl = fetch) {
+  const params = new URLSearchParams();
+  if (account.id) params.set('subscription', account.id);
+  const query = params.toString();
+  const res = await fetchImpl(`/api/providers/${encodeURIComponent(provider.id)}/limits${query ? `?${query}` : ''}`);
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return res.json();
+}
+
 export function initSubscriptionLimits({ selectEl, getProvider, optionValue = (provider, account) => account.id, optionLabel = (provider, account) => account.label, shouldRefresh = () => true, fetchImpl = (...args) => fetch(...args), setIntervalImpl = setInterval, clearIntervalImpl = clearInterval }) {
   const refreshMs = 60_000;
   const cached = new Map();
@@ -40,12 +49,7 @@ export function initSubscriptionLimits({ selectEl, getProvider, optionValue = (p
     const entry = { rateLimits: previous?.rateLimits || null, pending: null };
     entry.pending = (async () => {
       try {
-        const params = new URLSearchParams();
-        if (account.id) params.set('subscription', account.id);
-        const query = params.toString();
-        const res = await fetchImpl(`/api/providers/${encodeURIComponent(provider.id)}/limits${query ? `?${query}` : ''}`);
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const data = await res.json();
+        const data = await fetchSubscriptionLimits(provider, account, fetchImpl);
         entry.rateLimits = data.rateLimits;
       } catch { /* Keep the last known quota if a refresh fails. */ }
       return entry.rateLimits;

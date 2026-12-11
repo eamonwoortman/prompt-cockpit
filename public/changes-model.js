@@ -93,26 +93,53 @@ function pathFromDiffHeader(line) {
   return split ? split[1] : null;
 }
 
-// `git diff` text -> [{ path, added, removed, lines: [{ text, cls }] }].
+export function formatDiffSelection(path, source, lines) {
+  const excerpt = lines.map(({ text, cls, lineNo }) => {
+    if (lineNo == null) return text;
+    const side = cls === 'diff-del' ? 'old' : 'new';
+    const marker = cls === 'diff-del' ? '-' : cls === 'diff-add' ? '+' : ' ';
+    return `${side} ${lineNo} ${marker} ${text}`;
+  }).join('\n');
+  let fenceLength = 3;
+  for (const run of excerpt.matchAll(/~{3,}/g)) fenceLength = Math.max(fenceLength, run[0].length + 1);
+  const fence = '~'.repeat(fenceLength);
+  return `Diff excerpt for ${JSON.stringify(path)} (${source})\n${fence}\n${excerpt}\n${fence}`;
+}
+
+// `git diff` text -> per-file rows with old numbers for deletions and new numbers otherwise.
 // Inside a hunk every +/- line is content, even one that reads `--- x`.
 export function parseUnifiedDiff(text) {
   const files = [];
   let cur = null;
-  let inHunk = false;
+  let oldLine = null;
+  let newLine = null;
   for (const line of (text || '').split('\n')) {
     if (line.startsWith('diff --git ')) {
       const path = pathFromDiffHeader(line);
       cur = path == null ? null : { path, added: 0, removed: 0, lines: [] };
       if (cur) files.push(cur);
-      inHunk = false;
+      oldLine = newLine = null;
     }
     if (!cur) continue;
-    let cls = '';
-    if (line.startsWith('@@')) { cls = 'diff-hunk'; inHunk = true; }
-    else if (inHunk && line.startsWith('+')) { cls = 'diff-add'; cur.added++; }
-    else if (inHunk && line.startsWith('-')) { cls = 'diff-del'; cur.removed++; }
-    else if (!inHunk) cls = 'diff-meta';
-    cur.lines.push({ text: line, cls });
+    const hunk = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(line);
+    if (hunk) {
+      oldLine = Number(hunk[1]);
+      newLine = Number(hunk[2]);
+      cur.lines.push({ text: line, cls: 'diff-hunk' });
+    } else if (oldLine == null) {
+      cur.lines.push({ text: line, cls: 'diff-meta' });
+    } else if (line.startsWith('+')) {
+      cur.lines.push({ text: line.slice(1), cls: 'diff-add', lineNo: newLine++ });
+      cur.added++;
+    } else if (line.startsWith('-')) {
+      cur.lines.push({ text: line.slice(1), cls: 'diff-del', lineNo: oldLine++ });
+      cur.removed++;
+    } else if (line.startsWith(' ')) {
+      cur.lines.push({ text: line.slice(1), cls: 'diff-ctx', lineNo: newLine++ });
+      oldLine++;
+    } else if (line) {
+      cur.lines.push({ text: line, cls: 'diff-meta' });
+    }
   }
   return files;
 }

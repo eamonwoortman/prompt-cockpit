@@ -2,6 +2,56 @@
 
 All notable changes to this project are documented here.
 
+## [Unreleased]
+- Antigravity: auto-continue after a rate limit is now available
+
+## [0.4.0]
+- Antigravity: new fourth provider (`agy acp`), with resume and transcripts,
+  live model list, effort picker, plan quota, and MCP and plugin toggles. No
+  rewind, thinking budget, auto-continue or project-scoped always-allow
+- Terminal: a new view in the side pane shows each session's command output
+- Server console: press v to check for CLI and SDK updates; CLIs that are not
+  installed are left out, and the static update line at startup is gone
+- Settings: the gear button is available on the launcher screen
+- Command checks: the git add -A check is now off by default; saved choices
+  are kept
+- Effort: dropdowns with named levels only offer those the selected model
+  supports
+- Requires Node.js 22.15.0 or later
+- Dependencies: Claude Agent SDK 0.3.337
+
+## [0.3.4]
+- Command checks: Cockpit blocks or asks before risky shell commands (sed -i,
+  heredoc file writes, discarding git work, git add -A, kill by name, force
+  push, long sleeps, whole-drive find). Each has its own switch in Settings >
+  Server; all are on by default except the whole-drive find check
+- Git pull guard: git pull and git fetch without --no-recurse-submodules are
+  blocked, with a popup (on by default)
+- Claude: in auto mode, a call refused by a safety check is now put to you for
+  approval
+- Stop: queued prompts that are dropped come back to the compose box
+- Queued prompts appear in the transcript when their turn starts, not when sent
+- Plan usage: one compact row per account, with a Monday-to-Sunday chart of
+  this week's requests
+- Grok: a git push is still put to you after the commit guard has checked it
+- Settings: checkboxes on the Server tab are left-aligned, and each command
+  check has a ? explanation
+
+## [0.3.3]
+- Plan usage: new header button and Settings tab with 5-hour and weekly quota
+  per account, reset date and time with a countdown, and the Claude usage
+  report on demand
+- Diff: the Diff button opens the detail pane's Changes tab instead of a modal;
+  click or Shift-click line numbers and add the excerpt to the prompt
+- Stats: usage history is split into Activity and Cost by model views, with a
+  daily token chart by provider; account limits moved to Plan usage
+- Settings: font, text scale, reading size and line spacing options
+- Tab title: sessions can be marked as via SSH in the rename dialog
+- Reset and Close session no longer add a browser confirm popup after the
+  second click
+- Compose: pasting text that contains @ no longer opens the file picker
+- Dependencies: Claude Agent SDK 0.3.335
+
 ## [0.3.2]
 - Root folder guard: Claude, Codex and Grok sessions can no longer create a
   folder at the root of a Windows drive; the denial reason goes back to the

@@ -49,7 +49,8 @@
     <button type="button" id="autopilotBtn" class="btn" title="Auto-pilot: scheduled unattended sessions">🛫 Auto-pilot</button>
     <button type="button" id="superagentBtn" class="btn" title="Open the Superagent view in its own tab"><img src="/superagent-favicon.svg" alt="" class="superagent-btn-icon">Superagent</button>
     <button type="button" id="notificationsBtn" class="btn" title="Notifications" hidden>🔔</button>
-    <button type="button" id="settingsBtn" class="btn session-chrome" title="Settings" aria-label="Settings">⚙</button>
+    <button type="button" id="planUsageBtn" class="btn" aria-haspopup="dialog" aria-controls="settingsModal">Plan usage</button>
+    <button type="button" id="settingsBtn" class="btn" title="Settings" aria-label="Settings">⚙</button>
   </header>
   <form id="operatorGate" hidden>
     <span>Open the URL printed in the server console, or paste the operator token:</span>
@@ -119,6 +120,9 @@
     <div id="stream" role="log" aria-live="polite" aria-relevant="additions" aria-label="Conversation"></div>
     <div id="detailPane" class="detail-pane">
       <div id="detailPaneResizeHandle" class="detail-pane-resize-handle" title="Drag to resize"></div>
+      <div id="sidePaneView" class="detail-pane-header" hidden>
+        <button type="button" id="terminalToggle" class="btn" aria-controls="terminalPanel" aria-pressed="false">Terminal</button>
+      </div>
       <div class="detail-pane-header">
         <span id="detailPaneLabel" class="detail-pane-header-label">No tool call selected yet</span>
         <button type="button" id="detailPaneFollowLiveBtn" class="btn" title="Jump to the most recent tool call">● live</button>
@@ -135,6 +139,16 @@
         <button type="button" id="detailTabCompanion" class="detail-tab" data-tab="companion" role="tab" aria-selected="false" title="Show the worker's visual companion" hidden>Companion</button>
       </div>
       <div id="detailPaneBody" class="detail-pane-body"></div>
+      <section id="terminalPanel" aria-label="Terminal" hidden>
+        <div class="terminal-toolbar">
+          <span id="terminalStatus"></span>
+          <button type="button" id="terminalOlder" class="btn" disabled>Older output</button>
+          <button type="button" id="terminalLatest" class="btn">Latest</button>
+        </div>
+        <div id="terminalSource" class="terminal-note"></div>
+        <div id="terminalNotice" class="terminal-note" hidden>Some earlier output was evicted.</div>
+        <pre id="terminalOutput" tabindex="0" aria-label="Command output"></pre>
+      </section>
     </div>
   </div>
   <!-- Fixed overlay so the launcher's display:none does not hide it. top is set in session-list-pane.js from the header height. -->
@@ -276,15 +290,42 @@
     <div class="modal-box">
       <header class="modal-header"><strong id="gitPushApprovalTitle">Confirm Git push</strong></header>
       <div class="modal-body">
-        <p>The AI wants to send commits to a remote repository. Review the command, then choose whether to allow this push.</p>
+        <p id="gitPushApprovalMessage"></p>
         <pre id="gitPushCommand"></pre>
         <p id="gitPushApprovalError" class="mcp-error" hidden></p>
       </div>
       <footer>
-        <button type="button" id="gitPushAllowBtn" class="btn btn-primary">Allow this push</button>
-        <button type="button" id="gitPushBlockBtn" class="btn" autofocus>Block this push</button>
+        <button type="button" id="gitPushAllowBtn" class="btn btn-primary">Allow</button>
+        <button type="button" id="gitPushBlockBtn" class="btn" autofocus>Block</button>
       </footer>
     </div>
+  </dialog>
+
+  <dialog id="blockedCommandModal" class="modal" aria-labelledby="blockedCommandTitle">
+    <form class="modal-box" method="dialog">
+      <header class="modal-header"><strong id="blockedCommandTitle">Command blocked</strong></header>
+      <div class="modal-body">
+        <p id="blockedCommandReason"></p>
+        <pre id="blockedCommandText"></pre>
+      </div>
+      <footer>
+        <button type="submit" class="btn btn-primary" autofocus>OK</button>
+      </footer>
+    </form>
+  </dialog>
+
+  <dialog id="sessionRenameModal" class="modal" aria-labelledby="sessionRenameTitle">
+    <form id="sessionRenameForm" class="modal-box" method="dialog">
+      <header class="modal-header"><strong id="sessionRenameTitle">Rename this session</strong></header>
+      <div class="modal-body">
+        <p><label>Session name <input id="sessionRenameInput" type="text" autofocus></label></p>
+        <label><input id="sessionRenameSsh" type="checkbox"> Mark tab as via SSH</label>
+      </div>
+      <footer>
+        <button type="button" id="sessionRenameCancel" class="btn">Cancel</button>
+        <button type="submit" class="btn btn-primary">Save</button>
+      </footer>
+    </form>
   </dialog>
 
   <dialog id="dirBrowserModal" class="modal" aria-labelledby="dirBrowserTitle">
@@ -402,16 +443,6 @@
     </div>
   </dialog>
 
-  <dialog id="diffModal" class="modal" aria-labelledby="diffTitle">
-    <div class="modal-box">
-      <header class="modal-header"><strong id="diffTitle">Workspace diff</strong></header>
-      <div class="modal-body"><div id="diffBody"></div></div>
-      <footer>
-        <button type="button" id="diffCloseBtn" class="btn" title="Close diff view">Close</button>
-      </footer>
-    </div>
-  </dialog>
-
   <dialog id="historyModal" class="modal" aria-labelledby="historyTitle">
     <div class="modal-box">
       <header class="modal-header"><strong id="historyTitle"></strong></header>
@@ -495,6 +526,7 @@
           <button type="button" class="settings-tab" data-settings-tab="mcp" role="tab" aria-selected="false" title="MCP server settings">MCP</button>
           <button type="button" class="settings-tab" data-settings-tab="plugins" role="tab" aria-selected="false" title="Plugin settings">Plugins</button>
           <button type="button" class="settings-tab" data-settings-tab="stats" role="tab" aria-selected="false" title="Local usage stats across Claude, Grok, and Codex sessions">Stats</button>
+          <button type="button" id="settingsPlanUsageTab" class="settings-tab" data-settings-tab="plan-usage" role="tab" aria-selected="false" aria-controls="settingsPlanUsage">Plan usage</button>
         </div>
 
         <div class="settings-tab-content">
@@ -510,11 +542,18 @@
             <span class="hint" title="Cockpit stores this setting on the server for all projects and providers. It recognizes Co-Authored-By lines and common generated/created/written attribution for Claude, Codex, Grok, and other AI providers. 'git commit / gh pr' checks those command forms; 'anywhere' checks every shell command. Codex commands are checked when Codex asks Cockpit to approve them.">?</span>
           </label>
           <label class="settings-row">
-            <span>Validate scoped commit messages</span>
             <input type="checkbox" id="gitCommitMessageValidationBtn" />
+            <span>Validate scoped commit messages</span>
             <span class="hint" title="When enabled, Cockpit checks git commit messages for scope: description format with optional short bullet lines. It inspects -m and -F messages and rejects editor or stdin messages it cannot inspect. Codex commands are checked when its app-server sends a command approval request.">?</span>
           </label>
           <div id="gitGuardError" class="mcp-error" hidden></div>
+          <label class="settings-row">
+            <input type="checkbox" id="gitPullGuardBtn" />
+            <span>Git pull guard</span>
+            <span class="hint" title="Blocks git pull and git fetch without --no-recurse-submodules. Cockpit stores this setting on the server for all sessions, projects and providers. On by default. Codex and Grok commands are checked when they ask Cockpit to approve them.">?</span>
+          </label>
+          <div class="settings-section-header"><strong>Command checks</strong></div>
+          <div id="commandRulesList"></div>
         </div>
 
         <div class="settings-tab-panel" data-settings-tab-panel="project" role="tabpanel">
@@ -752,7 +791,7 @@
         <div class="settings-tab-panel" data-settings-tab-panel="stats" role="tabpanel" hidden>
           <div class="settings-section">
             <div class="settings-section-header">
-              <strong>Usage stats</strong>
+              <strong>Usage history</strong>
               <span class="settings-toolbar">
                 <label class="visually-hidden" for="statsRangeBtn">Time range</label>
                 <select id="statsRangeBtn" title="Time range">
@@ -763,8 +802,27 @@
                 <button type="button" id="statsRefreshBtn" class="btn" title="Re-scan local session transcripts">Refresh</button>
               </span>
             </div>
-            <p class="mcp-note">Computed live from local session transcripts: Claude (<code>~/.claude/projects</code>), Grok (<code>~/.grok/sessions</code>), and Codex (<code>~/.codex/sessions</code>). Not the CLI's own <code>/stats</code> cache - always fresh, but only as deep as whatever files have not been pruned. Codex's thread list remains a fallback for activity whose rollout file is unavailable.</p>
-            <div id="statsBody"></div>
+            <div class="stats-view-switch" role="group" aria-label="Usage history view">
+              <button type="button" class="btn" data-stats-view="activity" aria-controls="statsActivity" aria-pressed="true">Activity</button>
+              <button type="button" class="btn" data-stats-view="cost" aria-controls="statsCost" aria-pressed="false">Cost by model</button>
+            </div>
+            <p class="mcp-note">Based on local Claude, Grok, and Codex session files. Codex can include thread activity when token records are unavailable.</p>
+            <p id="statsStatus" role="status" hidden></p>
+            <section id="statsActivity" aria-label="Activity"></section>
+            <section id="statsCost" aria-label="Cost by model" hidden></section>
+          </div>
+        </div>
+        <div id="settingsPlanUsage" class="settings-tab-panel" data-settings-tab-panel="plan-usage" role="tabpanel" aria-labelledby="settingsPlanUsageTab" hidden>
+          <div class="settings-section">
+            <div class="settings-section-header">
+              <span><strong>Account quotas</strong> <span id="planUsageChecked" class="plan-usage-meta"></span></span>
+              <button type="button" id="planUsageRefreshBtn" class="btn">Refresh</button>
+            </div>
+            <div id="planUsageBody"></div>
+            <details id="planUsageClaudeDetails">
+              <summary>Claude usage report</summary>
+              <div id="planUsageClaudeReport"></div>
+            </details>
           </div>
         </div>
         </div>

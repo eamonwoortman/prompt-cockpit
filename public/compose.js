@@ -210,6 +210,12 @@ export function initCompose({ textarea, sendButton, onSend, resizeHandle, stream
   }
 
   return {
+    appendText(text) {
+      textarea.value += (textarea.value ? '\n\n' : '') + text;
+      textarea.dispatchEvent(new Event('input', { bubbles: true }));
+      textarea.focus();
+      placeCaretEnd();
+    },
     setEnabled(enabled) {
       textarea.disabled = !enabled;
       sendButton.disabled = !enabled;

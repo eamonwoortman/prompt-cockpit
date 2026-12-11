@@ -1,6 +1,6 @@
 // Launcher (cwd picker + resume list), websocket wiring, and the core five
 // features' client-side glue. Rendering lives in stream-view.js, input in
-// compose.js/file-picker.js, modals in dir-browser.js/diff-view.js.
+// compose.js/file-picker.js and the directory picker in dir-browser.js.
 import { getOperatorToken, appendOperatorQuery, initOperatorGate } from '/operator-auth.js';
 import { renderMessage, resetStreamView, prependHistory, isScrolledToBottom, setAutoCollapsePreviousGroup, setCommandSource } from '/stream-view.js';
 import { initCompose } from '/compose.js';
@@ -11,10 +11,10 @@ import { initCommandPicker } from '/command-picker.js';
 import { initAskPicker } from '/ask-picker.js';
 import { initModelPicker } from '/model-picker.js';
 import { initDirBrowser } from '/dir-browser.js';
-import { initDiffView } from '/diff-view.js';
 import { initTabChrome } from '/tab-chrome.js';
 import { initStatsPanel } from '/stats-panel.js';
 import { initSubscriptionLimits } from '/subscription-limits.js';
+import { initPlanUsagePanel } from '/plan-usage-panel.js';
 import { initHistoryPane } from '/history-pane.js';
 import { initMcpPanel } from '/mcp-panel.js';
 import { initPluginPanel } from '/plugin-panel.js';
@@ -25,6 +25,7 @@ import { initGlobalStatsPanel } from '/global-stats-panel.js';
 import { initSettings, loadSettings, patchSettings } from '/settings.js';
 import { initTurnChart } from '/turn-chart.js';
 import { initDetailPane } from '/detail-pane.js';
+import { initTerminalPanel } from '/terminal-panel.js';
 import { diffFromResponse } from '/changes-model.js';
 import { initSessionListPane } from '/session-list-pane.js';
 import { initAutopilotPanel } from '/autopilot-panel.js';
@@ -122,9 +123,22 @@ const agentsList = document.getElementById('agentsList');
 const turnChartToggleBtn = document.getElementById('turnChartToggleBtn');
 const taskPanelToggleBtn = document.getElementById('taskPanelToggleBtn');
 const detailPaneToggleBtn = document.getElementById('detailPaneToggleBtn');
+const terminalPanel = initTerminalPanel();
 const copyToast = document.getElementById('copyToast');
 const noticeToast = document.getElementById('noticeToast');
 const statsPanel = initStatsPanel({ el: document.getElementById('statsPanel') });
+const planUsagePanel = initPlanUsagePanel({
+  dialog: document.getElementById('settingsModal'),
+  panel: document.getElementById('settingsPlanUsage'),
+  refreshButton: document.getElementById('planUsageRefreshBtn'),
+  checked: document.getElementById('planUsageChecked'),
+  body: document.getElementById('planUsageBody'),
+  report: document.getElementById('planUsageClaudeReport'),
+  getAccounts: () => providerCatalog.list().flatMap((provider) => targetAccounts(provider.id).map((account) => ({
+    provider, account, key: targetValue(provider.id, account.id),
+  }))),
+  getCurrentAccount: () => sessionId ? targetValue(currentProvider, currentSubscription) : null,
+});
 
 // Metric/exclude-cache-miss picks persist across reloads - read before
 // initTurnChart() runs since that call rebuilds metricSelect's <option>s
@@ -152,6 +166,7 @@ const detailPane = initDetailPane({
   onWidthChange: (width) => patchSettings({ detailPaneWidth: width }),
   tasksToggleBtn: taskPanelToggleBtn,
   getSubscription: () => currentSubscription,
+  onAddDiffToPrompt: (text) => compose.appendText(text),
   loadDiff: async (mode) => {
     if (!sessionId) return { diff: '', error: 'no live session' };
     const res = await fetch(`/api/sessions/${sessionId}/diff?mode=${encodeURIComponent(mode)}`, { headers: { authorization: `Bearer ${sessionToken}` } });
@@ -279,6 +294,7 @@ document.getElementById('newSessionTabBtn').addEventListener('click', () => {
 // rather than only painting .selected on a display:none box.
 function selectLiveToolCall(container, id) {
   sessionListPane.closePane(); // inspecting a tool call always wins over the session-list override
+  terminalPanel.showDetails();
   detailPane.selectToolCall(container, id);
   if (!settings.isDetailPaneEnabled()) settings.setDetailPaneEnabled(true);
 }
@@ -288,6 +304,7 @@ function selectLiveToolCall(container, id) {
 // call click above, just showing plain text instead of a tool-call record.
 function selectDelegatedTrace(container, queueId, label, text) {
   sessionListPane.closePane();
+  terminalPanel.showDetails();
   detailPane.showText(container, queueId, label, text);
   if (!settings.isDetailPaneEnabled()) settings.setDetailPaneEnabled(true);
 }
@@ -466,6 +483,8 @@ const approvalPanel = initApprovalPanel({
   gitPushModal: document.getElementById('gitPushApprovalModal'),
   gitPushCommandEl: document.getElementById('gitPushCommand'),
   gitPushErrorEl: document.getElementById('gitPushApprovalError'),
+  gitPushTitleEl: document.getElementById('gitPushApprovalTitle'),
+  gitPushMessageEl: document.getElementById('gitPushApprovalMessage'),
   gitPushAllowBtn: document.getElementById('gitPushAllowBtn'),
   gitPushBlockBtn: document.getElementById('gitPushBlockBtn'),
   detailPane,
@@ -911,10 +930,14 @@ const pluginPanel = initPluginPanel({
 // click (a real transcript scan, not a cheap status GET) rather than on
 // every modal open.
 const globalStatsPanel = initGlobalStatsPanel({
-  bodyEl: document.getElementById('statsBody'),
+  statusEl: document.getElementById('statsStatus'),
   rangeSelect: document.getElementById('statsRangeBtn'),
   refreshButton: document.getElementById('statsRefreshBtn'),
-  getSubscriptions: () => launchConfig('claude').subscriptions || [],
+  viewButtons: document.querySelectorAll('[data-stats-view]'),
+  sections: {
+    activity: document.getElementById('statsActivity'),
+    cost: document.getElementById('statsCost'),
+  },
 });
 document.querySelector('[data-settings-tab="stats"]')?.addEventListener('click', () => globalStatsPanel.ensureLoaded());
 
@@ -931,12 +954,12 @@ const dirBrowser = initDirBrowser({
 });
 browseBtn.addEventListener('click', () => dirBrowser.open(cwdInput.value));
 
-const diffView = initDiffView({
-  modal: document.getElementById('diffModal'),
-  body: document.getElementById('diffBody'),
-  closeButton: document.getElementById('diffCloseBtn'),
+diffBtn.addEventListener('click', () => {
+  if (!sessionId) return;
+  terminalPanel.showDetails();
+  if (!settings.isDetailPaneEnabled()) settings.setDetailPaneEnabled(true);
+  detailPane.showWorkspaceDiff();
 });
-diffBtn.addEventListener('click', () => sessionId && diffView.open(sessionId, sessionToken));
 
 // Agents roster: expand/collapse in place, list built once from the
 // already-fetched availableAgents (connect() above) - no round trip on
@@ -960,6 +983,7 @@ turnChartToggleBtn.addEventListener('click', () => settings.setTurnChartEnabled(
 // detail-pane.js keeps this button's on/off state in sync with whether the
 // Tasks tab is actually the one showing.
 taskPanelToggleBtn.addEventListener('click', () => {
+  terminalPanel.showDetails();
   if (!settings.isDetailPaneEnabled()) settings.setDetailPaneEnabled(true);
   detailPane.showTasks();
 });
@@ -1138,6 +1162,7 @@ const settings = initSettings({
     turnChartToggleBtn.setAttribute('aria-pressed', enabled ? 'true' : 'false');
   },
   onDetailPaneEnabledChange: (enabled) => {
+    if (!enabled) terminalPanel.showDetails();
     detailPane.setEnabled(enabled);
     detailPaneToggleBtn.classList.toggle('on', enabled);
     detailPaneToggleBtn.setAttribute('aria-pressed', enabled ? 'true' : 'false');
@@ -1176,7 +1201,10 @@ const settings = initSettings({
   // Git guard is server-wide and can be opened without a session. The other
   // controls still need the live row.
   onOpen: () => {
+    planUsagePanel.syncVisibility();
     refreshGitGuardMode();
+    refreshPullGuard();
+    refreshCommandRules();
     if (!sessionId) return;
     refreshSettingsEffortCatalog();
     mcpPanel.refresh(); // read-only status GET, safe to re-run every open
@@ -1191,6 +1219,10 @@ const settings = initSettings({
     refreshHandshakeStatus();
   },
 });
+for (const tab of document.querySelectorAll('[data-settings-tab]')) {
+  tab.addEventListener('click', planUsagePanel.syncVisibility);
+}
+document.getElementById('planUsageBtn').addEventListener('click', () => settings.open('plan-usage'));
 
 // Git commit guard is server-wide. Handshake and permission-rule controls
 // remain session/project scoped. Rendering lives in session-controls-panel.js.
@@ -1255,15 +1287,34 @@ const sessionControlsPanel = initSessionControlsPanel({
 const { refreshGitGuardMode, refreshHandshakeStatus, refreshPermissionRulesList } = sessionControlsPanel;
 
 const sessionLabelErrorEl = document.getElementById('sessionLabelError');
+const sessionRenameModal = document.getElementById('sessionRenameModal');
+const sessionRenameForm = document.getElementById('sessionRenameForm');
+const sessionRenameInput = document.getElementById('sessionRenameInput');
+const sessionRenameSsh = document.getElementById('sessionRenameSsh');
+let sessionSshMarked = false;
 
 sessionLabelEl.addEventListener('click', () => {
   if (!sessionId) return;
-  // Pre-filled with whatever durable title (session-titles.js) this
-  // session already has, so re-opening the prompt to tweak a title doesn't
-  // start from blank - `prompt()`'s own default-value arg does this for
-  // free, no extra state needed beyond what applySession already tracks.
-  const next = prompt('Rename this session:', currentSessionName || '');
-  if (next === null) return; // cancelled
+  sessionRenameInput.value = currentSessionName || '';
+  sessionRenameSsh.checked = sessionSshMarked;
+  sessionRenameModal.showModal();
+  sessionRenameInput.select();
+});
+
+document.getElementById('sessionRenameCancel').addEventListener('click', () => sessionRenameModal.close());
+
+sessionRenameForm.addEventListener('submit', () => {
+  if (!sessionId) return;
+  sessionSshMarked = sessionRenameSsh.checked;
+  tabChrome.setSshMarked(sessionSshMarked);
+  try {
+    const key = `cockpit:ssh-tab:${sessionId}`;
+    if (sessionSshMarked) localStorage.setItem(key, '1');
+    else localStorage.removeItem(key);
+  } catch { /* storage unavailable */ }
+
+  const next = sessionRenameInput.value;
+  if (next === (currentSessionName || '')) return;
   tabChrome.rename(next);
   sessionLabelErrorEl.hidden = true;
   fetch(`/api/sessions/${sessionId}/title`, {
@@ -1330,7 +1381,7 @@ function applyModelBadge(session) {
   } else if (session.effort) {
     // Other providers can advertise an effort capability without inheriting
     // Claude's thinking-budget terminology or defaults.
-    parts.push(`${session.effort} effort`);
+    parts.push(`${effortLabel(currentProvider, session.effort)} effort`);
   }
   modelBadge.textContent = parts.join(' · ');
   modelBadge.hidden = false;
@@ -1352,9 +1403,13 @@ function returnToLauncher() {
     ws = null;
   }
   sessionId = null;
+  terminalPanel.setSession(null);
   sessionToken = null;
   lastSeq = 0;
   clearActiveSession();
+  sessionRenameModal.close();
+  sessionSshMarked = false;
+  tabChrome.setSshMarked(false);
   tabChrome.rename(null); // a tab name the user set only makes sense for the session it was set on
   tabChrome.setAutoName('Prompt Cockpit');
   tabChrome.setState('idle');
@@ -1541,17 +1596,22 @@ function fillSettingsEffortSelect(provider) {
       advertisedEfforts,
     )
     : advertisedEfforts;
+  const filteredOptions = Array.isArray(options)
+    ? (dynamicModels && Array.isArray(modelEfforts)
+      ? options.filter((opt) => opt.value === '' || modelEfforts.includes(opt.value))
+      : options)
+    : null;
   const list = loadingCatalog
     ? [{ value: '', label: 'Loading supported efforts…' }]
-    : Array.isArray(options)
-    ? options
+    : Array.isArray(filteredOptions)
+    ? filteredOptions
     : Array.isArray(modelEfforts)
       ? [{ value: '', label: 'Default' }, ...modelEfforts.map((value) => ({ value, label: String(value) }))]
       : [];
   const defaultTitle = thinkingBudget
     ? CLAUDE_EFFORT_TITLE
     : Array.isArray(options)
-      ? 'Grok reasoning effort. Low is cheaper and faster. High / Extra high spend more on reasoning.'
+      ? `${providerCatalog.label(provider)} reasoning effort. Low is cheaper and faster. High / Extra high spend more on reasoning.`
       : `${providerCatalog.label(provider)} reasoning effort for this session.`;
   effortBtn.title = loadingCatalog
     ? `${providerCatalog.label(provider)} model effort choices are loading - please wait.`
@@ -1686,6 +1746,68 @@ function showNotice(text) {
   noticeToast._hideTimer = setTimeout(() => noticeToast.classList.remove('show'), 3500);
 }
 
+// A command Cockpit refused outright. Only fresh ones: a reconnect replays the
+// whole transcript, and an old refusal should not pop up again.
+const POPUP_MAX_AGE_MS = 30000;
+function showBlockedCommand(popup) {
+  if (!popup || Date.now() - popup.at > POPUP_MAX_AGE_MS) return;
+  document.getElementById('blockedCommandReason').textContent = popup.reason;
+  document.getElementById('blockedCommandText').textContent = popup.command;
+  const modal = document.getElementById('blockedCommandModal');
+  if (!modal.open) modal.showModal();
+  tabChrome.setNeedsAttention(true);
+}
+
+const gitPullGuardEl = document.getElementById('gitPullGuardBtn');
+async function refreshPullGuard() {
+  const res = await fetch('/api/pull-guard').catch(() => null);
+  if (res?.ok) gitPullGuardEl.checked = (await res.json()).enabled;
+}
+gitPullGuardEl.addEventListener('change', async () => {
+  const enabled = gitPullGuardEl.checked;
+  const res = await fetch('/api/pull-guard', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ enabled }),
+  }).catch(() => null);
+  if (res?.ok) return;
+  gitPullGuardEl.checked = !enabled;
+  showNotice('Could not change the git pull guard');
+});
+
+// One checkbox per server-wide command check, listed by the server.
+const commandRulesListEl = document.getElementById('commandRulesList');
+async function refreshCommandRules() {
+  const res = await fetch('/api/command-rules').catch(() => null);
+  if (!res?.ok) return;
+  const { rules } = await res.json();
+  commandRulesListEl.replaceChildren(...rules.map((rule) => {
+    const row = document.createElement('label');
+    row.className = 'settings-row';
+    const name = document.createElement('span');
+    name.textContent = rule.label;
+    const box = document.createElement('input');
+    box.type = 'checkbox';
+    box.checked = rule.enabled;
+    box.addEventListener('change', async () => {
+      const saved = await fetch('/api/command-rules', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ id: rule.id, enabled: box.checked }),
+      }).catch(() => null);
+      if (saved?.ok) return;
+      box.checked = !box.checked;
+      showNotice('Could not change that command check');
+    });
+    const hint = document.createElement('span');
+    hint.className = 'hint';
+    hint.textContent = '?';
+    hint.title = rule.help;
+    row.append(box, name, hint);
+    return row;
+  }));
+}
+
 function showCopyToast(x, y) {
   copyToast.style.left = `${x + 8}px`;
   copyToast.style.top = `${y - 8}px`;
@@ -1754,9 +1876,19 @@ exportBtn.addEventListener('click', () => {
 // the first request lands would just re-send the same no-op.
 let interruptInFlight = false;
 
+// Stop discards prompts still waiting in the queue; hand their text back. The
+// compose box belongs to whichever session is shown, so only while unchanged.
+async function recoverDroppedPrompts(res, forSessionId) {
+  const { dropped } = await res.json().catch(() => ({}));
+  if (!dropped?.length || sessionId !== forSessionId) return;
+  compose.appendText(dropped.join('\n\n'));
+  showNotice(dropped.length === 1 ? 'Dropped prompt recovered' : `${dropped.length} dropped prompts recovered`);
+}
+
 async function interruptTurn() {
   if (!sessionId || interruptInFlight) return;
   interruptInFlight = true;
+  const forSessionId = sessionId;
   try {
     const res = await fetch(`/api/sessions/${sessionId}/interrupt`, {
       method: 'POST',
@@ -1765,6 +1897,8 @@ async function interruptTurn() {
     if (!res.ok) {
       const err = await res.json().catch(() => ({}));
       console.error(`interrupt failed: ${err.error || res.statusText}`);
+    } else {
+      await recoverDroppedPrompts(res, forSessionId);
     }
   } catch (err) {
     console.error('interrupt failed:', err);
@@ -1783,6 +1917,7 @@ let forceIdleInFlight = false;
 async function forceIdleSession() {
   if (!sessionId || forceIdleInFlight) return;
   forceIdleInFlight = true;
+  const forSessionId = sessionId;
   try {
     const res = await fetch(`/api/sessions/${sessionId}/force-idle`, {
       method: 'POST',
@@ -1791,6 +1926,8 @@ async function forceIdleSession() {
     if (!res.ok) {
       const err = await res.json().catch(() => ({}));
       console.error(`force-idle failed: ${err.error || res.statusText}`);
+    } else {
+      await recoverDroppedPrompts(res, forSessionId);
     }
   } catch (err) {
     console.error('force-idle failed:', err);
@@ -2306,12 +2443,17 @@ function fillStartEffort() {
   const modelEfforts = launchConfig(provider).dynamicModels
     ? supportedEffortsForModel(startModelCatalog, startModelSelect.value, advertisedEfforts)
     : advertisedEfforts;
+  const filteredOptions = Array.isArray(options)
+    ? (launchConfig(provider).dynamicModels && Array.isArray(modelEfforts)
+      ? options.filter((opt) => opt.value === '' || modelEfforts.includes(opt.value))
+      : options)
+    : null;
   const genericEfforts = Array.isArray(modelEfforts)
     ? [{ value: '', label: 'Default effort' }, ...modelEfforts.map((value) => ({ value, label: String(value) }))]
     : [];
-  const list = grok ? options : generic ? genericEfforts : THINKING_BUDGET_PRESETS;
+  const list = grok ? filteredOptions : generic ? genericEfforts : THINKING_BUDGET_PRESETS;
   startEffortSelect.title = grok
-    ? 'Grok reasoning effort for this session. Low is cheaper and faster; High/Extra high spend more on reasoning.'
+    ? `${providerCatalog.label(provider)} reasoning effort for this session. Low is cheaper and faster; High/Extra high spend more on reasoning.`
     : generic
     ? `${providerCatalog.label(provider)} reasoning effort for this session.`
     : "Claude's thinking budget for this session - tokens it can spend reasoning before answering. Default lets the model decide (adaptive thinking on Opus 5/Sonnet 5/Fable 5); Off explicitly disables it.";
@@ -2435,6 +2577,7 @@ async function applyAvailableProviders() {
     providerCatalog = catalog;
     autopilotForm.refreshProviders(); // the placeholder catalog has no effort lists
     fillStartTargets();
+    planUsagePanel.refresh();
     if (document.body.dataset.screen === 'launcher') refreshTargetLimits();
     fillStartModels();
     fillStartEffort();
@@ -2652,6 +2795,13 @@ function connect(id, token, { reconnect = false } = {}) {
     ws.onopen = ws.onclose = ws.onerror = ws.onmessage = null;
     ws.close();
   }
+  if (sessionId !== id) {
+    terminalPanel.setSession(null);
+    sessionRenameModal.close();
+    sessionSshMarked = false;
+    try { sessionSshMarked = localStorage.getItem(`cockpit:ssh-tab:${id}`) === '1'; } catch { /* storage unavailable */ }
+    tabChrome.setSshMarked(sessionSshMarked);
+  }
   sessionId = id;
   sessionToken = token;
   intentionalClose = false;
@@ -2753,6 +2903,7 @@ function connect(id, token, { reconnect = false } = {}) {
         availableCommands = payload.message.commands;
         return;
       }
+      showBlockedCommand(payload.message.cockpit_popup);
       // Grab the index the point is about to get *before* rendering, so the
       // DOM stream-view.js is about to build for this message can be tagged
       // with the same index (data-turn-point) - that's what lets hovering a
@@ -2895,6 +3046,7 @@ function applySession(session) {
   // it as Claude.
   if (typeof session.provider === 'string' && session.provider) providerCatalog.add(session.provider);
   currentProvider = providerCatalog.validate(session.provider) || session.provider || currentProvider;
+  terminalPanel.setSession(sessionId, sessionToken, currentProvider);
   currentCwd = session.cwd;
   currentProviderSessionId = session.providerSessionId || session.claudeSessionId || null;
   currentSubscription = session.subscription || null;

@@ -80,7 +80,7 @@ const CO_AUTHORED_RE = /\bco-authored[-\s]+by\b/i;
 // wording for current providers plus provider-level labels that survive a
 // product-name change (e.g. Anthropic instead of Claude Code).
 const GENERATED_WITH_CLAUDE_CODE_RE = /generated\s+with\s+claude\s+code/i;
-const AI_PROVIDER_ATTRIBUTION_RE = /\b(?:generated|created|written|authored)\s+(?:with|by)\s+(?:(?:the\s+)?(?:claude|anthropic|codex|openai|grok|xai|gemini|google|copilot|microsoft|mistral|deepseek|llama|meta)(?:\s+(?:claude|code|cli|assistant|ai))?|(?:an?\s+)?(?:ai|assistant|language\s+model))\b/i;
+const AI_PROVIDER_ATTRIBUTION_RE = /\b(?:generated|created|written|authored)\s+(?:with|by)\s+(?:(?:the\s+)?(?:claude|anthropic|codex|openai|grok|xai|antigravity|gemini|google|copilot|microsoft|mistral|deepseek|llama|meta)(?:\s+(?:claude|code|cli|assistant|ai))?|(?:an?\s+)?(?:ai|assistant|language\s+model))\b/i;
 
 function hasAiAttribution(text) {
   return CO_AUTHORED_RE.test(text)
@@ -98,7 +98,7 @@ export function commandHasGitCommit(command) {
   return typeof command === 'string' && GIT_COMMIT_RE.test(command);
 }
 
-function shellWords(text) {
+export function shellWords(text) {
   const words = [];
   let word = '';
   let quote = null;
@@ -170,7 +170,13 @@ function hereDocumentMessage(text) {
   return null;
 }
 
-export function commandHasGitPush(command, depth = 0) {
+export function commandHasGitPush(command) {
+  return commandHasGit(command, (subcommand) => subcommand === 'push');
+}
+
+// True when any git invocation in the command text satisfies
+// `matches(subcommand, args)`.
+export function commandHasGit(command, matches, depth = 0) {
   if (typeof command !== 'string' || depth > 3) return false;
   const words = shellWords(command);
   if (!words) return false;
@@ -230,7 +236,7 @@ export function commandHasGitPush(command, depth = 0) {
           const shellCommand = ['cmd', 'powershell', 'pwsh'].includes(executable)
             ? words.slice(j + 1, end).join(' ')
             : words[j + 1];
-          if (commandHasGitPush(shellCommand, depth + 1)) return true;
+          if (commandHasGit(shellCommand, matches, depth + 1)) return true;
           break;
         }
       }
@@ -250,7 +256,9 @@ export function commandHasGitPush(command, depth = 0) {
         || arg.startsWith('--namespace=') || arg.startsWith('--exec-path=')
         || arg.startsWith('--config-env=')) continue;
       if (arg.startsWith('-')) continue;
-      if (arg.toLowerCase() === 'push') return true;
+      let end = j + 1;
+      while (end < words.length && !boundaries.has(words[end])) end += 1;
+      if (matches(arg.toLowerCase(), words.slice(j + 1, end))) return true;
       break;
     }
     atCommandStart = false;

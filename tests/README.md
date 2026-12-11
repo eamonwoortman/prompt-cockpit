@@ -288,6 +288,27 @@ as the rest of this app. Verify by hand: trigger a real `AskUserQuestion`
 call and confirm the form renders with real options, an answer round-trips
 correctly, and Skip denies cleanly instead of parking.
 
+Auto-mode safety-check refusals (`src/claude-safety-recheck.js`): the CLI
+denies a call such as a dangerous `rm` without ever asking an SDK host, so
+Cockpit has the model re-issue it and evaluates that one call in `default`
+mode, where it is an ordinary untimed ask. `session.test.mjs` covers the
+hook and `canUseTool` wiring with a fake handle, including that safety-check
+asks (including ones nested in a compound command) are never auto-allowed,
+that retry notes are capped per turn, and that Stop/force-idle return dropped
+queued prompts (the browser putting them back in the compose box is
+hand-verified only). **Hand-verified only** (CLI 2.1.335, relies on
+undocumented behavior, so re-check on SDK bumps): that the refusal arrives as
+`permission_denied` with `decision_reason_type: "safetyCheck"`, that
+`PostToolBatch` fires after it, and that a mode switch inside `PreToolUse`
+applies to that same call. Not verified: refusals inside a subagent. To
+check by hand, in auto mode ask Claude to run, unmodified,
+`D="$(mktemp -d)"; rm -rf "$D"/*` and confirm the approval banner appears.
+
+Queued prompts are echoed into the transcript only when the provider takes
+them (`queued-echo.test.mjs` for Claude and the delegated-reply button,
+plus one test each in the Codex and Grok session files). Grok does not feed
+the queue panel, so a Grok prompt that is waiting shows nowhere until sent.
+
 ## MVP3 - reconnect, tab chrome
 
 `event-log.test.mjs` covers `src/event-log.js` directly: seq assignment,
@@ -833,12 +854,31 @@ when this was written), the presence pings from real tab activity, the chain
 log's rendering, and the `POST chain` / `POST chain-policy` / `GET chain-log`
 route wiring in `session-actions.js`.
 
+## `@` file picker triggering
+
+`file-picker.test.mjs` covers when an `input` event starts a file search: typed
+`@`, pasted text containing `@` (ignored), and a query pasted after a typed `@`.
+Dropdown rendering and keyboard selection are hand-verified only.
+
+Git pull guard (`src/git-pull-guard.js`): `git-pull-guard.test.mjs` covers
+command recognition, the Claude hook and the server-wide switch. The Codex and
+Grok wiring, the popup and the settings checkbox are hand-verified only. The
+check reads command text, so scripts and aliases can get past it.
+
+Command checks (`src/command-rules.js`): `command-rules.test.mjs` covers
+recognition, the server-wide switches and the Claude hooks. The Codex and Grok
+wiring, the dialog and the settings checkboxes are hand-verified only. Codex and
+Grok only see commands they ask permission for, and do not report background
+runs, so a backgrounded sleep sent for approval there is blocked too.
+
 ## Merge of main into feature/superagent (2026-12-10)
 
 Unit-tested:
 
 - `session.test.mjs`: `sdkOptions.noPeers` leaves out the cockpit MCP server, a worker's `disallowedTools` add to the hidden peer tools, and `additionalDirectories` from the server and from `sdkOptions` add up; the baseline option keys now include main's unconditional `env` and `additionalDirectories`.
 - `superagent-runner.test.mjs`: a live worker's Git-push review is never auto-allowed (`onApprovalRequest` returns null).
+
+Second merge of main (2026-12-11): main's hooks are now the auto-mode safety recheck, the pull guard and command checks, and the root-folder / command and Git-push review / commit guard hook, all ahead of `sdkOptions.hooks`; `session.test.mjs`'s two hook-shape tests compare against that layout. A safety-check ask carries `safetyCheck: true` (`session.test.mjs`) and a live worker never auto-allows it (`superagent-runner.test.mjs`). Main's command-check dialog reuses `approvalKind: 'git-push'`, so it reaches the user from a live worker too. Not run for real: a safety-check refusal or command check inside a live worker session, and the terminal output panel for a worker session.
 - `autopilot.test.mjs`: a rate limit on another Claude account does not stop a default-account pilot.
 - `session-registry.test.mjs`: a crash (`onStateChange('error')` then `onError`) fires the removed listener exactly once with `'error'`; the rate-limit event carries `subscription`.
 - `launcher-subscriptions.test.mjs`: the toggle shows one radio per target for 2-4 targets with the select hidden, and both hide for one target.

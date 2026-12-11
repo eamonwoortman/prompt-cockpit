@@ -13,15 +13,31 @@ const LEVEL_THRESHOLDS = [1, 5, 15, 40]; // message-count breakpoints for the 5 
 // wrong slides every label off its column.
 const COL_STEP_PX = 13;
 
-export function initGlobalStatsPanel({ bodyEl, rangeSelect, refreshButton, getSubscriptions = () => [] }) {
+export function initGlobalStatsPanel({ statusEl, rangeSelect, refreshButton, viewButtons, sections }) {
   let loaded = false;
+  let generation = 0;
+  let view = 'activity';
+
+  function showView(name) {
+    view = name;
+    for (const button of viewButtons) {
+      button.setAttribute('aria-pressed', String(button.dataset.statsView === name));
+    }
+    for (const [key, section] of Object.entries(sections)) section.hidden = key !== name;
+    const heatmap = sections.activity.querySelector('.stats-heatmap');
+    if (name === 'activity' && heatmap) heatmap.scrollLeft = heatmap.scrollWidth;
+  }
+
+  for (const button of viewButtons) {
+    button.addEventListener('click', () => showView(button.dataset.statsView));
+  }
 
   async function refresh() {
-    bodyEl.innerHTML = '';
-    const loading = document.createElement('p');
-    loading.className = 'stats-note';
-    loading.textContent = 'Scanning local session transcripts…';
-    bodyEl.append(loading);
+    const request = ++generation;
+    statusEl.hidden = false;
+    statusEl.className = 'stats-note';
+    statusEl.textContent = 'Scanning local session transcripts…';
+    for (const section of Object.values(sections)) section.replaceChildren();
 
     let stats;
     try {
@@ -33,29 +49,23 @@ export function initGlobalStatsPanel({ bodyEl, rangeSelect, refreshButton, getSu
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       stats = await res.json();
     } catch (err) {
-      bodyEl.innerHTML = '';
-      const p = document.createElement('p');
-      p.className = 'mcp-error';
-      p.textContent = `Could not load stats: ${err.message || err}`;
-      bodyEl.append(p);
+      if (request !== generation) return;
+      statusEl.className = 'mcp-error';
+      statusEl.textContent = `Could not load stats: ${err.message || err}`;
       return;
     }
-    bodyEl.innerHTML = '';
-    const weeksShown = heatmapWeeksShown();
-    bodyEl.append(
-      renderHeatmap(stats, weeksShown),
+    if (request !== generation) return;
+    statusEl.hidden = true;
+    sections.activity.append(
+      renderHeatmap(stats, heatmapWeeksShown()),
       renderTokenUsage(stats),
       renderOverview(stats),
+    );
+    sections.cost.append(
       renderModelTable(stats),
       renderWeekCostSection(),
-      renderAccountLimitsSection(getSubscriptions()),
     );
-    // Three months still overflows a narrow settings panel. Park the
-    // scroll on the recent end. Has to happen here rather than in
-    // renderHeatmap: scrollLeft is a no-op on a node that isn't in the
-    // document yet.
-    const heatmap = bodyEl.querySelector('.stats-heatmap');
-    if (heatmap) heatmap.scrollLeft = heatmap.scrollWidth;
+    showView(view);
   }
 
   if (refreshButton) refreshButton.addEventListener('click', refresh);
@@ -211,6 +221,7 @@ const STATS_PROVIDERS = [
   { id: 'claude', label: 'Claude' },
   { id: 'grok', label: 'Grok' },
   { id: 'codex', label: 'Codex' },
+  { id: 'antigravity', label: 'Antigravity' },
 ];
 const LEVEL_MIX_PCT = [0, 25, 50, 75, 100];
 
@@ -333,6 +344,7 @@ function providerIdForModel(model) {
   if (!id) return null;
   if (id.includes('grok')) return 'grok';
   if (id.includes('codex') || id.startsWith('gpt-')) return 'codex';
+  if (id.startsWith('gemini-')) return 'antigravity';
   return 'claude';
 }
 
@@ -368,8 +380,11 @@ function dayKey(date) {
 }
 
 function renderOverview(stats) {
-  const wrap = document.createElement('div');
+  const wrap = document.createElement('details');
   wrap.className = 'stats-overview';
+  const summary = document.createElement('summary');
+  summary.textContent = 'Activity totals';
+  wrap.append(summary);
 
   const rows = [
     ['Favorite model', stats.favoriteModel || '—'],
@@ -516,7 +531,7 @@ function renderWeekCostSection() {
       body.append(list);
       const totalNote = document.createElement('p');
       totalNote.className = 'stats-note';
-      totalNote.textContent = `Last 7 days total ${formatUsd(stats.totalCostUsd)} · ${stats.sessions || 0} session${stats.sessions === 1 ? '' : 's'} (heatmap range above can be wider).`;
+      totalNote.textContent = `Last 7 days total ${formatUsd(stats.totalCostUsd)} · ${stats.sessions || 0} session${stats.sessions === 1 ? '' : 's'}`;
       body.append(totalNote);
       const codex = perProvider.codex;
       if (codex && codex.sessions > 0 && !codex.costUsd) {
@@ -540,75 +555,6 @@ function renderWeekCostSection() {
   }
 
   computeBtn.addEventListener('click', load);
-  return wrap;
-}
-
-// Account-level plan quota, the one figure this panel's own local scan
-// can't show: tracked server-side by Anthropic across every device, while
-// this panel only ever sees local transcripts. Fetched by shelling out to
-// `claude -p "/usage"` - a real subprocess spawn, a few seconds - so it
-// loads independently, with its own Refresh button, rather than blocking.
-function renderAccountLimitsSection(subscriptions = []) {
-  const wrap = document.createElement('div');
-  wrap.className = 'stats-section';
-
-  const header = document.createElement('div');
-  header.className = 'settings-section-header';
-  const title = document.createElement('strong');
-  title.textContent = 'Account limits';
-  const refreshBtn = document.createElement('button');
-  refreshBtn.type = 'button';
-  refreshBtn.className = 'btn';
-  refreshBtn.textContent = 'Refresh';
-  refreshBtn.title = 'Runs claude -p "/usage" (a few seconds) - reflects your plan quota across every device signed into this account, not just local transcripts';
-  // One quota per account: only shown when more than one is configured.
-  const accountSelect = document.createElement('select');
-  accountSelect.title = 'Claude account';
-  for (const account of subscriptions) {
-    const option = document.createElement('option');
-    option.value = account.id;
-    option.textContent = account.label;
-    accountSelect.append(option);
-  }
-  header.append(title);
-  if (subscriptions.length > 1) header.append(accountSelect);
-  header.append(refreshBtn);
-  wrap.append(header);
-
-  const body = document.createElement('div');
-  wrap.append(body);
-
-  async function load() {
-    refreshBtn.disabled = true;
-    body.innerHTML = '';
-    const loading = document.createElement('p');
-    loading.className = 'stats-note';
-    loading.textContent = 'Asking claude -p "/usage"…';
-    body.append(loading);
-    try {
-      const res = await fetch(`/api/account-limits${subscriptions.length > 1 && accountSelect.value ? `?subscription=${encodeURIComponent(accountSelect.value)}` : ''}`);
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
-      body.innerHTML = '';
-      const pre = document.createElement('pre');
-      pre.className = 'stats-account-limits';
-      pre.textContent = data.text || '(no output)';
-      body.append(pre);
-    } catch (err) {
-      body.innerHTML = '';
-      const p = document.createElement('p');
-      p.className = 'mcp-error';
-      p.textContent = `Could not load account limits: ${err.message || err}`;
-      body.append(p);
-    } finally {
-      refreshBtn.disabled = false;
-    }
-  }
-
-  refreshBtn.addEventListener('click', load);
-  accountSelect.addEventListener('change', load);
-  load();
-
   return wrap;
 }
 

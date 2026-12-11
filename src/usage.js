@@ -14,10 +14,12 @@ function loadModels(filename) {
 const CLAUDE_PRICING = loadModels('pricing.json');
 const GROK_PRICING = loadModels('pricing_grok.json');
 const CODEX_PRICING = loadModels('pricing_codex.json');
+const ANTIGRAVITY_PRICING = loadModels('pricing_antigravity.json');
 
 const PROVIDER_PREFIX = 'anthropic.';
 
 function exactRates(model) {
+  if (model && Object.prototype.hasOwnProperty.call(ANTIGRAVITY_PRICING, model)) return ANTIGRAVITY_PRICING[model];
   if (model && Object.prototype.hasOwnProperty.call(GROK_PRICING, model)) return GROK_PRICING[model];
   if (model && Object.prototype.hasOwnProperty.call(CODEX_PRICING, model)) return CODEX_PRICING[model];
   if (model && Object.prototype.hasOwnProperty.call(CLAUDE_PRICING, model)) return CLAUDE_PRICING[model];

@@ -386,6 +386,37 @@ test('computeGlobalStats counts Codex thread activity without adding token total
   }
 });
 
+test('computeGlobalStats counts Antigravity model requests from its transcripts', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'cockpit-stats-agy-'));
+  try {
+    const logs = path.join(root, 'brain', 'conv-1', '.system_generated', 'logs');
+    await mkdir(logs, { recursive: true });
+    await mkdir(path.join(root, 'brain', 'conv-without-transcript'), { recursive: true });
+    await writeFile(path.join(logs, 'transcript.jsonl'), [
+      { type: 'USER_INPUT', created_at: '2026-12-08T12:00:00Z' },
+      { type: 'PLANNER_RESPONSE', created_at: '2026-12-08T12:00:05Z', model: 'gemini-test', input_tokens: 100, cache_read_tokens: 40, output_tokens: 7 },
+      { type: 'GENERIC', created_at: '2026-12-08T12:00:06Z' },
+      { type: 'CHECKPOINT', created_at: '2026-12-08T12:00:07Z', input_tokens: 3, cache_read_tokens: 0, output_tokens: 1 },
+    ].map((row) => JSON.stringify(row)).join('\n') + '\n{"truncated');
+
+    const stats = await computeGlobalStats(path.join(root, 'no-claude'), {
+      range: 'all',
+      now: Date.parse('2026-12-08T13:00:00Z'),
+      antigravityDataDir: root,
+    });
+
+    const [day] = Object.keys(stats.dailyByProvider);
+    assert.deepEqual(stats.dailyByProvider[day], { antigravity: 2 });
+    assert.equal(stats.perProvider.antigravity.sessions, 1);
+    assert.equal(stats.inputTokens, 103);
+    assert.equal(stats.outputTokens, 8);
+    assert.equal(stats.cacheReadTokens, 40);
+    assert.deepEqual(stats.unpricedModels, ['gemini-test']);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test('computeGlobalStats keeps Claude totals when the Codex scan fails', async () => {
   const claudeRoot = await mkdtemp(path.join(tmpdir(), 'cockpit-stats-codex-fail-'));
   try {
@@ -421,6 +452,26 @@ test('computeGlobalStats sums Claude transcripts across several account dirs', a
     const stats = await computeGlobalStats([path.join(root, 'a'), path.join(root, 'b')], { range: 'all', now: Date.parse('2026-08-20T12:00:00Z'), grokSessionsDir: null, scanCodexSessions: null });
     assert.equal(stats.sessions, 2);
     assert.equal(stats.inputTokens, 20);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('computeGlobalStats splits daily requests per Claude account', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'cockpit-stats-accounts-'));
+  try {
+    for (const [i, name] of ['a', 'b'].entries()) {
+      const dir = path.join(root, name, '-p');
+      await mkdir(dir, { recursive: true });
+      await writeFile(path.join(dir, `${i}${i}${i}${i}${i}${i}${i}${i}-1111-1111-1111-111111111111.jsonl`),
+        (assistantLine('2026-08-20T12:00:00.000Z', 'claude-sonnet-5', { input_tokens: 10, output_tokens: 5 }) + '\n').repeat(i + 1));
+    }
+    const stats = await computeGlobalStats(
+      [{ dir: path.join(root, 'a'), accounts: ['default'] }, { dir: path.join(root, 'b'), accounts: ['work'] }],
+      { range: 'all', now: Date.parse('2026-08-20T12:00:00Z'), grokSessionsDir: null, scanCodexSessions: null },
+    );
+    const day = Object.keys(stats.dailyCounts)[0];
+    assert.deepEqual(stats.dailyByAccount, { claude: { default: { [day]: 1 }, work: { [day]: 2 } } });
   } finally {
     await rm(root, { recursive: true, force: true });
   }

@@ -5,14 +5,17 @@ import { query } from '@anthropic-ai/claude-agent-sdk';
 import { AUTO_ALLOW_MODES } from './permissions.js';
 import {
   readGitGuardSettings,
-  commandHasGitPush,
   commandTripsGuard,
   validateCommitCommand,
 } from './git-commit-guard.js';
 import { createResultEpochTracker } from './result-epoch.js';
 import { rootFolderGuard } from './root-folder-guard.js';
+import { commandDenial, commandConfirmation } from './command-rules.js';
+import { pullGuardDenial, blockedCommandMessage } from './git-pull-guard.js';
 import { claudeSubscriptionEnv } from './claude-subscriptions.js';
 import { createCockpitToolsServer, COCKPIT_TOOLS_SERVER } from './cockpit-tools.js';
+import { createSafetyRecheck } from './claude-safety-recheck.js';
+import { createClaudeTerminalOutput } from './claude-terminal-output.js';
 
 // System-prompt anchor for the /ask cross-session delegation feature -
 // out-of-band confirmation (not part of any one turn, so it can't be
@@ -37,7 +40,7 @@ const ASK_SYSTEM_PROMPT_APPEND = 'This Claude Code session may run inside Prompt
 // re-dispatches it if a consumer is waiting and nothing is in flight - so
 // `pending` only ever holds what's actually queued behind a running turn.
 function createInputQueue() {
-  const pending = []; // { id, message, text } - id/text null for untracked pushes (the startup sentinel)
+  const pending = []; // { id, message, text, onDispatch } - id/text null for untracked pushes (the startup sentinel)
   let waiting = null;
   let closed = false;
   // True while some message has been handed to the SDK with no `result`
@@ -46,28 +49,34 @@ function createInputQueue() {
   // would coalesce into the same CLI result and strand pendingTurns high.
   let inFlight = false;
 
+  // The single point where an entry stops being queued.
+  function take() {
+    const entry = pending.shift();
+    inFlight = true;
+    entry.onDispatch?.();
+    return { value: entry.message, done: false };
+  }
+
   // Hands the head of `pending` to a waiting consumer once nothing else is
   // in flight. Called after every push and resultReceived so a queued
   // message advances the instant the previous result arrives, not only
   // when the SDK happens to call next() again.
   function pump() {
     if (!waiting || pending.length === 0 || inFlight) return;
-    const entry = pending.shift();
-    inFlight = true;
     const resolve = waiting;
     waiting = null;
-    resolve({ value: entry.message, done: false });
+    resolve(take());
   }
 
   return {
-    // `meta` ({id, text}) is how pushInput() makes an entry visible/
+    // `meta` ({id, text, onDispatch}) is how pushInput() makes an entry visible/
     // addressable in the queue; the startup sentinel omits it, and since
     // it's always the very first thing pushed (nothing else can be in
     // flight yet), pump() dispatches it immediately - it never lingers in
     // `pending` long enough to appear tracked or untracked in practice.
     push(userMessage, meta) {
       if (closed) return { queued: false };
-      const entry = { id: meta?.id ?? null, message: userMessage, text: meta?.text ?? null };
+      const entry = { id: meta?.id ?? null, message: userMessage, text: meta?.text ?? null, onDispatch: meta?.onDispatch };
       pending.push(entry);
       pump();
       return { queued: pending.includes(entry) };
@@ -151,9 +160,7 @@ function createInputQueue() {
             return Promise.resolve({ value: undefined, done: true });
           }
           if (pending.length > 0 && !inFlight) {
-            const entry = pending.shift();
-            inFlight = true;
-            return Promise.resolve({ value: entry.message, done: false });
+            return Promise.resolve(take());
           }
           return new Promise((resolve) => {
             waiting = resolve;
@@ -186,13 +193,13 @@ function mergeHooks(base, extra) {
  * CLI doesn't resolve itself - not just ExitPlanMode), `onQueueChange` with
  * the current queue snapshot whenever it changes.
  * `sdkOptions.hooks` appends extra hook matchers per event after cockpit's
- * own (the git commit guard stays first); only the superagent runner passes it.
+ * own (cockpit's hooks stay first); only the superagent runner passes it.
  * `sdkOptions.noPeers` leaves out the cockpit ask_session/list_sessions tools.
  * `sdkOptions.interceptEveryPermission` skips the auto-allow shortcut in
  * canUseTool so every call reaches onApprovalRequest; only the superagent
  * runner passes it.
  */
-export function startSession({ cwd, additionalDirectories, resume, model, effort, subscription, maxThinkingTokens, permissionMode, turnIndexOffset = 0, onMessage, onStateChange, onError, onApprovalRequest, onApprovalCancelled, onQueueChange, onMcpAuthRequest, onMcpAuthResolved, peers, hideBuiltinPeerTools, sdkOptions, queryImpl = query, readGitGuardSettingsImpl = readGitGuardSettings, validateCommitCommandImpl = validateCommitCommand }) {
+export function startSession({ cwd, additionalDirectories, resume, model, effort, subscription, maxThinkingTokens, permissionMode, turnIndexOffset = 0, onMessage, onStateChange, onError, onApprovalRequest, onApprovalCancelled, onQueueChange, onMcpAuthRequest, onMcpAuthResolved, onTerminalOutput, peers, hideBuiltinPeerTools, sdkOptions, queryImpl = query, readGitGuardSettingsImpl = readGitGuardSettings, validateCommitCommandImpl = validateCommitCommand }) {
   const inputQueue = createInputQueue();
   let currentMode = permissionMode || 'default';
   const resultEpoch = createResultEpochTracker();
@@ -232,23 +239,47 @@ export function startSession({ cwd, additionalDirectories, resume, model, effort
     if (sdkOptions?.[key] !== undefined) passthrough[key] = sdkOptions[key];
   }
 
-  // Deliberately a PreToolUse hook, not another canUseTool check: the
-  // SDK skips canUseTool entirely in acceptEdits/bypassPermissions/
-  // dontAsk/auto modes, so a guard living there would silently stop
-  // applying the moment someone cycles modes. Hooks run on every tool call
-  // regardless of permission mode. The guard settings are read on every
-  // Bash call so a settings change takes effect immediately, not on
-  // restart. Extra hooks from sdkOptions.hooks run after this one.
+  const safetyRecheck = createSafetyRecheck({
+    getMode: () => currentMode,
+    setCliMode: (mode) => handle.setPermissionMode(mode),
+    // The CLI is stuck in `default`: report that, so nothing gets auto-allowed
+    // on the strength of an auto-mode classifier that is no longer running.
+    onRestoreError: () => { currentMode = 'default'; },
+  });
+
+  // Keep the guard in Cockpit's SDK callback rather than user-managed
+  // Claude settings. Read the server-wide value on every Bash call so a
+  // settings change takes effect immediately, not on restart.
+  // Extra hooks from sdkOptions.hooks run after these.
   const cockpitHooks = {
+    PostToolBatch: [{ hooks: [safetyRecheck.postToolBatch] }],
     PreToolUse: [
+      { hooks: [safetyRecheck.preToolUse] },
       {
-        matcher: 'Bash',
+        matcher: 'Bash|PowerShell',
+        hooks: [
+          async (hookInput) => {
+            const command = hookInput.tool_input?.command;
+            const pull = await pullGuardDenial(command);
+            const denial = pull || await commandDenial(command, { background: hookInput.tool_input?.run_in_background });
+            if (!denial) return { continue: true };
+            const notice = blockedCommandMessage(command, denial);
+            if (!pull) delete notice.cockpit_popup; // routine blocks stay in the transcript
+            onMessage(notice);
+            return { continue: true, hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: denial } };
+          },
+        ],
+      },
+      {
+        matcher: 'Bash|PowerShell',
         hooks: [
           async (hookInput) => {
             const command = hookInput.tool_input?.command;
             const rootDenial = await rootFolderGuard(command, hookInput.cwd || cwd);
             if (rootDenial) return { continue: true, hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: rootDenial } };
-            if (commandHasGitPush(command)) {
+            const confirmation = await commandConfirmation(command, hookInput.cwd || cwd, { background: hookInput.tool_input?.run_in_background });
+            if (confirmation) {
+              const { denial: refusal, ...prompt } = confirmation;
               const requestId = randomUUID();
               const allowPush = await new Promise((resolve) => {
                 if (!onApprovalRequest) {
@@ -260,9 +291,7 @@ export function startSession({ cwd, additionalDirectories, resume, model, effort
                   onApprovalRequest({
                     requestId,
                     approvalKind: 'git-push',
-                    toolName: 'GitPush',
-                    displayName: 'Git push',
-                    title: 'Review this Git push',
+                    ...prompt,
                     input: { command, cwd },
                   });
                 } catch {
@@ -276,7 +305,7 @@ export function startSession({ cwd, additionalDirectories, resume, model, effort
                   hookSpecificOutput: {
                     hookEventName: 'PreToolUse',
                     permissionDecision: 'deny',
-                    permissionDecisionReason: 'The Git push was blocked in Cockpit.',
+                    permissionDecisionReason: refusal,
                   },
                 };
               }
@@ -360,17 +389,20 @@ ${sdkOptions.appendSystemPrompt}` : ASK_SYSTEM_PROMPT_APPEND },
       // gated call routes through here for a real one-off decision.
       // `AUTO_ALLOW_MODES` is consulted first so those modes stay silent.
       canUseTool: async (toolName, input, opts) => {
-        // AskUserQuestion always needs a real human answer, regardless of
-        // mode - auto-allowing it the way acceptEdits/bypassPermissions/etc.
-        // auto-allow everything else just passes `input` straight back
-        // unmodified, which the tool reads as "the user did not answer the
-        // questions" (its `answers` field stays empty). Confirmed live: this
-        // was the actual root cause of the tool "not working at all" -
-        // nothing was suppressing it, the client just never rendered
-        // anything for the human to answer, so calls either parked forever
-        // (no click ever came) or resolved to an empty answer (a click on
-        // the old generic allow/deny banner, which set no updatedInput).
-        if (!sdkOptions?.interceptEveryPermission && toolName !== 'AskUserQuestion' && (AUTO_ALLOW_MODES.has(currentMode) || alwaysAllowTools.has(toolName))) {
+        // AskUserQuestion always needs a real human answer - auto-allowing
+        // it the way other modes auto-allow everything else just passes
+        // `input` straight back, which the tool reads as "user did not
+        // answer" (empty `answers`), so it either parks forever or silently
+        // resolves empty instead of prompting. Superagent workers set
+        // sdkOptions.interceptEveryPermission so every ask reaches onApprovalRequest.
+        // A safety-check ask is the CLI insisting on a person, in any mode.
+        // A compound command reports 'subcommandResults', with a reason only
+        // when a safety check is nested inside it.
+        const safetyCheck = opts.decisionReasonType === 'safetyCheck'
+          || (opts.decisionReasonType === 'subcommandResults' && Boolean(opts.decisionReason));
+        const downgraded = safetyRecheck.isDowngraded();
+        if (safetyRecheck.isDowngradedFor(opts.toolUseID)) safetyRecheck.restore();
+        if (!sdkOptions?.interceptEveryPermission && toolName !== 'AskUserQuestion' && !safetyCheck && !downgraded && (AUTO_ALLOW_MODES.has(currentMode) || alwaysAllowTools.has(toolName))) {
           return { behavior: 'allow', updatedInput: input };
         }
         return new Promise((resolve) => {
@@ -387,7 +419,8 @@ ${sdkOptions.appendSystemPrompt}` : ASK_SYSTEM_PROMPT_APPEND },
           }
           pendingApprovals.set(requestId, { resolve, toolName, detach: () => signal?.removeEventListener('abort', cancel) });
           signal?.addEventListener('abort', cancel, { once: true });
-          onApprovalRequest?.({ requestId, toolName, input, title: opts.title, displayName: opts.displayName });
+          const title = opts.title || (safetyCheck ? `Safety check: ${opts.decisionReason}` : undefined);
+          onApprovalRequest?.({ requestId, toolName, input, title, displayName: opts.displayName, ...(safetyCheck ? { safetyCheck: true } : {}) });
         });
       },
       // MCP "needs-auth" badge. Only 'url' (OAuth-style) elicitation is
@@ -427,6 +460,8 @@ ${sdkOptions.appendSystemPrompt}` : ASK_SYSTEM_PROMPT_APPEND },
     isSynthetic: true,
   });
 
+  const getTaskOutput = typeof handle.getTaskOutput === 'function' ? handle.getTaskOutput.bind(handle) : null;
+  const terminal = onTerminalOutput && createClaudeTerminalOutput(onTerminalOutput, getTaskOutput);
   onStateChange('starting');
 
   (async () => {
@@ -451,23 +486,22 @@ ${sdkOptions.appendSystemPrompt}` : ASK_SYSTEM_PROMPT_APPEND },
           onQueueChange?.(inputQueue.list());
           continue; // priming-sentinel artifact, not a real turn
         }
+        terminal?.update(message);
         if (message.type === 'system' && message.subtype === 'init') {
           currentMode = message.permissionMode; // resumed sessions may not start in `default`
           onStateChange(pendingTurns > 0 ? 'running' : 'idle');
+        } else if (message.type === 'system' && message.subtype === 'permission_denied') {
+          safetyRecheck.noteDenied(message);
         } else if (message.type === 'system' && message.subtype === 'status' && message.permissionMode) {
+          // Our own one-call switch to `default` is not a session mode change.
+          if (safetyRecheck.isDowngraded()) continue;
           // The CLI can move itself out of the mode we started/set it to
           // (e.g. accepting a plan exits `plan`) without a setMode() call
           // from us - `init` alone misses that. This is the SDK's own
           // authoritative signal for it.
           currentMode = message.permissionMode;
         } else if (message.type === 'result') {
-          // resultReceived() clears the in-flight gate and immediately
-          // hands the next queued entry to the SDK, shrinking `pending`
-          // right here - without this, a queued turn that starts running
-          // the ordinary way never tells the client, so the queue panel
-          // keeps showing it as queued until some unrelated edit broadcasts.
-          inputQueue.resultReceived();
-          onQueueChange?.(inputQueue.list());
+          safetyRecheck.endTurn();
           const consumed = resultEpoch.consumeFifo();
           resultEpoch.applyResultStamp(message, consumed);
           // A stale result belongs to a force-idled generation whose
@@ -481,6 +515,11 @@ ${sdkOptions.appendSystemPrompt}` : ASK_SYSTEM_PROMPT_APPEND },
           // onStateChange broadcasts synchronously - calling it first
           // shipped a corrected state with a stale count nothing then fixed.
           onMessage(message);
+          // Only now: this hands the next queued entry to the SDK and echoes
+          // its prompt, which must land after this result in the transcript.
+          // The broadcast tells the queue panel that entry left the queue.
+          inputQueue.resultReceived();
+          onQueueChange?.(inputQueue.list());
           onStateChange(pendingTurns > 0 ? 'running' : 'idle');
           continue; // already delivered above - skip the generic onMessage(message) below
         } else if (message.type === 'system' && message.subtype === 'elicitation_complete') {
@@ -507,6 +546,8 @@ ${sdkOptions.appendSystemPrompt}` : ASK_SYSTEM_PROMPT_APPEND },
       inputQueue.close(); // same - a pushInput() after this silently no-ops instead of piling up unread
       onStateChange('error');
       onError(err);
+    } finally {
+      terminal?.close();
     }
   })();
 
@@ -532,15 +573,19 @@ ${sdkOptions.appendSystemPrompt}` : ASK_SYSTEM_PROMPT_APPEND },
     // stable id of its own - see the comment on user_message_uuid above).
     const queueId = randomUUID();
     const meta = resultEpoch.push(queueId);
-    const { queued } = inputQueue.push(wireMessage, { id: queueId, text });
-
-    // The CLI never echoes the prompt back on the output stream, so
-    // without this local echo the transcript pane never shows what was
-    // sent. Echoed unconditionally, queued or not - removeQueued() below
-    // only un-queues it, it doesn't retract this echo.
-    turnCounter += 1;
     pendingTurns += 1;
-    onMessage({ ...wireMessage, turnIndex: turnCounter, queueId, _cockpitEpoch: meta.epoch, _cockpitQueueId: queueId });
+    // The CLI never echoes the prompt back on the output stream, so without
+    // this local echo the transcript pane never shows what was sent. It waits
+    // for dispatch: until then the prompt lives in the queue panel only, and a
+    // dropped one never reaches the transcript or takes a turn number.
+    const { queued } = inputQueue.push(wireMessage, {
+      id: queueId,
+      text,
+      onDispatch: () => {
+        turnCounter += 1;
+        onMessage({ ...wireMessage, turnIndex: turnCounter, queueId, _cockpitEpoch: meta.epoch, _cockpitQueueId: queueId });
+      },
+    });
     onStateChange('running');
     if (queued) onQueueChange?.(inputQueue.list());
     // Cross-session delegation: the registry needs this to correlate a
@@ -593,6 +638,7 @@ ${sdkOptions.appendSystemPrompt}` : ASK_SYSTEM_PROMPT_APPEND },
   }
 
   function close() {
+    terminal?.close();
     // Same reasoning as interrupt() below: anything in `pending` was never
     // sent to the CLI, so draining it locally is the only cleanup needed -
     // without this, a queued turn would vanish with no result and no
@@ -619,6 +665,7 @@ ${sdkOptions.appendSystemPrompt}` : ASK_SYSTEM_PROMPT_APPEND },
   }
 
   async function setMode(mode) {
+    safetyRecheck.cancel();
     await handle.setPermissionMode(mode);
     currentMode = mode;
   }

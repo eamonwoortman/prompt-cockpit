@@ -74,8 +74,7 @@ const ACTIONS = {
   // websocket connections alive, unlike closing it. No body: there is
   // nothing to choose, just "stop now" (mirrors Grok CLI's Esc / Ctrl+C).
   'POST interrupt': async ({ id }) => {
-    await registry.interruptTurn(id);
-    return {};
+    return { dropped: await registry.interruptTurn(id) };
   },
 
   // Manual last-resort unstick (see registry.forceIdle's own comment) -
@@ -84,8 +83,7 @@ const ACTIONS = {
   // all - it's for exactly the case where interrupt already ran (or
   // there's nothing left to interrupt) and the counter is still stuck.
   'POST force-idle': async ({ id }) => {
-    await registry.forceIdle(id);
-    return {};
+    return { dropped: await registry.forceIdle(id) };
   },
 
   // Same shape as the 'commands' route below (Query.supportedCommands) -

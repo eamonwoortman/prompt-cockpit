@@ -20,6 +20,8 @@ export function initApprovalPanel({
   gitPushModal,
   gitPushCommandEl,
   gitPushErrorEl,
+  gitPushTitleEl,
+  gitPushMessageEl,
   gitPushAllowBtn,
   gitPushBlockBtn,
   detailPane,
@@ -82,6 +84,9 @@ export function initApprovalPanel({
       const lines = [request.input?.command || 'git push'];
       if (request.input?.cwd) lines.push(`folder: ${request.input.cwd}`);
       if (gitPushCommandEl) gitPushCommandEl.textContent = lines.join('\n');
+      // The same dialog serves the other command checks.
+      if (gitPushTitleEl) gitPushTitleEl.textContent = request.heading || 'Confirm Git push';
+      if (gitPushMessageEl) gitPushMessageEl.textContent = request.message || '';
       if (gitPushErrorEl) {
         gitPushErrorEl.hidden = true;
         gitPushErrorEl.textContent = '';

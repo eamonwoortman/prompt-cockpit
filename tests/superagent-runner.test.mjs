@@ -2107,6 +2107,7 @@ test('a live session\'s asks reach the user', async () => {
     assert.deepEqual(registry.get(sessionId).pendingApprovals.map((r) => r.toolName), ['AskUserQuestion'], 'not decided: it reaches the user');
     assert.deepEqual(await worker.emitApprovalRequest({ file_path: 'a.md' }, 'Edit'), { behavior: 'allow', updatedInput: { file_path: 'a.md' } });
     assert.equal(runner.onApprovalRequest({ row: registry.get(sessionId), request: { approvalKind: 'git-push', toolName: 'GitPush', input: { command: 'git push' } } }), null, 'a git push is always the user\'s call');
+    assert.equal(runner.onApprovalRequest({ row: registry.get(sessionId), request: { toolName: 'Bash', safetyCheck: true, input: { command: 'rm -rf x' } } }), null, 'a CLI safety check is always the user\'s call');
 
     const job2 = await newJob('j2');
     await runner.launch(job2, launchAction());

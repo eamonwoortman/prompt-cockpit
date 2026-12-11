@@ -169,6 +169,25 @@ export function registerSessionRoutes(router, { isSupervisorOwned, sessionPolicy
     return respondJson(res, 200, { ...registry.toSummary(row), ...capabilities(id) });
   });
 
+  router.get('/api/sessions/:id/terminal', async (req, res, url, { id }) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const row = registry.get(id);
+    if (!row) return respondJson(res, 404, { error: 'Session is closed' });
+    if (!registry.checkToken(id, extractToken(req, url))) {
+      return respondJson(res, 401, { error: 'invalid or missing session token' });
+    }
+    if (!row.terminalOutput) return respondJson(res, 404, { error: 'Terminal output is unavailable' });
+    const after = url.searchParams.has('after') ? Number(url.searchParams.get('after')) : undefined;
+    const before = url.searchParams.has('before') ? Number(url.searchParams.get('before')) : undefined;
+    const valid = (value) => value === undefined || (Number.isSafeInteger(value) && value >= 0);
+    if (!valid(after) || !valid(before) || (after !== undefined && before !== undefined)) {
+      return respondJson(res, 400, { error: 'Invalid terminal cursor' });
+    }
+    const page = await row.terminalOutput.read({ after, before });
+    if (registry.get(id) !== row) return respondJson(res, 404, { error: 'Session is closed' });
+    return respondJson(res, 200, page);
+  });
+
   router.delete('/api/sessions/:id', async (req, res, url, { id }) => {
     const row = registry.get(id);
     if (!row) return respondJson(res, 404, { error: `unknown session: ${id}` });

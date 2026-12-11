@@ -24,13 +24,21 @@ export function initFilePicker({ textarea, dropdown, getSessionId, getSessionTok
   let rightActiveIndex = -1; // keyboard-highlighted row within the right pane
   let atStart = -1; // index of the `@` that opened the current query
 
+  let pasteStart = 0; // caret position just before the latest paste
+
+  textarea.addEventListener('beforeinput', (event) => {
+    if (event.inputType === 'insertFromPaste') pasteStart = textarea.selectionStart;
+  });
   textarea.addEventListener('input', onInput);
   textarea.addEventListener('keydown', onKeydown, true); // capture: run before compose.js's Enter handler
   textarea.addEventListener('blur', () => setTimeout(close, 150)); // let a click on the dropdown land first
 
-  function onInput() {
+  function onInput(event) {
     const token = currentToken();
-    if (token === null) {
+    // An `@` that arrived inside pasted text is content, not a request for
+    // files. Pasting a query after a typed `@` still searches.
+    const pastedAt = event?.inputType === 'insertFromPaste' && atStart >= pasteStart;
+    if (token === null || pastedAt) {
       close();
       return;
     }
@@ -190,6 +198,7 @@ export function initFilePicker({ textarea, dropdown, getSessionId, getSessionTok
   }
 
   function close() {
+    clearTimeout(debounceTimer); // a pending search would reopen the dropdown
     isOpen = false;
     dropdown.classList.remove('show');
     foldersEl.innerHTML = '';

@@ -129,8 +129,29 @@ function startFakeSession(overrides = {}) {
   return { handle, session, messages, states, getOptions: () => capturedOptions };
 }
 
+// For tests that need prompts to be taken, which is when they are echoed.
+function startConsumingSession(overrides = {}) {
+  const messages = [];
+  let handle;
+  const session = startSession({
+    cwd: '/tmp',
+    queryImpl: (opts) => { handle = fakeQueryHandleConsuming(opts.prompt); return handle; },
+    onMessage: (msg) => messages.push(msg),
+    onStateChange: () => {},
+    onError: () => {},
+    onApprovalRequest: () => {},
+    ...overrides,
+  });
+  return { handle, session, messages };
+}
+
+async function finishTurn(handle) {
+  handle.push({ type: 'result', subtype: 'success', num_turns: 1 });
+  await flush();
+}
+
 test('turnIndex counts pushInput() calls starting from turnIndexOffset', async () => {
-  const { handle, session, messages } = startFakeSession({ turnIndexOffset: 5 });
+  const { handle, session, messages } = startConsumingSession({ turnIndexOffset: 5 });
   await initHandle(handle);
 
   session.pushInput('first');
@@ -138,6 +159,7 @@ test('turnIndex counts pushInput() calls starting from turnIndexOffset', async (
   assert.deepEqual(turnIndexes(), [6]);
 
   session.pushInput('second');
+  await finishTurn(handle);
   assert.deepEqual(turnIndexes(), [6, 7]);
 });
 
@@ -165,7 +187,7 @@ test('Claude commit guard rejects a commit message outside the scoped format', a
     }),
   });
   const options = getOptions();
-  const bashHook = options.hooks.PreToolUse.find((entry) => entry.matcher === 'Bash').hooks[0];
+  const bashHook = options.hooks.PreToolUse.filter((entry) => entry.matcher === 'Bash|PowerShell').at(-1).hooks[0];
   const direct = await bashHook({ tool_input: { command: 'git commit -m "fix"' } });
   assert.equal(direct.hookSpecificOutput.permissionDecision, 'deny');
   assert.match(direct.hookSpecificOutput.permissionDecisionReason, /scoped format/);
@@ -175,18 +197,20 @@ test('a conversation_reset message (/clear) resets turnIndex back to 1, not the 
   // Regression test for the residual rewind edge: /clear starts a fresh
   // conversation, so turnCounter has to restart with it or every rewind
   // button minted afterward indexes against the wrong transcript position.
-  const { handle, session, messages } = startFakeSession({ turnIndexOffset: 3 });
+  const { handle, session, messages } = startConsumingSession({ turnIndexOffset: 3 });
   await initHandle(handle);
 
   session.pushInput('pre-clear turn');
   const turnIndexes = () => messages.filter((m) => 'turnIndex' in m).map((m) => m.turnIndex);
   assert.deepEqual(turnIndexes(), [4]);
 
+  await finishTurn(handle);
   handle.push({ type: 'conversation_reset', new_conversation_id: 'c2', session_id: 's1', uuid: 'u1' });
   await flush();
 
   session.pushInput('post-clear turn one');
   session.pushInput('post-clear turn two');
+  await finishTurn(handle);
   assert.deepEqual(turnIndexes(), [4, 1, 2]);
 });
 
@@ -197,13 +221,12 @@ test('a conversation_reset message (/clear) resets turnIndex back to 1, not the 
 // behind a still-running one would be. Good enough to test the queue
 // mutations in isolation without wiring a second fake consumer loop.
 test('listQueue/removeQueued/reorderQueue/sendNow manage the visible input queue', async () => {
-  const { handle, session, messages, states } = startFakeSession();
+  const { handle, session, states } = startFakeSession();
   await initHandle(handle);
 
-  session.pushInput('first');
-  session.pushInput('second');
-  session.pushInput('third');
-  const [id1, id2, id3] = messages.filter((m) => 'queueId' in m).map((m) => m.queueId);
+  const id1 = session.pushInput('first');
+  const id2 = session.pushInput('second');
+  const id3 = session.pushInput('third');
   assert.equal(session.listQueue().length, 3);
   assert.deepEqual(session.listQueue().map((e) => e.text), ['first', 'second', 'third']);
 
@@ -240,7 +263,7 @@ test('listQueue/removeQueued/reorderQueue/sendNow manage the visible input queue
 // human ever seeing the question. It must always reach onApprovalRequest
 // instead, regardless of mode, same as it would in `default`/`plan`.
 test('interrupt() calls the SDK handle without closing the input queue - pushInput still works after', async () => {
-  const { handle, session, messages } = startFakeSession();
+  const { handle, session, messages } = startConsumingSession();
   await initHandle(handle);
 
   await session.interrupt();
@@ -703,11 +726,12 @@ test('sdkOptions.hooks adds events after the cockpit hooks without replacing the
   const extraBash = async () => ({ continue: true });
   const { getOptions } = startFakeSession({ sdkOptions: { hooks: { PreCompact: [{ hooks: [preCompact] }], PreToolUse: [{ matcher: 'Bash', hooks: [extraBash] }] } } });
   const { hooks } = getOptions();
+  const own = startFakeSession().getOptions().hooks;
   assert.equal(hooks.PreCompact[0].hooks[0], preCompact);
-  assert.equal(hooks.PreToolUse.length, 2);
-  assert.equal(hooks.PreToolUse[0].matcher, 'Bash');
-  assert.notEqual(hooks.PreToolUse[0].hooks[0], extraBash, 'cockpit git guard stays first');
-  assert.equal(hooks.PreToolUse[1].hooks[0], extraBash);
+  assert.equal(hooks.PreToolUse.length, own.PreToolUse.length + 1);
+  assert.deepEqual(hooks.PreToolUse.slice(0, -1).map((entry) => entry.matcher), own.PreToolUse.map((entry) => entry.matcher), 'cockpit hooks stay first');
+  assert.equal(hooks.PreToolUse.at(-1).hooks[0], extraBash);
+  assert.equal(hooks.PostToolBatch.length, own.PostToolBatch.length);
   assert.equal('interceptEveryPermission' in getOptions(), false);
 });
 
@@ -722,8 +746,8 @@ test('sdkOptions.interceptEveryPermission routes an auto-mode tool call to onApp
 // Regression guard: passes before and after this task.
 test('no sdkOptions keeps the cockpit hooks and auto-allow exactly as before', async () => {
   const { getOptions } = startFakeSession({ permissionMode: 'auto' });
-  assert.deepEqual(Object.keys(getOptions().hooks), ['PreToolUse']);
-  assert.equal(getOptions().hooks.PreToolUse.length, 1);
+  assert.deepEqual(Object.keys(getOptions().hooks), ['PostToolBatch', 'PreToolUse']);
+  assert.deepEqual(getOptions().hooks.PreToolUse.map((entry) => entry.matcher), [undefined, 'Bash|PowerShell', 'Bash|PowerShell']);
   assert.deepEqual(await getOptions().canUseTool('Bash', { command: 'ls' }, {}), { behavior: 'allow', updatedInput: { command: 'ls' } });
 });
 
@@ -751,4 +775,118 @@ test('sdkOptions.noPeers leaves out the cockpit MCP server, and worker disallowe
 test('additionalDirectories from the server and from sdkOptions add up', () => {
   const opts = startFakeSession({ additionalDirectories: ['/a'], sdkOptions: { additionalDirectories: ['/b'] } }).getOptions();
   assert.deepEqual(opts.additionalDirectories, ['/a', '/b']);
+});
+
+// A fake handle that records mode switches, plus the hook callbacks the CLI
+// would invoke around an auto-mode safety-check refusal.
+async function startSafetySession(mode) {
+  const approvals = [];
+  const fake = startFakeSession({ permissionMode: mode, onApprovalRequest: (r) => approvals.push(r) });
+  const modes = [];
+  fake.handle.setPermissionMode = async (m) => { modes.push(m); };
+  await initHandle(fake.handle);
+  fake.handle.push({ type: 'system', subtype: 'status', permissionMode: mode });
+  await flush();
+  const runHooks = async (event, input) => {
+    const outputs = [];
+    for (const entry of fake.getOptions().hooks[event] || []) {
+      if (entry.matcher) continue;
+      for (const hook of entry.hooks) outputs.push(await hook(input));
+    }
+    return outputs;
+  };
+  return { ...fake, approvals, modes, runHooks };
+}
+
+const RM = { command: 'rm -rf "$D"/*', description: 'clean' };
+
+async function refuseOnce({ handle, runHooks }) {
+  await runHooks('PreToolUse', { tool_name: 'Bash', tool_input: RM, tool_use_id: 't1' });
+  handle.push({ type: 'system', subtype: 'permission_denied', tool_name: 'Bash', tool_use_id: 't1', decision_reason_type: 'safetyCheck' });
+  await flush();
+  return runHooks('PostToolBatch', { tool_calls: [{ tool_use_id: 't1' }] });
+}
+
+test('a safety-check ask reaches the operator even in bypassPermissions', async () => {
+  const { approvals, getOptions } = await startSafetySession('bypassPermissions');
+  getOptions().canUseTool('Bash', RM, { decisionReasonType: 'safetyCheck', decisionReason: 'Dangerous rm', toolUseID: 't1' });
+  assert.equal(approvals.length, 1);
+  assert.match(approvals[0].title, /Dangerous rm/);
+  assert.equal(approvals[0].safetyCheck, true);
+});
+
+test('an auto-mode safety refusal is re-issued and then asked, untimed, with auto restored', async () => {
+  const ctx = await startSafetySession('auto');
+  const outputs = await refuseOnce(ctx);
+  assert.match(outputs[0]?.hookSpecificOutput?.additionalContext || '', /Re-issue/);
+  assert.deepEqual(ctx.modes, []);
+
+  await ctx.runHooks('PreToolUse', { tool_name: 'Bash', tool_input: { ...RM, description: 'again' }, tool_use_id: 't2' });
+  assert.deepEqual(ctx.modes, ['default']);
+  // The CLI echoes the temporary switch; it must not become the session mode.
+  ctx.handle.push({ type: 'system', subtype: 'status', permissionMode: 'default' });
+  await flush();
+  assert.equal(ctx.session.getMode(), 'auto');
+
+  // A concurrent call evaluated while downgraded must not skip the classifier.
+  ctx.getOptions().canUseTool('Write', { path: 'x' }, { toolUseID: 'other' });
+  assert.equal(ctx.approvals.length, 1);
+
+  ctx.getOptions().canUseTool('Bash', RM, { decisionReasonType: 'safetyCheck', toolUseID: 't2' });
+  assert.equal(ctx.approvals.length, 2);
+  await flush();
+  assert.deepEqual(ctx.modes, ['default', 'auto']);
+});
+
+async function refuseCall({ handle, runHooks }, id, command, { batch = true } = {}) {
+  await runHooks('PreToolUse', { tool_name: 'Bash', tool_input: { command }, tool_use_id: id });
+  handle.push({ type: 'system', subtype: 'permission_denied', tool_name: 'Bash', tool_use_id: id, decision_reason_type: 'safetyCheck' });
+  await flush();
+  if (!batch) return null;
+  const outputs = await runHooks('PostToolBatch', { tool_calls: [{ tool_use_id: id }] });
+  return outputs[0]?.hookSpecificOutput;
+}
+
+test('a note owed by an interrupted batch is not attached to a later, unrelated batch', async () => {
+  const ctx = await startSafetySession('auto');
+  await refuseCall(ctx, 't1', 'rm -rf a', { batch: false });
+  const outputs = await ctx.runHooks('PostToolBatch', { tool_calls: [{ tool_use_id: 't9' }] });
+  assert.equal(outputs[0]?.hookSpecificOutput, undefined);
+});
+
+test('retry notes are capped per turn, even when each refused call differs', async () => {
+  const ctx = await startSafetySession('auto');
+  const notes = [];
+  for (let i = 0; i < 5; i += 1) notes.push(Boolean(await refuseCall(ctx, `t${i}`, `rm -rf v${i}`)));
+  assert.deepEqual(notes, [true, true, true, false, false]);
+  ctx.handle.push({ type: 'result', num_turns: 1 });
+  await flush();
+  assert.ok(await refuseCall(ctx, 'next', 'rm -rf next'));
+});
+
+test('a failed switch to default does not leave the session treated as downgraded', async () => {
+  const ctx = await startSafetySession('auto');
+  await refuseOnce(ctx);
+  ctx.handle.setPermissionMode = async () => { throw new Error('nope'); };
+  await assert.rejects(() => ctx.runHooks('PreToolUse', { tool_name: 'Bash', tool_input: RM, tool_use_id: 't2' }));
+  ctx.session.resolveApproval('none', {});
+  ctx.handle.push({ type: 'system', subtype: 'status', permissionMode: 'plan' });
+  await flush();
+  assert.equal(ctx.session.getMode(), 'plan');
+});
+
+test('a safety check nested in a compound command reaches the operator too', async () => {
+  const { approvals, getOptions } = await startSafetySession('bypassPermissions');
+  getOptions().canUseTool('Bash', RM, { decisionReasonType: 'subcommandResults', decisionReason: 'Dangerous rm', toolUseID: 't1' });
+  assert.equal(approvals.length, 1);
+  getOptions().canUseTool('Bash', RM, { decisionReasonType: 'subcommandResults', toolUseID: 't2' });
+  assert.equal(approvals.length, 1);
+});
+
+test('auto is restored after the batch if the re-issued command never asks, and the note is not repeated', async () => {
+  const ctx = await startSafetySession('auto');
+  await refuseOnce(ctx);
+  const again = await refuseOnce(ctx);
+  assert.deepEqual(ctx.modes, ['default', 'auto']);
+  assert.equal(again[0]?.hookSpecificOutput, undefined);
 });

@@ -17,6 +17,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { resolveCodexSpawnAsync } from './codex-app-server.js';
 import { runGrokCommand, parseJsonOutput } from './grok-cli.js';
+import { runAntigravityCommand } from './antigravity-cli.js';
 import { readServerSettings, updateServerSettings } from './server-settings.js';
 
 export const NOTIFY_INTERVAL_MS = 4 * 60 * 60 * 1000;
@@ -26,7 +27,7 @@ const SDK_PACKAGE = '@anthropic-ai/claude-agent-sdk';
 const CODEX_PACKAGE = '@openai/codex';
 const REPO_ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
 
-export const UPDATE_CHECK_TOOLS = ['claude', 'codex', 'grok'];
+export const UPDATE_CHECK_TOOLS = ['claude', 'codex', 'grok', 'antigravity'];
 
 const VERSION_RE = /\d+\.\d+\.\d+/;
 
@@ -109,6 +110,18 @@ const PROBES = {
       command: 'grok update',
       note: 'New Grok tabs pick it up; open tabs keep the old version.',
       label: 'Grok CLI',
+    };
+  },
+  antigravity: async ({ runAntigravity = runAntigravityCommand } = {}) => {
+    const out = await runAntigravity(['--version'], { timeoutMs: 5000 });
+    const match = String(out || '').match(VERSION_RE);
+    if (!match) throw new Error('agy --version printed no version');
+    return {
+      current: match[0],
+      latest: match[0],
+      command: 'agy update',
+      note: 'New Antigravity tabs pick it up; open tabs keep the old version.',
+      label: 'Antigravity CLI',
     };
   },
 };
@@ -203,3 +216,20 @@ export function createUpdateChecker({ now = Date.now, probes = PROBES, deps = {}
 }
 
 export const updateChecker = createUpdateChecker();
+
+// On-demand report for the terminal: one line per tool. It was asked for, so
+// it skips the popup's cache and quiet window, and a failed check is shown.
+// A CLI that isn't installed (spawn ENOENT) is left out.
+export async function updateReport({ probes = PROBES, deps = {} } = {}) {
+  const lines = await Promise.all(UPDATE_CHECK_TOOLS.map(async (tool) => {
+    try {
+      const { current, latest, command, note, label } = await probes[tool](deps);
+      if (!isNewerVersion(latest, current)) return `${label}: up to date (${current})`;
+      return `${label}: an update is available (${current} -> ${latest}). To update, run: ${command}\n  ${note}`;
+    } catch (err) {
+      if (err.code === 'ENOENT') return null;
+      return `${tool}: could not check (${err.message || err})`;
+    }
+  }));
+  return lines.filter(Boolean);
+}

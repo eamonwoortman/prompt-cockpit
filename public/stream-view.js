@@ -932,18 +932,15 @@ function setGroupExpanded(group, expanded) {
   renderGroupSummary(group);
 }
 
-// { lines } (diff output) -> one colored div per line, reusing
-// diff-view.js's classes. `hint` is unused today but kept since renderBody
-// is also reused as a generic content renderer elsewhere. Above this many
-// changed rows a diff renders collapsed behind a toggle instead of pushing
-// the rest of the transcript off screen.
+// Long transcript diffs start collapsed so they don't push the rest of
+// the transcript off screen.
 const DIFF_COLLAPSE_THRESHOLD = 40;
 
 export function renderBody(body, content, hint = null, markdown = false) {
   if (content && typeof content === 'object' && Array.isArray(content.lines)) {
     body.className = 'body';
     body.textContent = '';
-    renderDiffLines(body, content.lines, content.lang);
+    renderDiffLines(body, content.lines, content.lang, content.onLineSelect);
     return;
   }
   if (content && typeof content === 'object' && typeof content.code === 'string') {
@@ -981,10 +978,13 @@ export function renderBody(body, content, hint = null, markdown = false) {
 // the row; rows without one (header, `@@ edit N @@`, summary) render as
 // plain divs. `lang` highlights each row independently, which can
 // occasionally mis-highlight at a fragment's edge - an accepted tradeoff.
-function renderDiffLines(body, lines, lang) {
+function renderDiffLines(body, lines, lang, onLineSelect) {
+  const appendRows = (target) => lines.forEach((line, index) => {
+    target.append(renderDiffRow(line, lang, onLineSelect && ((event) => onLineSelect(index, event))));
+  });
   const diffLineCount = lines.filter((l) => l.lineNo != null).length;
-  if (diffLineCount <= DIFF_COLLAPSE_THRESHOLD) {
-    for (const line of lines) body.append(renderDiffRow(line, lang));
+  if (onLineSelect || diffLineCount <= DIFF_COLLAPSE_THRESHOLD) {
+    appendRows(body);
     return;
   }
 
@@ -997,7 +997,7 @@ function renderDiffLines(body, lines, lang) {
 
   const diffWrap = document.createElement('div');
   diffWrap.hidden = true;
-  for (const line of lines) diffWrap.append(renderDiffRow(line, lang));
+  appendRows(diffWrap);
 
   let expanded = false;
   const toggleExpanded = () => {
@@ -1015,7 +1015,7 @@ function renderDiffLines(body, lines, lang) {
   body.append(toggle, diffWrap);
 }
 
-function renderDiffRow(line, lang) {
+function renderDiffRow(line, lang, onSelect) {
   const div = document.createElement('div');
   if (line.lineNo == null) {
     div.textContent = line.text;
@@ -1023,9 +1023,15 @@ function renderDiffRow(line, lang) {
     return div;
   }
   div.className = `diff-row ${line.cls}`;
-  const gutter = document.createElement('span');
+  const gutter = document.createElement(onSelect ? 'button' : 'span');
   gutter.className = 'diff-gutter';
   gutter.textContent = String(line.lineNo);
+  if (onSelect) {
+    gutter.type = 'button';
+    gutter.setAttribute('aria-label', `Select ${line.cls === 'diff-del' ? 'old' : 'new'} line ${line.lineNo}`);
+    gutter.setAttribute('aria-pressed', 'false');
+    gutter.addEventListener('click', onSelect);
+  }
   const marker = document.createElement('span');
   marker.className = 'diff-marker';
   marker.textContent = line.cls === 'diff-add' ? '+' : line.cls === 'diff-del' ? '-' : ' ';

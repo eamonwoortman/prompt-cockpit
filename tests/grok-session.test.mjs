@@ -5,6 +5,8 @@ import { mkdtemp } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { startGrokSession, rewindGrokSession } from '../src/grok-session.js';
+import { createTerminalOutput } from '../src/terminal-output.js';
+import { createGrokTerminalOutput } from '../src/grok-terminal-output.js';
 
 // startGrokSession() falls back to getChildTracker()'s real singleton
 // whenever no tracker is injected (there is no override point here at all -
@@ -96,6 +98,65 @@ function startFake(overrides = {}, connectOpts = {}) {
   });
   return { session, messages, states, errors, approvals, fake };
 }
+
+test('Grok shell snapshots reach the terminal live without repeating output', async () => {
+  const terminal = createTerminalOutput();
+  const hold = {};
+  const { session, fake, messages } = startFake({ onTerminalOutput: terminal.accept }, { hangPrompt: hold });
+  await flush();
+  session.pushInput('compile');
+  await flush();
+  const send = (update) => fake.notificationHandler.fn('session/update', {
+    update: { toolCallId: 'shell', ...update },
+  });
+  const snapshot = (status, text) => {
+    const output = [...Buffer.from(text)];
+    send({ sessionUpdate: 'tool_call_update', status, rawOutput: {
+      type: 'Bash', output, total_bytes: output.length, exit_code: status === 'completed' ? 0 : null,
+    } });
+  };
+  send({ sessionUpdate: 'tool_call', rawInput: { command: 'compile' },
+    _meta: { 'x.ai/tool': { kind: 'execute', name: 'run_terminal_command' } } });
+  send({ sessionUpdate: 'tool_call_update', kind: 'execute',
+    content: [{ type: 'text', text: 'Command description' }] });
+  snapshot('in_progress', 'first\n');
+  snapshot('in_progress', 'first\n');
+  const live = await terminal.read();
+  assert.deepEqual(live.running, ['compile']);
+  assert.equal(live.chunks.map(({ text }) => text).join(''), '\n$ compile\nfirst\n');
+  assert.equal(messages.some((msg) => msg.message?.content?.[0]?.type === 'tool_result'), false);
+
+  snapshot('in_progress', 'first\nlast\n');
+  snapshot('completed', 'first\nlast\n');
+  const done = await terminal.read({ after: live.chunks.at(-1).seq });
+  assert.deepEqual(done.running, []);
+  assert.equal(done.chunks.map(({ text }) => text).join(''), 'last\n\n[completed, exit 0]\n');
+  assert.equal(messages.filter((msg) => msg.message?.content?.[0]?.type === 'tool_result').length, 1);
+  hold.resolve();
+  await flush();
+  session.close();
+  terminal.close();
+});
+
+test('Grok truncated snapshots preserve the prefix and add the suffix at its actual offset', async () => {
+  const terminal = createTerminalOutput();
+  const grok = createGrokTerminalOutput(terminal.accept);
+  const send = (status, text, totalBytes, truncated = false) => grok.update({
+    toolCallId: 'shell', sessionUpdate: 'tool_call_update', status,
+    rawOutput: {
+      type: 'Bash', command: 'compile', output: [...Buffer.from(text)],
+      total_bytes: totalBytes, truncated,
+    },
+  }, 1);
+  send('in_progress', 'first\n', 6);
+  const truncated = 'first\n\n\n... (output truncated) ...\n\nlast\n';
+  send('in_progress', truncated, 100, true);
+  send('completed', truncated, 100, true);
+  const result = await terminal.read();
+  assert.equal(result.chunks.map(({ text }) => text).join(''),
+    '\n$ compile\nfirst\n\n[Some earlier output was unavailable from Grok]\nlast\n\n[completed]\n');
+  terminal.close();
+});
 
 test('query.grokRateLimits reads the weekly pool and does not invent a 5-hour window', async () => {
   const billingResult = {
@@ -645,4 +706,14 @@ test('init failure goes to error state', async () => {
   await flush();
   assert.ok(states.includes('error'));
   assert.match(String(errors[0]), /auth failed/);
+});
+
+test('Grok echoes a prompt only when it is about to be sent', async () => {
+  const { session, messages } = startFake();
+  const echoed = () => messages.filter((m) => m.type === 'user');
+  // Still starting up: the prompt is waiting, not taken.
+  session.pushInput('early');
+  assert.equal(echoed().length, 0);
+  for (let i = 0; i < 5; i += 1) await flush();
+  assert.deepEqual(echoed().map((m) => [m.turnIndex, m.message.content]), [[1, 'early']]);
 });

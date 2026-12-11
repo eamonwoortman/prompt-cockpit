@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   isNewerVersion,
   createUpdateChecker,
+  updateReport,
   NOTIFY_INTERVAL_MS,
   CHECK_CACHE_MS,
 } from '../src/update-check.js';
@@ -119,4 +120,30 @@ test('snooze of an unknown tool is rejected, and a broken store does not break c
   assert.equal(await checker.snooze('nope', 1000), false);
   assert.ok(await checker.check('codex'));
   assert.equal(await checker.check('codex'), null, 'in-memory window still applies');
+});
+
+test('updateReport lists an update command, up-to-date tools and failed checks', async () => {
+  const probes = {
+    claude: async () => ({ label: 'SDK', current: '1.0.0', latest: '1.1.0', command: 'do-update', note: 'Then restart.' }),
+    codex: async () => ({ label: 'Codex', current: '2.0.0', latest: '2.0.0' }),
+    grok: async () => { throw new Error('offline'); },
+    antigravity: async () => ({ label: 'Antigravity CLI', current: '1.5.26', latest: '1.5.26' }),
+  };
+  assert.deepEqual(await updateReport({ probes }), [
+    'SDK: an update is available (1.0.0 -> 1.1.0). To update, run: do-update\n  Then restart.',
+    'Codex: up to date (2.0.0)',
+    'grok: could not check (offline)',
+    'Antigravity CLI: up to date (1.5.26)',
+  ]);
+});
+
+test('updateReport leaves out a CLI that is not installed', async () => {
+  const missing = async () => { throw Object.assign(new Error('spawn ENOENT'), { code: 'ENOENT' }); };
+  const probes = {
+    claude: async () => ({ label: 'SDK', current: '1.0.0', latest: '1.0.0' }),
+    codex: missing,
+    grok: missing,
+    antigravity: missing,
+  };
+  assert.deepEqual(await updateReport({ probes }), ['SDK: up to date (1.0.0)']);
 });

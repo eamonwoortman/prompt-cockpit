@@ -129,7 +129,10 @@
   .modal-header.modal-draggable { cursor: move; user-select: none; }
   .modal-body { padding: 12px 16px; overflow-y: auto; }
   .modal-box > .modal-body { flex: 1; min-height: 0; }
-  #gitPushCommand {
+  #blockedCommandReason { overflow-wrap: anywhere; }
+  #gitPushApprovalMessage { white-space: pre-wrap; overflow-wrap: anywhere; }
+  #gitPushCommand,
+  #blockedCommandText {
     max-height: 35vh;
     overflow: auto;
     white-space: pre-wrap;
@@ -191,22 +194,66 @@
   }
   #dirList button:hover { background: var(--bg); }
 
-  #diffBody {
-    font-family: var(--mono-font);
-    font-size: 0.75rem;
-    white-space: pre-wrap;
-    word-break: break-all;
-  }
   .diff-add { color: var(--ok); }
   .diff-del { color: var(--error); }
   .diff-hunk { color: var(--accent); }
   .diff-meta { color: var(--muted); }
   .diff-summary { color: var(--muted); font-style: italic; margin: 2px 0 4px; }
 
-  /* Terminal-style block-highlighted diff rows (Edit/MultiEdit tool payload) -
-     gutter + marker + text so the whole row can be background-tinted, not
-     just the text colored. Scoped under .diff-row so it doesn't touch the
-     plain-text .diff-add/.diff-del divs the #diffBody git-diff modal uses. */
+  #planUsageBody { container-type: inline-size; font-variant-numeric: tabular-nums; }
+  .plan-usage-grid {
+    display: grid;
+    grid-template-columns: minmax(0, 1.2fr) minmax(0, 2fr) minmax(0, 2fr) 130px;
+    gap: 8px 24px;
+    align-items: center;
+  }
+  .plan-usage-header { align-items: end; padding-bottom: 4px; color: var(--muted); font-size: 0.75rem; }
+  .plan-usage-days { display: grid; grid-template-columns: repeat(7, 1fr); gap: 3px; text-align: center; }
+  .plan-usage-days .today { color: var(--text); font-weight: 600; }
+  .plan-usage-row { padding: 10px 0; border-top: 1px solid var(--border); }
+  .plan-usage-account, .plan-usage-quota { display: grid; gap: 2px; min-width: 0; }
+  .plan-usage-account h3 { margin: 0; font-size: 0.875rem; overflow-wrap: anywhere; }
+  .plan-usage-meta { color: var(--muted); font-size: 0.75rem; }
+  .plan-usage-warning { color: var(--error); font-size: 0.75rem; }
+  .plan-usage-unavailable { grid-column: span 2; }
+  .plan-usage-meter { display: flex; align-items: center; gap: 8px; font-size: 0.8125rem; }
+  .plan-usage-meter progress { flex: 1; width: 0; height: 8px; accent-color: var(--accent); }
+  .plan-usage-meter strong { min-width: 3em; text-align: right; }
+  .plan-usage-cell-label { display: none; color: var(--muted); font-size: 0.75rem; }
+  .plan-usage-week {
+    display: grid;
+    grid-template-columns: repeat(7, 1fr);
+    gap: 3px;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+    text-align: center;
+    color: var(--muted);
+    font-size: 0.75rem;
+  }
+  .plan-usage-week li > div { display: flex; align-items: flex-end; height: 28px; border-bottom: 2px solid var(--border); }
+  .plan-usage-week li > div > div { width: 100%; border-radius: 2px; background: var(--accent); }
+  .plan-usage-week .filled { min-height: 2px; }
+  .plan-usage-week li > span { display: none; }
+  .plan-usage-week .today > span { color: var(--text); font-weight: 600; }
+  .plan-usage-week .future { opacity: 0.5; }
+  /* Narrow dialog: the week drops under the meters, then everything stacks. */
+  @container (max-width: 640px) {
+    .plan-usage-header { display: none; }
+    .plan-usage-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; }
+    .plan-usage-account, .plan-usage-unavailable, .plan-usage-week-cell { grid-column: 1 / -1; }
+    .plan-usage-cell-label { display: block; }
+    .plan-usage-week-cell { max-width: 220px; }
+    .plan-usage-week li > span { display: block; }
+  }
+  @container (max-width: 360px) {
+    .plan-usage-quota { grid-column: 1 / -1; }
+  }
+  #planUsageClaudeDetails { border-top: 1px solid var(--border); padding-top: 10px; }
+  #planUsageClaudeDetails summary { cursor: pointer; }
+  #planUsageClaudeReport .stats-section { margin-top: 8px; }
+
+  /* The gutter, marker and text share a row background. */
   .diff-row { display: flex; font-family: var(--mono-font); font-size: 0.8125rem; }
   .diff-row .diff-gutter {
     flex: 0 0 auto;

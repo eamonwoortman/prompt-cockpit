@@ -658,7 +658,10 @@ test('Codex still applies item/completed after the turn is done', async () => {
 test('Codex coalesces command output deltas and flushes them before the tool result', async () => {
   const manager = createManager();
   manager.completeTurns = false;
-  const { handle, messages } = startOptions(manager);
+  const terminal = [];
+  const { handle, messages } = startOptions(manager, {
+    onTerminalOutput: (method, params) => terminal.push([method, params.delta]),
+  });
   handle.pushInput('run it');
   await waitFor(() => manager.calls.some(([method]) => method === 'turn/start'), 'turn start');
   manager.emit('item/started', {
@@ -683,6 +686,11 @@ test('Codex coalesces command output deltas and flushes them before the tool res
   const outputAt = messages.indexOf(outputs[0]);
   const resultAt = messages.findIndex((m) => m.message?.content?.[0]?.type === 'tool_result');
   assert.ok(outputAt >= 0 && outputAt < resultAt, 'the flush lands before the final result');
+  assert.deepEqual(terminal, [
+    ['item/started', undefined],
+    ['item/commandExecution/outputDelta', 'abc'],
+    ['item/completed', undefined],
+  ]);
   handle.close();
 });
 
@@ -840,4 +848,19 @@ test('a command blocked by the commit guard is declined with a visible reason', 
     else process.env.COCKPIT_SETTINGS_FILE = previous;
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test('Codex echoes a queued prompt only when its turn starts', async () => {
+  const manager = createManager();
+  manager.completeTurns = false;
+  const { handle, messages } = startOptions(manager);
+  const echoed = () => messages.filter((m) => m.type === 'user').map((m) => m.message.content);
+  handle.pushInput('Long task');
+  await waitFor(() => manager.calls.some(([method]) => method === 'turn/start'), 'active turn');
+  handle.pushInput('queued after');
+  assert.deepEqual(echoed(), ['Long task']);
+  manager.emit('turn/completed', { threadId: 'thread-new', turn: { id: 'turn-1', status: 'completed' } });
+  await waitFor(() => echoed().length === 2, 'queued echo');
+  assert.deepEqual(echoed(), ['Long task', 'queued after']);
+  handle.close();
 });

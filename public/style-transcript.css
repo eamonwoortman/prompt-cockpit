@@ -1,3 +1,38 @@
+  #terminalPanel {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  #terminalPanel[hidden],
+  #sidePaneView[hidden],
+  #detailPane.terminal-mode > .detail-pane-header:not(#sidePaneView),
+  #detailPane.terminal-mode > .detail-pane-tabs,
+  #detailPane.terminal-mode > .detail-pane-body { display: none; }
+  .terminal-toolbar {
+    display: flex;
+    gap: 8px;
+    align-items: center;
+    padding: 6px 12px;
+  }
+  #terminalStatus {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .terminal-note { padding: 0 12px; font-size: 0.8rem; }
+  #terminalOutput {
+    flex: 1;
+    min-height: 0;
+    margin: 0;
+    padding: 6px 12px;
+    overflow: auto;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
   #streamWrap {
     flex: 1;
     display: flex;
@@ -82,6 +117,17 @@
   .detail-pane-note { color: var(--muted); opacity: 0.75; font-size: 0.6875rem; margin-top: 4px; white-space: normal; }
   .detail-pane-section-label { color: var(--muted); font-size: 0.6875rem; text-transform: uppercase; letter-spacing: 0.04em; margin-bottom: 2px; }
   .changes-toolbar { display: flex; gap: 6px; align-items: center; margin-bottom: 8px; }
+  button.diff-gutter {
+    background: transparent;
+    border: 0;
+    padding: 0;
+    font: inherit;
+    cursor: pointer;
+  }
+  button.diff-gutter:hover, button.diff-gutter:focus-visible { color: var(--accent); }
+  .diff-row:has(> button[aria-pressed="true"]) {
+    background: color-mix(in srgb, var(--accent) 22%, transparent);
+  }
   .changes-source { background: var(--panel); color: var(--text); border: 1px solid var(--border); border-radius: 4px; padding: 3px 6px; font: inherit; }
   .changes-table { width: 100%; border-collapse: collapse; white-space: nowrap; }
   .changes-table th { color: var(--warn); font-weight: 700; text-align: right; padding: 4px 8px 6px; border-bottom: 3px solid var(--border); }

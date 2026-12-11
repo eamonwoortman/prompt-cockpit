@@ -6,10 +6,13 @@ import { spawnGrokAgent, killGrokProcess } from './grok-acp.js';
 import { grokBillingToPanel } from './grok-rate-limits.js';
 import { acpUpdateToMessages, turnResultMessage, pickPermissionOption, grokPermissionAction } from './grok-messages.js';
 import { createGrokExtensions } from './grok-extensions.js';
-import { commandHasGitPush, evaluateGitGuardCommand, guardDeniedMessage, shellCommandFromToolInput } from './git-commit-guard.js';
+import { evaluateGitGuardCommand, guardDeniedMessage, shellCommandFromToolInput } from './git-commit-guard.js';
 import { createResultEpochTracker } from './result-epoch.js';
 import { getChildTracker } from './child-tracker.js';
 import { rootFolderGuard } from './root-folder-guard.js';
+import { commandDenial, commandConfirmation } from './command-rules.js';
+import { pullGuardDenial, blockedCommandMessage } from './git-pull-guard.js';
+import { createGrokTerminalOutput } from './grok-terminal-output.js';
 
 // Read at load rather than hardcoded: a "keep in sync" comment here drifted
 // silently for two releases before anyone noticed.
@@ -99,6 +102,7 @@ export function startGrokSession({
   permissionMode,
   turnIndexOffset = 0,
   onMessage,
+  onTerminalOutput,
   onStateChange,
   onError,
   onApprovalRequest,
@@ -145,6 +149,7 @@ export function startGrokSession({
   // codex-session.js's pending array use). Backs listQueue().
   const queuedEntries = new Map();
   const resultEpoch = createResultEpochTracker();
+  const terminal = onTerminalOutput && createGrokTerminalOutput(onTerminalOutput);
   // A turn's bill can arrive twice: `_x.ai/session_notification`
   // (turn_completed) during the prompt, and again on the prompt result's
   // `_meta.usage`. Count it once.
@@ -199,6 +204,7 @@ export function startGrokSession({
         // `_x.ai/session_notification`. The on-disk updates.jsonl rewrites
         // that same event as `_x.ai/session/update`. Accept both.
         if (!isSessionUpdateNotification(method)) return;
+        if (promptInFlight) terminal?.update(update, turnCounter);
         // Claude never streams the prompt back (session.js local-echoes it).
         // Grok emits user_message_chunk for the same turn pushInput already
         // echoed - forwarding it paints a duplicate "You" bubble. History
@@ -287,21 +293,17 @@ export function startGrokSession({
         return { outcome: optionId ? { outcome: 'selected', optionId } : { outcome: 'cancelled' } };
       }
     }
-    if (commandTool && command && commandHasGitPush(command)) {
-      if (!onApprovalRequest) return { outcome: { outcome: 'cancelled' } };
-      return new Promise((resolve) => {
-        approvalSeq += 1;
-        const requestId = toolCall.toolCallId || `git-push-${approvalSeq}`;
-        pendingApprovals.set(requestId, { resolve, options });
-        onApprovalRequest({
-          requestId,
-          approvalKind: 'git-push',
-          toolName: 'GitPush',
-          displayName: 'Git push',
-          title: 'Review this Git push',
-          input: { command, cwd: toolCall.rawInput?.cwd || cwd },
-        });
-      });
+    const blocked = commandTool && command ? await commandDenial(command) : null;
+    if (blocked) {
+      onMessage({ ...guardDeniedMessage(sessionId, blocked), decision_reason: blocked });
+      const optionId = pickPermissionOption(options, false);
+      return { outcome: optionId ? { outcome: 'selected', optionId } : { outcome: 'cancelled' } };
+    }
+    const pullDenial = commandTool && command ? await pullGuardDenial(command) : null;
+    if (pullDenial) {
+      onMessage({ ...blockedCommandMessage(command, pullDenial), session_id: sessionId });
+      const optionId = pickPermissionOption(options, false);
+      return { outcome: optionId ? { outcome: 'selected', optionId } : { outcome: 'cancelled' } };
     }
     if (commandTool && command) {
       let guardResult;
@@ -316,6 +318,22 @@ export function startGrokSession({
         const optionId = pickPermissionOption(options, false);
         return { outcome: optionId ? { outcome: 'selected', optionId } : { outcome: 'cancelled' } };
       }
+    }
+    const confirmation = commandTool && command ? await commandConfirmation(command, toolCall.rawInput?.cwd || cwd) : null;
+    if (confirmation) {
+      if (!onApprovalRequest) return { outcome: { outcome: 'cancelled' } };
+      const { denial: _refusal, ...prompt } = confirmation;
+      return new Promise((resolve) => {
+        approvalSeq += 1;
+        const requestId = toolCall.toolCallId || `git-push-${approvalSeq}`;
+        pendingApprovals.set(requestId, { resolve, options });
+        onApprovalRequest({
+          requestId,
+          approvalKind: 'git-push',
+          ...prompt,
+          input: { command, cwd: toolCall.rawInput?.cwd || cwd },
+        });
+      });
     }
     const action = grokPermissionAction(currentMode, toolCall);
     if (action === 'allow' || action === 'deny') {
@@ -368,8 +386,21 @@ export function startGrokSession({
       consume();
       return;
     }
+    // Echoed here, not in pushInput: a waiting prompt joins the transcript
+    // (and takes a turn number) only once it is about to be sent.
+    turnCounter += 1;
+    onMessage({
+      type: 'user',
+      message: { role: 'user', content: text },
+      parent_tool_use_id: null,
+      turnIndex: turnCounter,
+      queueId: meta.queueId,
+      _cockpitEpoch: meta.epoch,
+      _cockpitQueueId: meta.queueId,
+    });
     promptInFlight = true;
     billedThisTurn = false;
+    let terminalStatus = 'failed';
     try {
       const result = await connection.client.request('session/prompt', {
         sessionId,
@@ -382,6 +413,7 @@ export function startGrokSession({
       emitUsageFromPromptResult(result);
       const consumed = consume();
       const stopReason = (result && result.stopReason) || 'end_turn';
+      terminalStatus = stopReason === 'end_turn' ? 'finished' : stopReason;
       const message = turnResultMessage(sessionId, stopReason);
       resultEpoch.applyResultStamp(message, consumed);
       if (consumed.stale) {
@@ -396,6 +428,7 @@ export function startGrokSession({
       consume();
       throw err;
     } finally {
+      terminal?.finishTurn(turnCounter, terminalStatus);
       promptInFlight = false;
     }
   }
@@ -414,15 +447,8 @@ export function startGrokSession({
     const queueId = randomUUID();
     const meta = resultEpoch.push(queueId);
     queuedEntries.set(queueId, text);
-    const wireMessage = {
-      type: 'user',
-      message: { role: 'user', content: text },
-      parent_tool_use_id: null,
-    };
-    turnCounter += 1;
     pendingTurns += 1;
     openPromptText = text;
-    onMessage({ ...wireMessage, turnIndex: turnCounter, queueId, _cockpitEpoch: meta.epoch, _cockpitQueueId: queueId });
     onStateChange('running');
     // Cancel the in-flight prompt so the next session/prompt doesn't land
     // on top of a still-running turn (that path double-recorded the new

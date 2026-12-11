@@ -595,6 +595,21 @@ test('a late result after forceIdle does not steal a newly pushed delegation tag
   assert.doesNotMatch(originBImpl.lastInput, /late reply meant for A/);
 });
 
+for (const stop of ['interruptTurn', 'forceIdle']) {
+  test(`${stop} returns the text of the queued prompts it drops, minus delegated ones`, async () => {
+    registry._reset();
+    const row = registry.createSession({ cwd: '/tmp', startSessionImpl: fakeStartSession() });
+    const { handle } = registry.get(row.id);
+    handle.listQueue = () => [{ id: 'q1', text: 'typed by me' }, { id: 'q2', text: 'delegated' }];
+    handle.turns = {
+      peekTag: (id) => (id === 'q2' ? {} : null),
+      claimTag: () => null,
+      takeAllTags: () => [],
+    };
+    assert.deepEqual(await registry[stop](row.id), ['typed by me']);
+  });
+}
+
 test('listQueue/removeQueued/reorderQueue/sendNow all delegate to the session handle', async () => {
   registry._reset();
   const startSessionImpl = fakeStartSession();

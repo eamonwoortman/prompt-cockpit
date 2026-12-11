@@ -2,9 +2,10 @@
 // NOT built on `~/.claude/stats-cache.json`, which only updates once
 // `/stats` has run in the terminal and can lag real usage. Instead
 // re-derives everything from local transcripts: Claude JSONL under
-// ~/.claude/projects, Grok updates.jsonl under ~/.grok/sessions, and Codex
-// rollout JSONL under ~/.codex/sessions, with thread/list activity as a
-// fallback for records that are no longer on disk.
+// ~/.claude/projects, Grok updates.jsonl under ~/.grok/sessions, Codex
+// rollout JSONL under ~/.codex/sessions (with thread/list activity as a
+// fallback for records that are no longer on disk), and Antigravity
+// transcripts under ~/.gemini/antigravity-cli/brain.
 import { createReadStream } from 'node:fs';
 import { createInterface } from 'node:readline';
 import path from 'node:path';
@@ -12,14 +13,21 @@ import { listAllSessionFiles } from './session-launcher.js';
 import { grokSessionsRoot, listAllGrokSessionFiles } from './grok-launcher.js';
 import { scanGrokUsageFile } from './grok-history.js';
 import { scanCodexUsageSessions } from './codex-history.js';
+import { antigravityDataDir } from './antigravity-cli.js';
+import { listAllAntigravityTranscripts, scanAntigravityUsageFile } from './antigravity-history.js';
 import { costForUsage } from './usage.js';
 import { safeListClaudeSubscriptions } from './claude-subscriptions.js';
 import { cachedScan, mapWithConcurrency, DEFAULT_SCAN_CONCURRENCY } from './scan-cache.js';
 
-// Every configured Claude account's projects dir (deduped), so named
-// accounts count toward the totals too.
+// Every configured Claude account's projects dir, so named accounts count
+// toward the totals too. Deduped: accounts sharing a dir are listed together.
 function defaultProjectsDirs() {
-  return [...new Set(safeListClaudeSubscriptions().subscriptions.map((a) => path.join(a.configDir, 'projects')))];
+  const accountsByDir = new Map();
+  for (const { id, configDir } of safeListClaudeSubscriptions().subscriptions) {
+    const dir = path.join(configDir, 'projects');
+    accountsByDir.set(dir, [...(accountsByDir.get(dir) || []), id]);
+  }
+  return [...accountsByDir].map(([dir, accounts]) => ({ dir, accounts }));
 }
 
 const RANGE_DAYS = { '7d': 7, '30d': 30, all: null };
@@ -48,7 +56,7 @@ function addDays(key, delta) {
   return dayKey(dt.getTime());
 }
 
-const STATS_PROVIDERS = ['claude', 'grok', 'codex'];
+const STATS_PROVIDERS = ['claude', 'grok', 'codex', 'antigravity'];
 
 function emptyProviderTotals() {
   return { costUsd: 0, inputTokens: 0, outputTokens: 0, sessions: 0 };
@@ -102,6 +110,7 @@ export function aggregateGlobalStats(sessionScans, { range = 'all', now = Date.n
   const dailyCounts = new Map(); // dayKey -> assistant-message count
   const dailyByProvider = new Map(); // dayKey -> { claude, grok, codex }
   const dailyTokensByProvider = new Map();
+  const dailyByAccount = {}; // provider -> account id -> dayKey -> message count
   const perProvider = Object.fromEntries(STATS_PROVIDERS.map((id) => [id, emptyProviderTotals()]));
   const modelTokens = new Map(); // model -> input+output tokens (favorite-model ranking only)
   // model -> {inputTokens,outputTokens,cacheReadTokens,cacheWriteTokens,
@@ -118,7 +127,7 @@ export function aggregateGlobalStats(sessionScans, { range = 'all', now = Date.n
   let sessionsInRange = 0;
   let longestSessionMs = 0;
 
-  for (const { rows, firstTs, lastTs, provider } of sessionScans) {
+  for (const { rows, firstTs, lastTs, provider, accounts = [] } of sessionScans) {
     const knownProvider = STATS_PROVIDERS.includes(provider);
     const inRangeRows = cutoff ? rows.filter((r) => r.ts && r.ts >= cutoff) : rows;
     if (inRangeRows.length === 0) continue;
@@ -156,6 +165,10 @@ export function aggregateGlobalStats(sessionScans, { range = 'all', now = Date.n
           const byP = dailyByProvider.get(key) || {};
           byP[provider] = (byP[provider] || 0) + 1;
           dailyByProvider.set(key, byP);
+          for (const account of accounts) {
+            const days = ((dailyByAccount[provider] ||= {})[account] ||= {});
+            days[key] = (days[key] || 0) + 1;
+          }
         }
       }
       const u = row.usage || {};
@@ -227,6 +240,7 @@ export function aggregateGlobalStats(sessionScans, { range = 'all', now = Date.n
     dailyCounts: Object.fromEntries(dailyCounts),
     dailyByProvider: Object.fromEntries(dailyByProvider),
     dailyTokensByProvider: Object.fromEntries(dailyTokensByProvider),
+    dailyByAccount,
     perProvider,
     favoriteModel,
     totalTokens: totalInput + totalOutput + totalCacheRead + totalCacheWrite,
@@ -321,12 +335,16 @@ function trackRefresh(cache, inFlight, key, scanFn) {
   return tracked;
 }
 
-async function scanAllProviders(projectsDir, grokSessionsDir, scanCodex) {
+async function scanAllProviders(projectsDir, grokSessionsDir, scanCodex, antigravityDir) {
   const dirs = Array.isArray(projectsDir) ? projectsDir : [projectsDir];
-  const claudeFiles = (await Promise.all(dirs.map((dir) => listAllSessionFiles(dir)))).flat();
+  const claudeFiles = (await Promise.all(dirs.map(async (entry) => {
+    const { dir, accounts } = typeof entry === 'string' ? { dir: entry } : entry;
+    return (await listAllSessionFiles(dir)).map((file) => ({ ...file, accounts }));
+  }))).flat();
   const scans = await mapWithConcurrency(claudeFiles, DEFAULT_SCAN_CONCURRENCY, async (f) => ({
     ...await cachedScan(f.filePath, f.mtimeMs, scanSessionFile),
     provider: 'claude',
+    accounts: f.accounts,
   }));
   if (grokSessionsDir) {
     const grokFiles = await listAllGrokSessionFiles(grokSessionsDir);
@@ -347,11 +365,18 @@ async function scanAllProviders(projectsDir, grokSessionsDir, scanCodex) {
       // Codex missing or app-server down: keep Claude/Grok totals.
     }
   }
+  if (antigravityDir) {
+    const agyFiles = await listAllAntigravityTranscripts(antigravityDir);
+    scans.push(...await mapWithConcurrency(agyFiles, DEFAULT_SCAN_CONCURRENCY, async (f) => ({
+      ...await cachedScan(f.filePath, f.mtimeMs, scanAntigravityUsageFile),
+      provider: 'antigravity',
+    })));
+  }
   return scans;
 }
 
 export async function computeGlobalStats(projectsDirArg, {
-  range = 'all', now = Date.now(), grokSessionsDir, scanCodexSessions,
+  range = 'all', now = Date.now(), grokSessionsDir, scanCodexSessions, antigravityDataDir: agyDirArg,
 } = {}) {
   const isDefault = projectsDirArg === undefined;
   const projectsDir = isDefault ? defaultProjectsDirs() : projectsDirArg;
@@ -361,11 +386,15 @@ export async function computeGlobalStats(projectsDirArg, {
   const codexScan = scanCodexSessions === undefined
     ? (isDefault ? () => scanCodexUsageSessions() : null)
     : scanCodexSessions;
+  const agyDir = agyDirArg === undefined
+    ? (isDefault ? antigravityDataDir() : null)
+    : agyDirArg;
   const cacheable = isDefault
     && grokSessionsDir === undefined
-    && scanCodexSessions === undefined;
+    && scanCodexSessions === undefined
+    && agyDirArg === undefined;
   if (!cacheable) {
-    const scans = await scanAllProviders(projectsDir, grokDir, codexScan);
+    const scans = await scanAllProviders(projectsDir, grokDir, codexScan, agyDir);
     return aggregateGlobalStats(scans, { range, now });
   }
   // Aggregation uses a fresh Date.now() (not the possibly-stale `now`
@@ -374,7 +403,7 @@ export async function computeGlobalStats(projectsDirArg, {
   // route never passes an explicit `now` and the blocking first-ever-call
   // path runs immediately anyway.
   const scanFn = async () => {
-    const scans = await scanAllProviders(projectsDir, grokDir, codexScan);
+    const scans = await scanAllProviders(projectsDir, grokDir, codexScan, agyDir);
     return aggregateGlobalStats(scans, { range, now: Date.now() });
   };
   return getCachedStats(statsCache, statsInFlight, range, STATS_CACHE_TTL_MS, scanFn, now);

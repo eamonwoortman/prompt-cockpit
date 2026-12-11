@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { foldFileEdits, segmentsToLines, parseUnifiedDiff, countLines, diffFromResponse } from '../public/changes-model.js';
+import { foldFileEdits, segmentsToLines, parseUnifiedDiff, countLines, diffFromResponse, formatDiffSelection } from '../public/changes-model.js';
 
 const edit = (file_path, old_string, new_string) => ({ name: 'Edit', input: { file_path, old_string, new_string } });
 
@@ -46,7 +46,7 @@ test('parseUnifiedDiff splits per file and counts +/- without counting ---/+++ h
   ].join('\n');
   const files = parseUnifiedDiff(text);
   assert.deepEqual(files.map((f) => [f.path, f.added, f.removed]), [['a.js', 1, 1], ['b.js', 1, 0]]);
-  assert.equal(files[0].lines.find((l) => l.text === '-old').cls, 'diff-del');
+  assert.deepEqual(files[0].lines.find((l) => l.cls === 'diff-del'), { text: 'old', cls: 'diff-del', lineNo: 2 });
   assert.deepEqual(parseUnifiedDiff(''), []);
 });
 
@@ -54,7 +54,22 @@ test('parseUnifiedDiff counts removed/added lines that look like ---/+++ headers
   const text = ['diff --git a/q.sql b/q.sql', 'index 1..2 100644', '--- a/q.sql', '+++ b/q.sql', '@@ -1,2 +1,2 @@', '--- a comment', '+++ b comment', ' keep', ''].join('\n');
   const [file] = parseUnifiedDiff(text);
   assert.deepEqual([file.added, file.removed], [1, 1]);
-  assert.equal(file.lines.find((l) => l.text === '--- a comment').cls, 'diff-del');
+  assert.equal(file.lines.find((l) => l.cls === 'diff-del').text, '-- a comment');
+});
+
+test('a prompt excerpt keeps old and new positions and skips diff metadata outside the selection', () => {
+  const [file] = parseUnifiedDiff([
+    'diff --git a/my file.js b/my file.js',
+    '@@ -10,2 +20,2 @@', ' keep', '-old', '+~~~',
+    '@@ -30 +40 @@', '-last', '+next',
+  ].join('\n'));
+  const start = file.lines.findIndex((row) => row.cls === 'diff-ctx');
+  const excerpt = formatDiffSelection(file.path, 'Git: staged', file.lines.slice(start));
+  assert.equal(excerpt, [
+    'Diff excerpt for "my file.js" (Git: staged)',
+    '~~~~', 'new 20   keep', 'old 11 - old', 'new 21 + ~~~',
+    '@@ -30 +40 @@', 'old 30 - last', 'new 40 + next', '~~~~',
+  ].join('\n'));
 });
 
 test('parseUnifiedDiff keeps files whose paths are quoted or contain spaces', () => {

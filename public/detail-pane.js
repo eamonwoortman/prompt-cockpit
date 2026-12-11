@@ -8,7 +8,7 @@ import { langForToolResult } from '/lang-from.js';
 import { getToolCallRecord, getMostRecentToolCallRecord, getToolCallRecords } from '/tool-call-store.js';
 import { initResizablePanel } from '/resizable-panel.js';
 import { buildCompanionBlock } from '/superagent-live-turn.js';
-import { foldFileEdits, segmentsToLines, countLines, parseUnifiedDiff } from '/changes-model.js';
+import { foldFileEdits, segmentsToLines, countLines, parseUnifiedDiff, formatDiffSelection } from '/changes-model.js';
 
 // No Schema tab: there's no client-side tool schema registry to source
 // it from, so there's nothing to render or wire.
@@ -42,7 +42,7 @@ const AGENT_POLL_MS = 2000;
 // session's own tool_result. Clicking the status line resumes it.
 const AGENT_STALL_POLLS_BEFORE_STOP = 4;
 
-export function initDetailPane({ panel, headerLabel, followLiveBtn, tabButtons, body, resizeHandle, initialWidth, onWidthChange, tasksToggleBtn, getSubscription = () => null, loadDiff = null }) {
+export function initDetailPane({ panel, headerLabel, followLiveBtn, tabButtons, body, resizeHandle, initialWidth, onWidthChange, tasksToggleBtn, getSubscription = () => null, loadDiff = null, onAddDiffToPrompt = null }) {
   let enabled = true;
   let currentContainer = null;
   let pinnedId = null; // set by an explicit row click; cleared by followLive() or reset()
@@ -534,7 +534,40 @@ export function initDetailPane({ panel, headerLabel, followLiveBtn, tabButtons, 
     body.append(title);
     if (note) line(note, 'detail-pane-note');
     const wrap = document.createElement('div');
-    renderBody(wrap, { lines });
+    if (onAddDiffToPrompt && lines.some((row) => row.lineNo != null)) {
+      const add = document.createElement('button');
+      add.type = 'button';
+      add.className = 'btn';
+      add.textContent = 'Add to prompt';
+      add.disabled = true;
+      bar.append(add);
+      line('Click a line number. Shift-click to select a range.', 'detail-pane-note');
+      let anchor;
+      let selected;
+      const select = (index, event) => {
+        if (!event.shiftKey || anchor == null) anchor = index;
+        const start = Math.min(anchor, index);
+        const end = Math.max(anchor, index);
+        selected = lines.slice(start, end + 1);
+        if (changesSource === 'session') {
+          const region = lines.slice(0, start).findLast((row) => row.cls === 'diff-hunk');
+          if (region) selected.unshift(region);
+        }
+        for (let i = 0; i < lines.length; i++) {
+          wrap.children[i].firstElementChild?.setAttribute('aria-pressed', String(i >= start && i <= end));
+        }
+        add.disabled = false;
+      };
+      add.addEventListener('click', () => {
+        const source = changesSource === 'session'
+          ? 'session edits, line numbers relative to each excerpt'
+          : CHANGE_SOURCES.find(([value]) => value === changesSource)[1];
+        onAddDiffToPrompt(formatDiffSelection(path, source, selected));
+      });
+      renderBody(wrap, { lines, onLineSelect: select });
+    } else {
+      renderBody(wrap, { lines });
+    }
     body.append(wrap);
   }
 
@@ -887,6 +920,12 @@ export function initDetailPane({ panel, headerLabel, followLiveBtn, tabButtons, 
     reset,
     setTasks,
     showTasks,
+    showWorkspaceDiff() {
+      changesTabButton.hidden = false;
+      changesSource = 'unstaged';
+      changesFile = null;
+      setActiveTab('changes');
+    },
     showAgent,
     setCompanion,
     isEnabled: () => enabled,
