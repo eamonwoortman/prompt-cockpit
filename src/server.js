@@ -83,7 +83,9 @@ registerSessionRoutes(router, { isSupervisorOwned, sessionPolicy });
 registerHistoryRoutes(router);
 registerMcpRoutes(router);
 registerSystemRoutes(router);
-registerAutopilotRoutes(router, { store: autopilotStore, log: autopilotLog, supervisor: autopilot, registry });
+registerAutopilotRoutes(router, { store: autopilotStore, log: autopilotLog, supervisor: autopilot, registry,
+  recentSuperagentFolders: async () => (await superagentHost.read((s) => s.promptHistory().then((h) => h.folders))) ?? [],
+});
 registerSuperagentRoutes(router, { host: superagentHost, registry, retrospective: { seedDefaults: seedSessionDefaults } });
 registerNotificationRoutes(router, { autopilot, host: superagentHost });
 registerSessionActionRoutes(router, { sessionPolicy, companionForSession: (id) => superagentHost.companionForSession(id) });
