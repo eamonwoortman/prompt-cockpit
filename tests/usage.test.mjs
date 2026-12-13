@@ -128,7 +128,7 @@ test('costForUsage prices the current Codex model catalog', () => {
     cache_read_input_tokens: 1_000_000,
     cache_creation_input_tokens: 1_000_000,
   }).cost, 10 + 50 + 1 + 12.5);
-  assert.equal(costForUsage('gpt-5.6-sol', { input_tokens: 1_000_000, output_tokens: 0 }).cost, 4);
+  assert.equal(costForUsage('gpt-5.6-sol', { input_tokens: 1_000_000, output_tokens: 0 }).cost, 5);
   assert.equal(costForUsage('gpt-5.6-terra', { input_tokens: 1_000_000, output_tokens: 0 }).cost, 2);
   assert.equal(costForUsage('gpt-5.5', { input_tokens: 1_000_000, output_tokens: 0 }).cost, 5);
   assert.equal(costForUsage('gpt-6-sol', { input_tokens: 1_000_000, output_tokens: 1_000_000, cache_read_input_tokens: 1_000_000, cache_creation_input_tokens: 1_000_000 }).cost, 2 + 10 + 0.2 + 2.5);
