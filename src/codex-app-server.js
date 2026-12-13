@@ -18,9 +18,12 @@ const CLIENT_INFO = {
   version: PACKAGE_VERSION,
 };
 
-function pathCandidates(pathVar, installDir, names) {
+function pathCandidates(pathVar, home, win) {
+  const installDir = path.join(home, '.codex', 'bin');
   const dirs = [...String(pathVar || '').split(path.delimiter), installDir].filter(Boolean);
-  return names.flatMap((name) => dirs.map((dir) => path.join(dir, name)));
+  const names = win ? ['codex.exe', 'codex.cmd', 'codex.bat'] : ['codex'];
+  // An npm shim in an earlier PATH directory takes precedence over a later executable.
+  return dirs.flatMap((dir) => names.map((name) => path.join(dir, name)));
 }
 
 function explicitBinCandidates(envBin, win) {
@@ -52,10 +55,7 @@ export function resolveCodexBin({
 } = {}) {
   const win = platform === 'win32';
   if (envBin) return explicitBinCandidates(envBin, win).find((candidate) => existsSync(candidate)) || envBin;
-  const installDir = path.join(home, '.codex', 'bin');
-  const preferred = pathCandidates(pathVar, installDir, win ? ['codex.exe'] : ['codex']);
-  const fallback = win ? pathCandidates(pathVar, installDir, ['codex.cmd', 'codex.bat']) : [];
-  return [...preferred, ...fallback].find((candidate) => existsSync(candidate)) || (win ? 'codex.exe' : 'codex');
+  return pathCandidates(pathVar, home, win).find((candidate) => existsSync(candidate)) || (win ? 'codex.exe' : 'codex');
 }
 
 export async function resolveCodexBinAsync({
@@ -67,10 +67,7 @@ export async function resolveCodexBinAsync({
 } = {}) {
   const win = platform === 'win32';
   if (envBin) return await firstAccessible(explicitBinCandidates(envBin, win), accessImpl) || envBin;
-  const installDir = path.join(home, '.codex', 'bin');
-  const preferred = pathCandidates(pathVar, installDir, win ? ['codex.exe'] : ['codex']);
-  const fallback = win ? pathCandidates(pathVar, installDir, ['codex.cmd', 'codex.bat']) : [];
-  return await firstAccessible([...preferred, ...fallback], accessImpl) || (win ? 'codex.exe' : 'codex');
+  return await firstAccessible(pathCandidates(pathVar, home, win), accessImpl) || (win ? 'codex.exe' : 'codex');
 }
 
 // npm-installed Windows CLIs are .cmd shims. Avoid shell:true: resolve the

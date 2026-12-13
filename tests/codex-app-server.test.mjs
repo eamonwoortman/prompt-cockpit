@@ -50,6 +50,31 @@ test('Codex binary discovery honors CODEX_BIN before PATH and the user install f
   assert.equal(await resolveCodexBinAsync({ platform: 'linux', pathVar: '', home }), homeBin);
 });
 
+test('Windows Codex discovery prefers the first PATH directory over executable type', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'cockpit-codex-'));
+  const npmDir = path.join(root, 'npm');
+  const standaloneDir = path.join(root, 'standalone');
+  const home = path.join(root, 'home');
+  const homeBinDir = path.join(home, '.codex', 'bin');
+  await Promise.all([npmDir, standaloneDir, homeBinDir].map((dir) => mkdir(dir, { recursive: true })));
+  const shim = path.join(npmDir, 'codex.cmd');
+  const standalone = path.join(standaloneDir, 'codex.exe');
+  const homeBin = path.join(homeBinDir, 'codex.exe');
+  await Promise.all([shim, standalone, homeBin].map((bin) => writeFile(bin, '')));
+
+  const cases = [
+    [[npmDir, standaloneDir], shim],
+    [[standaloneDir, npmDir], standalone],
+    [[npmDir], shim],
+    [[], homeBin],
+  ];
+  for (const [dirs, expected] of cases) {
+    const options = { platform: 'win32', pathVar: dirs.join(path.delimiter), envBin: '', home };
+    assert.equal(resolveCodexBin(options), expected);
+    assert.equal(await resolveCodexBinAsync(options), expected);
+  }
+});
+
 test('Windows CODEX_BIN accepts npm\'s extensionless shim path', async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'cockpit-codex-'));
   const envBin = path.join(root, 'codex');
