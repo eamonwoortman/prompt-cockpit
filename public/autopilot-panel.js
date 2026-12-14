@@ -19,7 +19,7 @@ import { AUTO_ALLOW_MODES } from '/permissions.js';
 import { formatMoney } from '/superagent-format.js';
 import {
   describeSchedule, describeOutcome, describeSpend,
-  formatRelativeTime, formatDuration, stateBadge, squareKind, squareTitle,
+  formatRelativeTime, formatDuration, stateBadge, squareKind, squareTitle, logEventBadge, groupLogsByDay,
 } from '/autopilot-format.js';
 
 const SCHEDULE = { nextRunAt };
@@ -435,14 +435,24 @@ export function initAutopilotPanel({
       return;
     }
     const at = now();
-    // Newest first here, unlike the transcript: this is a log you scan from
-    // the top, not a conversation you read forwards.
-    for (const entry of [...entries].reverse()) {
+    // Newest first (groupLogsByDay sorts): a log you scan from the top.
+    for (const group of groupLogsByDay(entries, at)) {
+      body.append(el('h3', 'ap-day', group.label));
+      for (const entry of group.entries) body.append(renderLogRow(entry, at));
+    }
+  }
+
+  function renderLogRow(entry, at) {
       const row = el('div', `autopilot-log-row autopilot-log-${entry.event}`);
       const head = el('div', 'autopilot-log-head');
-      head.append(el('span', 'autopilot-log-event', entry.event));
+      const badge = logEventBadge(entry.event);
+      head.append(el('span', `sa-badge ap-ev-${badge.kind}`, badge.text));
       head.append(el('span', 'autopilot-log-pilot', entry.pilotName || '—'));
-      head.append(el('span', 'autopilot-log-when', formatRelativeTime(entry.ts, at)));
+      const d = new Date(entry.ts);
+      const hhmm = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+      const whenEl = el('span', 'autopilot-log-when', hhmm);
+      whenEl.title = formatRelativeTime(entry.ts, at);
+      head.append(whenEl);
       row.append(head);
 
       const bits = [];
@@ -457,8 +467,7 @@ export function initAutopilotPanel({
           row.append(el('div', 'autopilot-log-answer', `auto-answered "${a.question}" → ${a.chosenLabel}`));
         }
       }
-      body.append(row);
-    }
+      return row;
   }
 
   async function refresh() {

@@ -161,18 +161,12 @@ button.ap-sq:focus-visible { outline: 2px solid var(--accent); outline-offset: 1
 
 .autopilot-log-row { border-bottom: 1px solid var(--border, #2a2a2a); padding: 0.45rem 0.75rem; }
 .autopilot-log-head { display: flex; gap: 0.5rem; align-items: baseline; }
-.autopilot-log-event {
-  font-size: 0.72em;
-  text-transform: uppercase;
-  letter-spacing: 0.05em;
-  padding: 0.05rem 0.35rem;
-  border-radius: 3px;
-  background: var(--chip-bg, #2a2a2a);
-}
-.autopilot-log-finished .autopilot-log-event { background: #1e4620; }
-.autopilot-log-errored .autopilot-log-event,
-.autopilot-log-timed-out .autopilot-log-event { background: #4a1e1e; }
-.autopilot-log-blocked .autopilot-log-event { background: #4a3a1e; }
+.ap-day { margin: 0; padding: 10px 12px 4px; font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); }
+.sa-badge.ap-ev-accent { color: var(--accent); }
+.sa-badge.ap-ev-ok { color: var(--ok); }
+.sa-badge.ap-ev-warn { color: var(--warn); }
+.sa-badge.ap-ev-error { color: var(--error); }
+.sa-badge.ap-ev-muted { color: var(--muted); }
 .autopilot-log-pilot { font-weight: 600; font-size: 0.85em; }
 .autopilot-log-when { margin-left: auto; font-size: 0.78em; opacity: 0.6; }
 .autopilot-log-detail, .autopilot-log-answer { font-size: 0.8em; opacity: 0.75; margin-top: 0.15rem; }
