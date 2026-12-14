@@ -236,7 +236,6 @@
   .plan-usage-week .filled { min-height: 2px; }
   .plan-usage-week li > span { display: none; }
   .plan-usage-week .today > span { color: var(--text); font-weight: 600; }
-  .plan-usage-week .future { opacity: 0.5; }
   /* Narrow dialog: the week drops under the meters, then everything stacks. */
   @container (max-width: 640px) {
     .plan-usage-header { display: none; }

@@ -2,25 +2,18 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { formatResetCountdown, oldestReadingMs, weekShares } from '../public/plan-usage-panel.js';
 
-test('weekShares covers Monday to Sunday around today', () => {
-  // Thursday 2026-12-03, local time. 2026-11-29 is the previous week's Sunday.
-  const days = weekShares({ '2026-11-30': 3, '2026-12-01': 6, '2026-12-03': 1, '2026-11-29': 50 }, new Date(2026, 11, 3, 12));
-  assert.deepEqual(days.map((d) => d.count), [3, 6, 0, 1, 0, 0, 0]);
-  assert.deepEqual(days.map((d) => d.share), [0.3, 0.6, 0, 0.1, 0, 0, 0]);
-  assert.equal(days[1].height, 1);
+test('weekShares covers the last 7 days, today last', () => {
+  // Thursday 2026-12-03, local time. The window starts on Friday 2026-11-27.
+  const days = weekShares({ '2026-11-27': 3, '2026-12-01': 6, '2026-12-03': 1, '2026-11-26': 50 }, new Date(2026, 11, 3, 12));
+  assert.deepEqual(days.map((d) => d.date.getDate()), [27, 28, 29, 30, 1, 2, 3]);
+  assert.deepEqual(days.map((d) => d.count), [3, 0, 0, 0, 6, 0, 1]);
+  assert.deepEqual(days.map((d) => d.share), [0.3, 0, 0, 0, 0.6, 0, 0.1]);
+  assert.equal(days[4].height, 1);
   assert.equal(days[0].height, 0.5);
-  assert.deepEqual(days.map((d) => d.today), [false, false, false, true, false, false, false]);
-  assert.deepEqual(days.map((d) => d.future), [false, false, false, false, true, true, true]);
+  assert.deepEqual(days.map((d) => d.today), [false, false, false, false, false, false, true]);
 });
 
-test('weekShares keeps Sunday as the last day of its week', () => {
-  const days = weekShares({ '2026-11-30': 1, '2026-12-06': 2 }, new Date(2026, 11, 6, 12));
-  assert.deepEqual(days.map((d) => d.count), [1, 0, 0, 0, 0, 0, 2]);
-  assert.equal(days[6].today, true);
-  assert.ok(days.every((d) => !d.future));
-});
-
-test('weekShares reports zeros for a week without requests', () => {
+test('weekShares reports zeros for 7 days without requests', () => {
   assert.ok(weekShares({}).every((d) => d.count === 0 && d.share === 0 && d.height === 0));
 });
 

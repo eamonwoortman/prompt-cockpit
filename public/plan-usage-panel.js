@@ -28,12 +28,11 @@ export function oldestReadingMs(readings) {
 
 const dayKey = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 
-// The current Monday-to-Sunday week, from { "YYYY-MM-DD": requestCount }.
+// The last 7 days, today last, from { "YYYY-MM-DD": requestCount }.
 export function weekShares(counts, now = new Date()) {
-  const todayIndex = (now.getDay() + 6) % 7; // Monday = 0
   const days = Array.from({ length: 7 }, (_, i) => {
-    const date = new Date(now.getFullYear(), now.getMonth(), now.getDate() - todayIndex + i);
-    return { date, count: counts[dayKey(date)] || 0, today: i === todayIndex, future: i > todayIndex };
+    const date = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 6 + i);
+    return { date, count: counts[dayKey(date)] || 0, today: i === 6 };
   });
   const total = days.reduce((sum, day) => sum + day.count, 0);
   const peak = Math.max(...days.map((day) => day.count));
@@ -70,7 +69,7 @@ const dayLetter = (date) => date.toLocaleDateString([], { weekday: 'narrow' });
 function renderColumnHeader() {
   const header = element('div', 'plan-usage-grid plan-usage-header');
   header.setAttribute('aria-hidden', 'true');
-  const week = element('div', '', 'Requests this week');
+  const week = element('div', '', 'Requests, last 7 days');
   const letters = element('div', 'plan-usage-days');
   for (const { date, today } of weekShares({})) letters.append(element('span', today ? 'today' : '', dayLetter(date)));
   week.append(letters);
@@ -108,15 +107,15 @@ function renderQuota(quota, name, accountName) {
 
 function renderWeek(stats, failed, providerId, accountId) {
   const cell = element('div', 'plan-usage-week-cell');
-  cell.append(element('span', 'plan-usage-cell-label', 'Requests this week'));
+  cell.append(element('span', 'plan-usage-cell-label', 'Requests, last 7 days'));
   const days = stats && weekShares(accountCounts(stats, providerId, accountId));
   if (!days?.some((day) => day.count)) {
     cell.append(element('span', 'plan-usage-meta', days ? 'None recorded' : failed ? 'Could not load' : 'Reading…'));
     return cell;
   }
   const chart = element('ol', 'plan-usage-week');
-  for (const { date, count, share, height, today, future } of days) {
-    const column = element('li', today ? 'today' : future ? 'future' : '');
+  for (const { date, count, share, height, today } of days) {
+    const column = element('li', today ? 'today' : '');
     const detail = `${date.toLocaleDateString([], { weekday: 'long' })}: ${Math.round(share * 100)}% (${count} request${count === 1 ? '' : 's'})`;
     column.title = detail;
     column.setAttribute('aria-label', detail);
@@ -176,7 +175,7 @@ export function initPlanUsagePanel({ dialog, panel, refreshButton, checked, body
     }
   }
 
-  // 7 days always covers the current week.
+  // The 7d range reaches back 168 hours, so it covers all 7 charted days.
   async function loadWeek() {
     try {
       const res = await fetch('/api/stats?range=7d');
