@@ -12,7 +12,7 @@ import { contextPayload } from './context-usage.js';
 import { getProvider, parseProvider } from './provider-registry.js';
 import { createDelegation } from './delegation.js';
 import { accountUsageCache } from './account-usage-cache.js';
-import { nextTargets, ownTarget, normalizeChainOptions, looksLikeRateLimit, isRateLimitFailure } from './chain-policy.js';
+import { nextTargets, ownTarget, normalizeChainOptions, looksLikeRateLimit, isRateLimitFailure, quotaCountdownMs } from './chain-policy.js';
 import { describeSessionError } from './session-error.js';
 import { appendChainLog } from './chain-log.js';
 import * as presence from './presence.js';
@@ -1009,8 +1009,20 @@ function handleMessage(id, message) {
         onRateLimitHit(id, { detail: block.text });
         broadcastSummary(id);
       }
+      const countdown = row.provider !== 'claude' ? quotaCountdownMs(block.text) : null;
+      if (countdown != null) {
+        // The message can repeat (one per failed subagent): report it once.
+        const known = row.rateLimitHit?.rateLimitType === 'quota_text';
+        row.rateLimitHit = { resetsAt: Date.now() + countdown + AUTO_CONTINUE_BUFFER_MS, rateLimitType: 'quota_text' };
+        row.quotaTextThisTurn = true;
+        if (!known) onRateLimitHit(id, { detail: block.text });
+        else if (row.autoContinue) scheduleAutoContinue(id);
+        broadcastSummary(id);
+      }
     }
   }
+  // A new turn's echo (the only message carrying turnIndex) starts fresh.
+  if (message.type === 'user' && message.turnIndex != null) row.quotaTextThisTurn = false;
   // Grok and Codex have no rate-limit event like Claude's. Codex's failed turn
   // carries a structured cause (codex_error_info, read from its protocol
   // schema); anything else is matched on the error text (chain-policy.js's
@@ -1019,11 +1031,13 @@ function handleMessage(id, message) {
   if (row.provider !== 'claude' && message.type === 'result') {
     const text = message.is_error ? String(message.error || message.result || '') : '';
     if (isRateLimitFailure({ code: message.codex_error_info, text })) {
-      const reset = exhaustedWindowReset(row.rateLimits);
+      const countdown = quotaCountdownMs(text);
+      const reset = countdown != null ? Date.now() + countdown : exhaustedWindowReset(row.rateLimits);
       row.rateLimitHit = { resetsAt: reset ? reset + AUTO_CONTINUE_BUFFER_MS : null, rateLimitType: 'provider_error_text' };
       onRateLimitHit(id, { detail: message.codex_error_info ? `${message.codex_error_info}: ${text}` : text });
       broadcastSummary(id);
-    } else if (!message.is_error && row.rateLimitHit?.rateLimitType === 'provider_error_text') {
+    } else if (!message.is_error && (row.rateLimitHit?.rateLimitType === 'provider_error_text'
+      || (row.rateLimitHit?.rateLimitType === 'quota_text' && !row.quotaTextThisTurn))) {
       row.rateLimitHit = null;
       row.chainOffer = false;
       clearAutoContinueTimer(row);

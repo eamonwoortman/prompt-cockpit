@@ -23,7 +23,7 @@ import { isAntigravityAvailable } from './antigravity-cli.js';
 import { startAntigravitySession } from './antigravity-session.js';
 import { listAntigravitySessions, fetchAntigravitySessionHistory } from './antigravity-history.js';
 import { listAntigravityModels } from './antigravity-models.js';
-import { fetchAntigravityRateLimits, antigravityAccountUsageKey } from './antigravity-rate-limits.js';
+import { fetchAntigravityRateLimits, readAntigravityAccountLimits, antigravityAccountUsageKey } from './antigravity-rate-limits.js';
 import path from 'node:path';
 import { safeListClaudeSubscriptions, resolveClaudeSubscription } from './claude-subscriptions.js';
 
@@ -219,6 +219,10 @@ const PROVIDERS = Object.freeze({
     listModels: () => listAntigravityModels(),
     accountLimits: fetchAntigravityRateLimits,
     accountLimitsKey: antigravityAccountUsageKey,
+    // `agy usage` needs no session handle, so a live session can always re-read
+    // it. Without this, auto-continue never learns when the limit resets.
+    readAccountLimits: () => readAntigravityAccountLimits(),
+    supportsLiveAccountLimits: () => true,
     effortOptions: [
       { value: '', label: 'Default' },
       { value: 'low', label: 'Low' },
