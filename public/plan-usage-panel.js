@@ -20,6 +20,21 @@ export function formatResetCountdown(ms) {
   return `in <${Math.ceil(ms / 3_600_000)} h`;
 }
 
+const WINDOW_MS = { five_hour: 5 * 3_600_000, seven_day: 7 * 86_400_000 };
+
+// How far through its window a quota is: usage at an even pace would sit here.
+// Null once the reset has passed, or if it is further off than the window is long.
+export function paceMark(field, resetAtMs, now = Date.now()) {
+  const length = WINDOW_MS[field];
+  const elapsed = length - (resetAtMs - now);
+  if (!(elapsed >= 0 && elapsed < length)) return null;
+  const minutes = Math.floor(elapsed / 60_000);
+  const label = field === 'seven_day'
+    ? `Now: day ${Math.floor(elapsed / 86_400_000) + 1} of 7`
+    : `Now: ${Math.floor(minutes / 60)} hr ${minutes % 60} min of 5 hr`;
+  return { fraction: elapsed / length, label };
+}
+
 // One check time is shown for all accounts, so it is the stalest one.
 export function oldestReadingMs(readings) {
   const times = readings.map((data) => data?.fetchedAtMs).filter(Number.isFinite);
@@ -77,7 +92,7 @@ function renderColumnHeader() {
   return header;
 }
 
-function renderQuota(quota, name, accountName) {
+function renderQuota(quota, field, name, accountName) {
   const cell = element('div', 'plan-usage-quota');
   cell.append(element('span', 'plan-usage-cell-label', `${name} used`));
   if (!Number.isFinite(quota?.utilization)) {
@@ -89,7 +104,17 @@ function renderQuota(quota, name, accountName) {
   meter.max = 100;
   meter.value = quota.utilization;
   meter.setAttribute('aria-label', `${accountName} ${name} quota used`);
-  line.append(meter, element('strong', '', `${Math.round(quota.utilization)}%`));
+  const track = element('div', 'plan-usage-track');
+  track.append(meter);
+  line.append(track, element('strong', '', `${Math.round(quota.utilization)}%`));
+  const pace = quota.resets_at && paceMark(field, new Date(quota.resets_at).getTime());
+  if (pace) {
+    const mark = element('span', 'plan-usage-pace');
+    mark.style.left = `${pace.fraction * 100}%`;
+    track.append(mark);
+    track.title = pace.label;
+    meter.setAttribute('aria-description', pace.label);
+  }
 
   const reset = element('span', 'plan-usage-meta', 'Reset time unavailable');
   const resetAt = quota.resets_at && new Date(quota.resets_at);
@@ -164,7 +189,7 @@ export function initPlanUsagePanel({ dialog, panel, refreshButton, checked, body
           const since = Number.isFinite(data.fetchedAtMs) ? ` · reading from ${formatTime(data.fetchedAtMs)}` : '';
           title.append(element('span', 'plan-usage-warning', `${failed ? 'Refresh failed' : 'Not refreshed'}${since}`));
         }
-        row.append(...WINDOWS.map(([field, windowName]) => renderQuota(data.rateLimits[field], windowName, name)));
+        row.append(...WINDOWS.map(([field, windowName]) => renderQuota(data.rateLimits[field], field, windowName, name)));
       } else {
         const loading = pending && !data && !failed && provider.launch?.accountLimits;
         row.append(element('div', `plan-usage-unavailable ${failed ? 'plan-usage-warning' : 'plan-usage-meta'}`,

@@ -1,6 +1,19 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { formatResetCountdown, oldestReadingMs, weekShares } from '../public/plan-usage-panel.js';
+import { formatResetCountdown, oldestReadingMs, paceMark, weekShares } from '../public/plan-usage-panel.js';
+
+test('paceMark places the mark at the elapsed share of each window', () => {
+  const now = Date.parse('2026-12-14T12:00:00Z');
+  const hour = 3_600_000;
+  assert.deepEqual(paceMark('five_hour', now + 17 * 60_000, now), { fraction: 283 / 300, label: 'Now: 4 hr 43 min of 5 hr' });
+  assert.deepEqual(paceMark('seven_day', now + 144 * hour, now), { fraction: 1 / 7, label: 'Now: day 2 of 7' });
+});
+
+test('paceMark is absent for a reset outside its window', () => {
+  assert.equal(paceMark('five_hour', 1000, 1000), null);
+  assert.equal(paceMark('five_hour', 6 * 3_600_000, 0), null);
+  assert.equal(paceMark('seven_day', NaN, 0), null);
+});
 
 test('weekShares covers the last 7 days, today last', () => {
   // Thursday 2026-12-03, local time. The window starts on Friday 2026-11-27.
