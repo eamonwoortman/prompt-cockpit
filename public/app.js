@@ -262,6 +262,7 @@ const autopilotForm = initAutopilotForm({
     gateWarn: document.getElementById('apGateWarn'),
     windowWarn: document.getElementById('apWindowWarn'),
     maxStallMinutes: document.getElementById('apMaxStallMinutes'),
+    schedulePreview: document.getElementById('apSchedulePreview'),
   },
 });
 

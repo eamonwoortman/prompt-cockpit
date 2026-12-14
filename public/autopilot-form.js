@@ -19,7 +19,12 @@
 // Each warning is written under the field it is about (fields.modeWarn,
 // inputPolicyWarn, gateWarn, windowWarn).
 import { PERMISSION_MODES, AUTO_ALLOW_MODES } from '/permissions.js';
-import { WEEKDAY_LABELS, formatMinuteOfDay, modeCards } from '/autopilot-format.js';
+import { WEEKDAY_LABELS, formatMinuteOfDay, modeCards, upcomingRuns, describeUpcoming } from '/autopilot-format.js';
+import { nextRunAt } from '/autopilot-schedule.js';
+
+const PREVIEW_COUNT = 4;
+const PREVIEW_REFRESH_MS = 60_000;
+const PREVIEW_INVALID = 'Fix the schedule above to see the next runs.';
 
 function minuteOfDayFromTimeInput(value) {
   const [h, m] = String(value || '').split(':').map(Number);
@@ -57,6 +62,10 @@ export function initAutopilotForm({
   getProviderCatalog, openDirBrowser, onSaved,
 }) {
   let editingId = null;
+  let editingPilot = null;
+  let draft = null;
+  let savedOk = false;
+  let previewTimer = null;
 
   const providerValue = () => groupValue(fields.provider);
   const modeValue = () => groupValue(fields.mode);
@@ -203,6 +212,37 @@ export function initAutopilotForm({
     return !noWeekday;
   }
 
+  function scheduleValid(body) {
+    const every = body.schedule.everyMinutes;
+    if (!Number.isInteger(every) || every < 1 || every > 10080) return false;
+    const window = body.schedule.window;
+    if (!window) return true;
+    return window.fromMinute != null && window.toMinute != null && window.weekdays.length > 0;
+  }
+
+  // Edit mode carries the stored back-off state so the preview matches what
+  // the supervisor will actually do.
+  function renderPreview() {
+    const el = fields.schedulePreview;
+    if (!el) return;
+    try {
+      const body = readForm();
+      if (!scheduleValid(body)) {
+        el.textContent = PREVIEW_INVALID;
+        return;
+      }
+      const now = Date.now();
+      const pilotLike = {
+        schedule: body.schedule,
+        lastRunAt: editingPilot?.lastRunAt ?? null,
+        consecutiveFailures: editingPilot?.consecutiveFailures ?? 0,
+      };
+      el.textContent = describeUpcoming(upcomingRuns(pilotLike, now, PREVIEW_COUNT, { nextRunAt }), now);
+    } catch {
+      el.textContent = PREVIEW_INVALID;
+    }
+  }
+
   function readForm() {
     const windowEnabled = fields.windowEnabled.checked;
     const gateEnabled = fields.gateEnabled.checked;
@@ -274,15 +314,78 @@ export function initAutopilotForm({
 
     clearError();
     renderWarnings();
+    renderPreview();
+  }
+
+  // Raw control values, so a half-typed (even invalid) form survives intact.
+  function snapshotForm() {
+    return {
+      name: fields.name.value,
+      cwd: fields.cwd.value,
+      provider: providerValue(),
+      model: fields.model.value,
+      effort: fields.effort.value,
+      mode: modeValue(),
+      prompt: fields.prompt.value,
+      everyMinutes: fields.everyMinutes.value,
+      windowEnabled: fields.windowEnabled.checked,
+      windowFrom: fields.windowFrom.value,
+      windowTo: fields.windowTo.value,
+      weekdays: weekdayInputs.map((input) => input.checked),
+      gateEnabled: fields.gateEnabled.checked,
+      gateCommand: fields.gateCommand.value,
+      gateTimeout: fields.gateTimeout.value,
+      inputPolicy: fields.inputPolicy.value,
+      maxStallMinutes: fields.maxStallMinutes.value,
+    };
+  }
+
+  function restoreForm(snap) {
+    fields.name.value = snap.name;
+    fields.cwd.value = snap.cwd;
+    fillProviders();
+    setProvider(snap.provider);
+    fillEfforts();
+    fields.effort.value = snap.effort;
+    fields.model.value = snap.model;
+    setMode(snap.mode);
+    fields.prompt.value = snap.prompt;
+    fields.everyMinutes.value = snap.everyMinutes;
+    fields.windowEnabled.checked = snap.windowEnabled;
+    fields.windowRow.hidden = !snap.windowEnabled;
+    fields.windowFrom.value = snap.windowFrom;
+    fields.windowTo.value = snap.windowTo;
+    weekdayInputs.forEach((input, day) => { input.checked = snap.weekdays[day]; });
+    fields.gateEnabled.checked = snap.gateEnabled;
+    fields.gateRow.hidden = !snap.gateEnabled;
+    fields.gateCommand.value = snap.gateCommand;
+    fields.gateTimeout.value = snap.gateTimeout;
+    fields.inputPolicy.value = snap.inputPolicy;
+    fields.maxStallMinutes.value = snap.maxStallMinutes;
+    clearError();
+    renderWarnings();
+    renderPreview();
   }
 
   function open(pilot) {
     editingId = pilot?.id ?? null;
+    editingPilot = pilot ?? null;
+    savedOk = false;
     titleEl.textContent = pilot ? `Edit "${pilot.name}"` : 'New pilot';
     cancelBtn.title = pilot ? 'Discard changes' : 'Close; the draft is kept for next time';
-    writeForm(pilot);
+    if (!pilot && draft) restoreForm(draft);
+    else writeForm(pilot);
+    clearInterval(previewTimer);
+    previewTimer = setInterval(renderPreview, PREVIEW_REFRESH_MS);
     modal.showModal();
   }
+
+  // Covers Cancel and Esc alike. Edit never touches the draft.
+  modal.addEventListener('close', () => {
+    clearInterval(previewTimer);
+    previewTimer = null;
+    if (editingId === null && !savedOk) draft = snapshotForm();
+  });
 
   form.addEventListener('submit', async (event) => {
     event.preventDefault();
@@ -301,6 +404,8 @@ export function initAutopilotForm({
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.error || `save failed (${res.status})`);
+      savedOk = true;
+      if (!editingId) draft = null;
       modal.close();
       onSaved?.(data);
     } catch (err) {
@@ -319,6 +424,9 @@ export function initAutopilotForm({
 
   // `change` bubbles from the radios, so one listener per group is enough.
   fields.provider.addEventListener('change', () => { fillEfforts(); renderWarnings(); });
+  // `input` fires while typing; `change` covers radios, checkboxes and selects.
+  form.addEventListener('input', renderPreview);
+  form.addEventListener('change', renderPreview);
   fields.mode.addEventListener('change', renderWarnings);
   for (const el of [fields.inputPolicy, fields.cwd, fields.windowFrom, fields.windowTo]) {
     el.addEventListener('change', renderWarnings);
