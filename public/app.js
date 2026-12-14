@@ -232,7 +232,6 @@ const autopilotForm = initAutopilotForm({
   form: document.getElementById('autopilotForm'),
   titleEl: document.getElementById('autopilotFormTitle'),
   errorEl: document.getElementById('autopilotFormError'),
-  warningsEl: document.getElementById('autopilotFormWarnings'),
   cancelBtn: document.getElementById('apCancelBtn'),
   browseBtn: document.getElementById('apBrowseBtn'),
   getProviderCatalog: () => providerCatalog,
@@ -258,6 +257,10 @@ const autopilotForm = initAutopilotForm({
     gateTimeout: document.getElementById('apGateTimeout'),
     inputPolicy: document.getElementById('apInputPolicy'),
     inputPolicyRow: document.getElementById('apInputPolicyRow'),
+    modeWarn: document.getElementById('apModeWarn'),
+    inputPolicyWarn: document.getElementById('apInputPolicyWarn'),
+    gateWarn: document.getElementById('apGateWarn'),
+    windowWarn: document.getElementById('apWindowWarn'),
     maxStallMinutes: document.getElementById('apMaxStallMinutes'),
   },
 });
