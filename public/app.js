@@ -235,7 +235,7 @@ const autopilotForm = initAutopilotForm({
   cancelBtn: document.getElementById('apCancelBtn'),
   browseBtn: document.getElementById('apBrowseBtn'),
   getProviderCatalog: () => providerCatalog,
-  openDirBrowser: (onSelect) => dirBrowser.open(cwdInput.value || '', onSelect),
+  openDirBrowser: (start, onSelect) => dirBrowser.open(start || '', onSelect),
   onSaved: () => autopilotPanel.refresh(),
   fields: {
     name: document.getElementById('apName'),

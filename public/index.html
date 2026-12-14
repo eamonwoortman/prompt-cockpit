@@ -849,9 +849,11 @@
 
             <div class="sa-field">
               <label class="sa-field-label" for="apCwd">Project folder</label>
-              <div class="sa-folder-row sa-recent-anchor">
-                <input type="text" id="apCwd" required placeholder="C:\path\to\project" />
-                <button type="button" id="apBrowseBtn" class="btn" title="Browse for a project folder">Browse</button>
+              <div class="sa-recent-anchor" id="apCwdAnchor">
+                <div class="sa-folder-row" id="apCwdRow">
+                  <input type="text" id="apCwd" required placeholder="C:\path\to\project" />
+                  <button type="button" id="apBrowseBtn" class="btn" title="Browse for a project folder">Browse</button>
+                </div>
               </div>
             </div>
 

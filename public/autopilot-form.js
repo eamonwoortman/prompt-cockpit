@@ -21,6 +21,7 @@
 import { PERMISSION_MODES, AUTO_ALLOW_MODES } from '/permissions.js';
 import { WEEKDAY_LABELS, formatMinuteOfDay, modeCards, upcomingRuns, describeUpcoming } from '/autopilot-format.js';
 import { nextRunAt } from '/autopilot-schedule.js';
+import { attachRecentFolders } from '/recent-folder-field.js';
 
 const PREVIEW_COUNT = 4;
 const PREVIEW_REFRESH_MS = 60_000;
@@ -66,6 +67,11 @@ export function initAutopilotForm({
   let draft = null;
   let savedOk = false;
   let previewTimer = null;
+
+  const recentFolders = attachRecentFolders({
+    input: fields.cwd,
+    anchor: fields.cwd.closest('.sa-recent-anchor'),
+  });
 
   const providerValue = () => groupValue(fields.provider);
   const modeValue = () => groupValue(fields.mode);
@@ -377,6 +383,7 @@ export function initAutopilotForm({
     else writeForm(pilot);
     clearInterval(previewTimer);
     previewTimer = setInterval(renderPreview, PREVIEW_REFRESH_MS);
+    recentFolders.load();
     modal.showModal();
   }
 
@@ -417,9 +424,10 @@ export function initAutopilotForm({
   });
 
   cancelBtn.addEventListener('click', () => modal.close());
-  browseBtn.addEventListener('click', () => openDirBrowser((selected) => {
+  browseBtn.addEventListener('click', () => openDirBrowser(recentFolders.browseStart(), (selected) => {
     fields.cwd.value = selected;
     renderWarnings();
+    renderPreview();
   }));
 
   // `change` bubbles from the radios, so one listener per group is enough.
