@@ -54,7 +54,7 @@ test('entry shape: folders, workflow, mode, commitTests, renamed title', () => {
     jobId: 'j1', title: 'Renamed', idea: 'idea', createdAt: 100,
     primary: { path: '/p', inPlace: true },
     additional: [{ path: '/q', inPlace: false }],
-    workflow: 'feature', mode: 'guided', commitTests: false,
+    workflow: 'feature', mode: 'guided', attachmentCount: 0, commitTests: false,
   });
 });
 

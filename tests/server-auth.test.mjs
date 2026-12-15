@@ -387,12 +387,12 @@ test('attach-token reports watchOnly and live false for a pilot session', async 
   }
 });
 
-test('GET /api/sessions/:id/attach-token refuses a hand-driven session that is not pilot-owned', async () => {
+test('GET /api/sessions/:id/attach-token returns the token for a hand-driven session too', async () => {
   registry._reset();
   const row = registry.createSession({ cwd: '/tmp', startSessionImpl: fakeStartSession });
   const res = await fetch(`${ORIGIN}/api/sessions/${row.id}/attach-token`);
-  assert.equal(res.status, 403);
-  assert.match((await res.json()).error, /auto-pilot/i);
+  assert.equal(res.status, 200);
+  assert.deepEqual(await res.json(), { id: row.id, token: row.token, watchOnly: false, live: false });
 });
 
 test('a request with a foreign Host is rejected, even with the right Origin', async () => {

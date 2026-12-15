@@ -132,6 +132,7 @@ test('POST /api/superagent/jobs passes fields through and defaults the title', a
     fixture: null,
     workflow: null,
     inPlace: [],
+    attachments: [],
   }]);
 
   await api('/api/superagent/jobs', { method: 'POST', body: { idea: 'Short idea', title: '  Named  ', primaryRepo: repo } });
