@@ -198,3 +198,4 @@ Plan 6 (the Superagent view) shipped without each of these; every one is a contr
 - [2026-12-15] Pre-existing, found while building the commit-tests switch (not changed by it):
   - [L] The `.superpowers/` commit check is a case-sensitive prefix match (`results.js` `forbiddenPathErrors`); on a case-insensitive filesystem a differently cased path can pass.
   - [L] Restoring a repo after putting saved tests back (contract Outputs section) can discard an in-place user's own uncommitted edit to the same path.
+- [2026-12-15] Superagent accept-result fingerprint does not cover revise outputs (`reviseErrors`) or feedback-round baseline files (`baselineErrors`); a change to them after the rejection is not caught by `ERR_RESULT_CHANGED` (spec claims the fingerprint covers everything the verdict read).

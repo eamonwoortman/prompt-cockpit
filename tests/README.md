@@ -898,6 +898,8 @@ Unit-tested:
 - `superagent-routes.test.mjs`: `settings` and `accept-result` bodies, 400 before the supervisor, 409 mapping of `ERR_BRANCH_HAS_TESTS`, `ERR_BRANCH_CHECK_FAILED` and `ERR_RESULT_CHANGED`.
 - `superagent-accounting.test.mjs`: `invalidateSnapshot` re-snapshots an attempt, an enqueue during it starts no snapshot, a running snapshot is aborted and none starts until it is done.
 - `superagent-saved-tests.test.mjs`: `savedTests` lists every file with later tasks winning, leaves out paths a branch commit touched, returns `error` when git fails, is empty without saved tests and for legacy jobs; `superagent-prompts.test.mjs`: the card carries `savedTests`/`savedTestsError` whatever `commitTests` says.
+- `superagent-saved-tests.test.mjs`: a test path only a merge commit brought onto the branch is not listed (`--diff-merges=first-parent`).
+- `superagent-runner.test.mjs`: a launch after a task that saved a test carries `savedTests` on the card (the `buildWorkerPrompt` wiring).
 - `superagent-view-model.test.mjs`: `jobDetail.commitTests`/`commitTestsEditable`, `needsYou.testOverride`/`testOverrideRefused`, an overridden attempt is marked.
 
 Not hand-verified yet (client DOM only, no jsdom): the job pane "Commit tests" checkbox (post on change, revert and error line on refusal), the stuck-box button "Allow test commits and accept this result" with its line and refusal text, the "accepted by you" badge. The prompt wording changes (restore keyed on `savedTests`) have no real-model check.
