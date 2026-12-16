@@ -226,18 +226,20 @@ export function parseTasks(text, job, { existing = [] } = {}) {
 }
 
 export async function readResult(dir) {
-  let text;
+  let bytes;
   try {
-    text = await readFile(path.join(dir, RESULT_FILE), 'utf8');
+    bytes = await readFile(path.join(dir, RESULT_FILE));
   } catch (err) {
     if (err.code === 'ENOENT') return { state: 'missing' };
-    if (err.code === 'EISDIR') return { state: 'unparseable', error: `${RESULT_FILE} is a directory` };
+    if (err.code === 'EISDIR') return { state: 'unparseable', error: `${RESULT_FILE} is a directory`, hash: null };
     throw err;
   }
+  const hash = createHash('sha256').update(bytes).digest('hex');
+  const text = bytes.toString('utf8');
   try {
-    return { state: 'present', value: JSON.parse(text.charCodeAt(0) === 0xfeff ? text.slice(1) : text) };
+    return { state: 'present', value: JSON.parse(text.charCodeAt(0) === 0xfeff ? text.slice(1) : text), hash };
   } catch (err) {
-    return { state: 'unparseable', error: err.message };
+    return { state: 'unparseable', error: err.message, hash };
   }
 }
 
@@ -598,7 +600,7 @@ async function resolveCommits(commits, { job, git }) {
 
 // The files a commit changes: a merge against its first parent, a root commit
 // in full. null when git cannot list them.
-async function commitFiles(sha, { cwd, git }) {
+export async function commitFiles(sha, { cwd, git }) {
   const res = await git(['diff-tree', '-z', '-r', '--root', '--diff-merges=first-parent', '--no-commit-id', '--name-only', sha], { cwd });
   return res.code === 0 ? res.stdout.split('\0').filter(Boolean) : null;
 }
@@ -652,6 +654,38 @@ export async function branchPathErrors(listed, { job, git }) {
     }
   }
   return errors;
+}
+
+export async function branchHeads(job, { git }) {
+  const heads = {};
+  for (const repo of job.repos) {
+    if (!repo.worktree) return { ok: false, repo: repo.id, error: `repo ${repo.id} has no worktree` };
+    const res = await git(['rev-parse', '--verify', '--quiet', `refs/heads/${currentBranch(job)}`], { cwd: repo.worktree });
+    const sha = res.stdout.trim();
+    if (res.code !== 0 || !sha) return { ok: false, repo: repo.id, error: `could not read the job branch tip in ${repo.id}` };
+    heads[repo.id] = sha;
+  }
+  return { ok: true, heads };
+}
+
+// The first test file on the job branch since the base, whatever `commitTests` says.
+export async function branchTestCommit(job, { git }) {
+  for (const repo of job.repos) {
+    if (!repo.worktree || !repo.baseSha) return { ok: false, code: 'ERR_BRANCH_CHECK_FAILED', repo: repo.id, error: `repo ${repo.id} has no worktree or base commit to check the job branch` };
+    const range = await git(['rev-list', '--reverse', `${repo.baseSha}..refs/heads/${currentBranch(job)}`], { cwd: repo.worktree });
+    if (range.code !== 0) return { ok: false, code: 'ERR_BRANCH_CHECK_FAILED', repo: repo.id, error: `could not list the commits of the job branch in ${repo.id}` };
+    for (const sha of range.stdout.split(/\r?\n/).filter(Boolean)) {
+      const files = await commitFiles(sha, { cwd: repo.worktree, git });
+      if (!files) return { ok: false, code: 'ERR_BRANCH_CHECK_FAILED', repo: repo.id, error: `could not list the files of commit ${sha} in ${repo.id}` };
+      const file = files.find((f) => isTestPath(f, job.testPaths));
+      if (file) return { ok: false, code: 'ERR_BRANCH_HAS_TESTS', repo: repo.id, commit: sha, file };
+    }
+  }
+  return { ok: true };
+}
+
+export function isTestFileError(error) {
+  return error.startsWith('commit includes test files: ');
 }
 
 // Decision 16: the author may decline every finding, so the revised artifacts

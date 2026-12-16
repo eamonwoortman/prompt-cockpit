@@ -22,10 +22,11 @@ import { defaultConfig, defaultSuperagentRoot } from './config.js';
 import { feedbackIndexes } from './feedback.js';
 import { checkpointAfter, stageAt } from './modes.js';
 import { ledgerArtifactRoot } from './results.js';
+import { attemptsFor, testOverrideOffer } from './sequencer.js';
 import { MERGE_STUCK_WHYS } from './merge.js';
 import { LEDGER_LEGACY_ARTIFACTS, LEGACY_ARTIFACTS, substituteArtifacts } from './workflows.js';
 
-export const EVENT_TYPES = ['job-created', 'worktree-created', 'job-provisioned', 'job-failed', 'attempt-started', 'attempt-session', 'attempt-nudged', 'attempt-ended', 'needs-you', 'job-accepted', 'job-stopped', 'precompact', 'tasks-loaded', 'test-routed', 'phase-completed', 'router-decided', 'question-answered', 'folder-restored', 'job-retried', 'job-renamed', 'branch-renamed', 'feedback-given', 'feedback-routed', 'tasks-appended', 'attempt-live', 'attempt-handover', 'checkpoint-continued', 'checkpoint-feedback', 'job-pushed', 'merge-requested'];
+export const EVENT_TYPES = ['job-created', 'worktree-created', 'job-provisioned', 'job-failed', 'attempt-started', 'attempt-session', 'attempt-nudged', 'attempt-ended', 'needs-you', 'job-accepted', 'job-stopped', 'precompact', 'tasks-loaded', 'test-routed', 'phase-completed', 'router-decided', 'question-answered', 'folder-restored', 'job-retried', 'job-renamed', 'branch-renamed', 'feedback-given', 'feedback-routed', 'tasks-appended', 'attempt-live', 'attempt-handover', 'checkpoint-continued', 'checkpoint-feedback', 'job-pushed', 'merge-requested', 'job-settings-changed', 'attempt-overridden'];
 
 const NEWLINE = 0x0a;
 
@@ -132,6 +133,35 @@ export function deriveJob(events) {
     const rule = checkpointAfter(job, index, options);
     const phase = job.pipeline[index].phase;
     job.checkpoint = rule ? { phase, visit: job.visits[phase] ?? 1, feedback: rule.feedback } : null;
+  };
+  const applyEnd = (a, e, endedAt, tokens) => {
+    Object.assign(a, {
+      endedAt,
+      outcome: e.outcome,
+      reason: e.reason ?? null,
+      signature: e.signature ?? null,
+      detail: e.detail ?? null,
+      summary: e.summary ?? null,
+      question: e.question ?? null,
+      verdict: e.verdict ?? null,
+      findings: e.findings ?? null,
+      commits: e.commits ?? [],
+      outputs: e.outputs ?? {},
+      verified: e.verified ?? null,
+      questions: e.questions ?? null,
+      answers: e.answers ?? null,
+      escalated: e.escalated ?? null,
+      tokens,
+      triage: e.triage ?? null,
+      unchanged: e.unchanged ?? null,
+      merged: Array.isArray(e.merged) ? structuredClone(e.merged) : null,
+    });
+    const current = job.pipeline[job.phaseIndex];
+    const advanced = e.outcome === 'done' && a.phase === current?.phase && ((current.kind === 'author') || (current.kind === 'brainstorm' && a.purpose === 'ask' && (e.questions ?? []).length === 0));
+    if (advanced) {
+      const at = job.phaseIndex++;
+      setCheckpoint(at, { liveCompleted: a.liveChat });
+    }
   };
   const checkpointMatches = (ev) => job.state === 'needs-you' && job.reason === 'checkpoint' && job.checkpoint?.phase === ev.phase && job.checkpoint.visit === ev.visit && ev.forNeedsYouSeq === job.needsYouSeq;
   const respond = (ev, action) => {
@@ -282,6 +312,8 @@ export function deriveJob(events) {
           merge: Array.isArray(ev.merge) ? structuredClone(ev.merge) : null,
           mergeRequest: ev.mergeRequest ?? null,
           merged: null,
+          override: null,
+          overridden: false,
         });
         break;
       }
@@ -299,33 +331,23 @@ export function deriveJob(events) {
       case 'attempt-ended': {
         const a = attempt(ev.attemptId);
         if (!a) break;
-        Object.assign(a, {
-          endedAt: ev.at ?? null,
-          outcome: ev.outcome,
-          reason: ev.reason ?? null,
-          signature: ev.signature ?? null,
-          detail: ev.detail ?? null,
-          summary: ev.summary ?? null,
-          question: ev.question ?? null,
-          verdict: ev.verdict ?? null,
-          findings: ev.findings ?? null,
-          commits: ev.commits ?? [],
-          outputs: ev.outputs ?? {},
-          verified: ev.verified ?? null,
-          questions: ev.questions ?? null,
-          answers: ev.answers ?? null,
-          escalated: ev.escalated ?? null,
-          tokens: ev.tokens ?? null,
-          triage: ev.triage ?? null,
-          unchanged: ev.unchanged ?? null,
-          merged: Array.isArray(ev.merged) ? structuredClone(ev.merged) : null,
-        });
-        const current = job.pipeline[job.phaseIndex];
-        const advanced = ev.outcome === 'done' && a.phase === current?.phase && ((current.kind === 'author') || (current.kind === 'brainstorm' && a.purpose === 'ask' && (ev.questions ?? []).length === 0));
-        if (advanced) {
-          const at = job.phaseIndex++;
-          setCheckpoint(at, { liveCompleted: a.liveChat });
+        applyEnd(a, ev, ev.at ?? null, ev.tokens ?? null);
+        a.override = ev.override ?? null;
+        break;
+      }
+      case 'job-settings-changed':
+        if (typeof ev.commitTests === 'boolean') job.commitTests = ev.commitTests;
+        break;
+      case 'attempt-overridden': {
+        const a = attempt(ev.attemptId);
+        const offer = testOverrideOffer(job);
+        if (!a || offer?.attemptId !== ev.attemptId || job.commitTests !== true || !Number.isInteger(ev.forNeedsYouSeq) || ev.forNeedsYouSeq !== job.needsYouSeq) break;
+        for (const other of attemptsFor(job, a.phase, a.task)) {
+          if (other !== a && other.outcome === 'failed') other.retried = true;
         }
+        applyEnd(a, a.override.payload, a.endedAt, a.tokens);
+        a.overridden = true;
+        setState('running');
         break;
       }
       case 'tasks-loaded':

@@ -1669,3 +1669,70 @@ test('a checkpoint note stays with the feedback round it was given in', () => {
   const planning = guided(...toReady, given(1), ...triaged(1, 'subplan'), routedTo(1, 'subplan'), ...ma({ id: 'p2', phase: 'plan', purpose: 'feedback-plan', cr: 1, fr: 1, outcome: null }));
   assert.equal(contextOf(planning, 'p2').checkpointBaseline, null);
 });
+
+test('overrideOutcomeAllowed offers done, and a tester failure with findings only with a per-task phase', () => {
+  const m2 = deriveJob([...provisionedEvents({ pipeline: MILESTONE_2_PIPELINE })].map((e, i) => ({ seq: i + 1, at: 1, ...e })));
+  const testPhase = m2.pipeline.find((p) => p.test === true).phase;
+  const m1 = deriveJob([...provisionedEvents()].map((e, i) => ({ seq: i + 1, at: 1, ...e })));
+  const tester = { phase: testPhase };
+  const implementer = { phase: 'implement' };
+  const failing = { outcome: 'failed', reason: 'failed', findings: [{ id: 'F1' }] };
+  const allowed = sequencer.overrideOutcomeAllowed;
+  assert.equal(allowed(m2, implementer, { outcome: 'done' }), true);
+  assert.equal(allowed(m2, tester, failing), true);
+  assert.equal(allowed({ ...m2, pipeline: m2.pipeline.filter((p) => p.kind !== 'per-task') }, tester, failing), false);
+  assert.equal(allowed(m1, { phase: m1.pipeline[0].phase }, failing), false);
+  assert.equal(allowed(m2, tester, { ...failing, findings: [] }), false);
+  assert.equal(allowed(m2, tester, { outcome: 'failed', reason: 'failed', findings: null }), false);
+  assert.equal(allowed(m2, implementer, failing), false);
+  assert.equal(allowed(m2, tester, { outcome: 'question' }), false);
+  assert.equal(allowed(m2, tester, { outcome: 'failed', reason: 'blocked', findings: [{ id: 'F1' }] }), false);
+});
+
+const offerJob = (specs, { artifactRoot = 'ledger', stuck = { phase: 'spec', task: null, why: 'attempt-cap' }, extra = [] } = {}) =>
+  deriveJob([...provisionedEvents({ pipeline: MILESTONE_2_PIPELINE, artifactRoot }), ...specs, ...extra, { type: 'needs-you', reason: 'stuck', detail: stuck }].map((e, i) => ({ seq: i + 1, at: 1, ...e })));
+const invalid = (id, over = {}) => [started(id, 1), ended(id, 'failed', { reason: 'invalid-result', detail: 'commit includes test files: a.test.js', override: { payload: { outcome: 'done' }, resultHash: 'r', heads: {} }, ...over })];
+
+test('testOverrideOffer offers the scope last test-file rejection with a payload', () => {
+  const job = offerJob(invalid('a1'));
+  assert.deepEqual(sequencer.testOverrideOffer(job), { attemptId: 'a1', error: 'commit includes test files: a.test.js' });
+  assert.equal(sequencer.testOverrideRefusal(job), null);
+});
+
+test('testOverrideOffer is null without a payload, without override, off the last attempt, on a legacy job and on a merge stuck', () => {
+  assert.equal(sequencer.testOverrideOffer(offerJob(invalid('a1', { override: { error: 'nope' } }))), null);
+  assert.equal(sequencer.testOverrideOffer(offerJob(invalid('a1', { override: undefined }))), null);
+  assert.equal(sequencer.testOverrideOffer(offerJob([...invalid('a1'), ...failedAt('a2', 2, 5, 'x')])), null);
+  assert.equal(sequencer.testOverrideOffer(offerJob(invalid('a1'), { artifactRoot: null })), null);
+  assert.equal(sequencer.testOverrideOffer(offerJob(invalid('a1'), { stuck: { phase: 'spec', task: null, why: 'merge-conflict' } })), null);
+});
+
+test('testOverrideOffer is null for a needs-you that is not stuck', () => {
+  const job = deriveJob([...provisionedEvents({ pipeline: MILESTONE_2_PIPELINE, artifactRoot: 'ledger' }), ...invalid('a1'), { type: 'needs-you', reason: 'question', detail: { phase: 'spec', task: null, why: 'attempt-cap' } }].map((e, i) => ({ seq: i + 1, at: 1, ...e })));
+  assert.equal(job.reason, 'question');
+  assert.equal(sequencer.testOverrideOffer(job), null);
+});
+
+test('testOverrideRefusal returns the override error of the last attempt', () => {
+  const job = offerJob(invalid('a1', { override: { error: 'the worker published blocked; use Retry' } }));
+  assert.equal(sequencer.testOverrideRefusal(job), 'the worker published blocked; use Retry');
+  assert.equal(sequencer.testOverrideRefusal(offerJob(invalid('a1', { override: undefined }))), null);
+});
+
+test('testOverrideOffer ignores an attempt of an earlier feedback round in a round-scoped phase', () => {
+  const feature = JSON.parse(readFileSync(new URL('../workflows/feature.json', import.meta.url), 'utf8'));
+  const log = (...more) => deriveJob([
+    ...provisionedEvents({ pipeline: feature.phases, workflow: { id: 'feature' }, artifacts: feature.artifacts, artifactRoot: 'ledger' }),
+    started('t0', 1, { phase: 'test', role: 'tester', purpose: 'test' }),
+    ended('t0', 'failed', { reason: 'invalid-result', override: { payload: { outcome: 'done' } } }),
+    { type: 'needs-you', reason: 'ready-to-try', detail: { phase: 'accept' } },
+    ...more,
+  ].map((e, i) => ({ seq: i + 1, at: 1, ...e })));
+  const stuck = { type: 'needs-you', reason: 'stuck', detail: { phase: 'test', task: null, why: 'attempt-cap' } };
+  const sameRound = log(stuck);
+  assert.equal(sequencer.testOverrideOffer(sameRound)?.attemptId, 't0');
+  const given = { type: 'feedback-given', round: 1, forNeedsYouSeq: log().needsYouSeq, text: 'x', baseline: {}, pendingChanges: {} };
+  const later = log(given, stuck);
+  assert.equal(later.feedbackRound, 1);
+  assert.equal(sequencer.testOverrideOffer(later), null);
+});

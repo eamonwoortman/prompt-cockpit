@@ -15,7 +15,8 @@ import * as registry from '../src/session-registry.js';
 import { HOLD, IDLE, MIN, T0, deferred, ev, initRepo, missingTranscripts, scriptedWorker, sessionFactory, tempDir } from './superagent-helpers.mjs';
 import { createSuperagentStore } from '../src/superagent/store.js';
 import { MILESTONE_2_PIPELINE, createSuperagentConfig, defaultConfig } from '../src/superagent/config.js';
-import { brainstormLog } from '../src/superagent/sequencer.js';
+import { brainstormLog, testOverrideOffer } from '../src/superagent/sequencer.js';
+import { jobDetail } from '../src/superagent/view-model.js';
 import { ANSWER_TAGS, artifactPaths } from '../src/superagent/results.js';
 import { createSuperagent, pipelineRoles } from '../src/superagent/index.js';
 import { workflowsDir } from '../src/superagent/workflows.js';
@@ -2246,6 +2247,133 @@ test('guided feedback round: subplan checkpoint is continue-only, then implement
     assert.deepEqual([done.state, done.reason], ['needs-you', 'ready-to-try']);
     assert.deepEqual(roundSteps(h, job.jobId, 1).slice(7), [['test', null, 'test', 'tester']]);
     assert.deepEqual(checkpointPhases(h, job.jobId), ['plan-review', 'implement']);
+    await h.sa.stop();
+  } finally { registry._reset(); }
+});
+
+// A result rejected only for committed test files, accepted without a rerun.
+const TEST_FILE = 'tests/a.test.mjs';
+const withTestFile = (fields = {}) => ({ card, publish }) => publish(fields, { files: { ...codeFiles(card), [TEST_FILE]: `// ${card.attemptId}\n` } });
+
+async function stuckOnTestFile(over = {}) {
+  const h = await harness({ handlers: handlersWith({ implement: withTestFile(), ...over }) });
+  const job = await createJob(h);
+  await fastForward(h, job, 'implement', { tasks: [task('T1')] });
+  const stuck = await h.drive(job.jobId);
+  assert.deepEqual([stuck.state, stuck.reason, stuck.commitTests], ['needs-you', 'stuck', false]);
+  const offer = testOverrideOffer(stuck);
+  const attempt = offer ? stuck.attempts.find((a) => a.attemptId === offer.attemptId) : null;
+  return { h, job, stuck, offer, attempt };
+}
+
+const acceptResult = (h, job, opts) => h.sa.acceptRejectedResult(job.jobId, opts);
+
+test('accept-result continues the job', { timeout: TEST_TIMEOUT_MS }, async () => {
+  try {
+    const { h, job, stuck, offer } = await stuckOnTestFile();
+    assert.ok(offer, 'a test-file rejection is offered');
+    const count = h.events(job.jobId).length;
+    const sessions = h.factory.calls.length;
+    const got = await acceptResult(h, job, { needsYouSeq: stuck.needsYouSeq, attemptId: offer.attemptId });
+    const appended = h.events(job.jobId).slice(count);
+    assert.deepEqual(appended.map((e) => e.type), ['job-settings-changed', 'attempt-overridden']);
+    assert.equal(appended[0].commitTests, true);
+    assert.deepEqual([appended[1].attemptId, appended[1].forNeedsYouSeq], [offer.attemptId, stuck.needsYouSeq]);
+    assert.deepEqual([got.state, got.commitTests], ['running', true]);
+    const overridden = got.attempts.find((a) => a.attemptId === offer.attemptId);
+    assert.deepEqual([overridden.outcome, overridden.overridden], ['done', true]);
+    assert.equal(h.factory.calls.length, sessions, 'nothing launched by the accept');
+    await h.drive(job.jobId, (j, events) => events.some((e) => e.type === 'attempt-started' && e.purpose === 'task-review'));
+    assert.deepEqual(steps(h.started(job.jobId)).at(-1), ['implement', 'T1', 'task-review', 'task-reviewer']);
+    await h.sa.stop();
+  } finally { registry._reset(); }
+});
+
+test('accept-result refuses a changed result.json, a moved branch and a changed ledger output', { timeout: TEST_TIMEOUT_MS }, async () => {
+  const git = (cwd, ...args) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
+  const cases = {
+    'result.json': async ({ attempt }) => {
+      const file = path.join(attempt.dir, 'result.json');
+      await fs.writeFile(file, `${await fs.readFile(file, 'utf8')} `);
+      return /result\.json/;
+    },
+    branch: async ({ job }) => {
+      git(job.repos[0].worktree, 'commit', '-q', '--allow-empty', '-m', 'moved');
+      return /the job branch moved in primary \(was [0-9a-f]{7}, now [0-9a-f]{7}\)/;
+    },
+    output: async ({ job, attempt }) => {
+      const rel = Object.keys(attempt.override.payload.outputs)[0];
+      await fs.writeFile(path.join(job.repos[0].worktree, ...rel.split('/')), '# edited\n');
+      return new RegExp(rel.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+    },
+    'missing output': async ({ job, attempt }) => {
+      const rel = Object.keys(attempt.override.payload.outputs)[0];
+      await fs.rm(path.join(job.repos[0].worktree, ...rel.split('/')));
+      return new RegExp(rel.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+    },
+  };
+  for (const [name, change] of Object.entries(cases)) {
+    try {
+      const s = await stuckOnTestFile();
+      assert.ok(s.offer, name);
+      assert.ok(Object.keys(s.attempt.override.payload.outputs).length > 0, 'the implementer has a required output');
+      const what = await change(s);
+      const count = s.h.events(s.job.jobId).length;
+      await assert.rejects(acceptResult(s.h, s.job, { needsYouSeq: s.stuck.needsYouSeq, attemptId: s.offer.attemptId }), (err) => {
+        assert.equal(err.code, 'ERR_RESULT_CHANGED', name);
+        assert.match(err.message, what, name);
+        return true;
+      });
+      assert.equal(s.h.events(s.job.jobId).length, count, `${name}: nothing appended`);
+      assert.equal(s.h.store.get(s.job.jobId).commitTests, false, name);
+      await s.h.sa.stop();
+    } finally { registry._reset(); }
+  }
+});
+
+test('accept-result refuses a stale or missing needsYouSeq and a wrong attemptId', { timeout: TEST_TIMEOUT_MS }, async () => {
+  try {
+    const { h, job, stuck, offer } = await stuckOnTestFile();
+    const count = h.events(job.jobId).length;
+    await rejectsWith(acceptResult(h, job, { attemptId: offer.attemptId }), 'ERR_INVALID_REQUEST');
+    await rejectsWith(acceptResult(h, job, { needsYouSeq: String(stuck.needsYouSeq), attemptId: offer.attemptId }), 'ERR_INVALID_REQUEST');
+    await rejectsWith(acceptResult(h, job, { needsYouSeq: stuck.needsYouSeq - 1, attemptId: offer.attemptId }), 'ERR_INVALID_STATE');
+    const earlier = stuck.attempts.find((a) => a.phase === 'implement' && a.attemptId !== offer.attemptId);
+    assert.ok(earlier, 'an earlier failed implement attempt');
+    await rejectsWith(acceptResult(h, job, { needsYouSeq: stuck.needsYouSeq, attemptId: earlier.attemptId }), 'ERR_INVALID_STATE');
+    await rejectsWith(acceptResult(h, job, { needsYouSeq: stuck.needsYouSeq, attemptId: 'nope' }), 'ERR_INVALID_STATE');
+    assert.equal(h.events(job.jobId).length, count, 'nothing appended');
+    assert.equal(h.store.get(job.jobId).commitTests, false);
+    await h.sa.stop();
+  } finally { registry._reset(); }
+});
+
+test('accept-result on a tester failure routes a fix task', { timeout: TEST_TIMEOUT_MS }, async () => {
+  try {
+    const findings = [{ id: 'E1', severity: 'major', text: 'GET /hello returns 500' }];
+    const { h, job, stuck, offer } = await stuckOnTestFile({
+      implement: publishCode(),
+      test: ({ card, publish }) => publish({ status: 'failed', summary: '1 test fails', findings }, { files: { [TEST_FILE]: `// ${card.attemptId}\n` } }),
+    });
+    assert.equal(stuck.detail.phase, 'test');
+    assert.ok(offer, 'a tester failure with findings is offered');
+    await acceptResult(h, job, { needsYouSeq: stuck.needsYouSeq, attemptId: offer.attemptId });
+    await h.drive(job.jobId, lastEvent('test-routed'));
+    const routed = h.events(job.jobId).at(-1);
+    assert.equal(routed.attemptId, offer.attemptId);
+    assert.equal(routed.task.acceptance, 'GET /hello returns 500');
+    await h.sa.stop();
+  } finally { registry._reset(); }
+});
+
+test('no offer for a blocked result', { timeout: TEST_TIMEOUT_MS }, async () => {
+  try {
+    const { h, job, stuck, offer } = await stuckOnTestFile({ implement: withTestFile({ status: 'blocked', summary: 'Cannot go on.' }) });
+    assert.equal(offer, null);
+    const { needsYou } = jobDetail(stuck, { isLive: () => false });
+    assert.equal(needsYou.testOverride, null);
+    assert.equal(needsYou.testOverrideRefused, 'the worker published blocked; use Retry');
+    await rejectsWith(acceptResult(h, job, { needsYouSeq: stuck.needsYouSeq, attemptId: stuck.attempts.at(-1).attemptId }), 'ERR_INVALID_STATE');
     await h.sa.stop();
   } finally { registry._reset(); }
 });

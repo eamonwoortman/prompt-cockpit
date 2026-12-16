@@ -530,3 +530,98 @@ test('snapshots round artifacts', async () => {
   assert.equal(h.snapshot('feedback:1:triage'), 'the brief');
   assert.deepEqual([h.progress()['feedback:1:triage'].attemptId, h.progress()['feedback:1:triage'].state], ['tri1', 'done']);
 });
+
+test('invalidateSnapshot makes an attempt snapshot again', async () => {
+  let calls = 0;
+  const snapshotImpl = async (...args) => {
+    calls += 1;
+    return snapshotArtifact(...args);
+  };
+  const h = await snapshotSetup({ snapshotImpl });
+  const failed = h.derive([started('s1', 'spec'), ended('s1', 'failed', 'invalid-result')]);
+  await h.write('spec', 'v1', failed);
+  const attempts = { s1: { state: 'final', unknown: 'missing', scannedAt: 1 } };
+  await fs.mkdir(path.dirname(h.usageFile()), { recursive: true });
+  await fs.writeFile(h.usageFile(), JSON.stringify({ format: 1, attempts }));
+  await h.run([failed]);
+  assert.equal(calls, 1);
+  assert.deepEqual([h.progress().spec.attemptId, h.progress().spec.state], ['s1', 'done']);
+  assert.equal(h.acc.snapshotsSettled(failed), true);
+
+  await h.acc.invalidateSnapshot('j1', 's1');
+  assert.equal(h.progress().spec, undefined, 'its progress entry is dropped');
+  assert.deepEqual(h.doc().attempts, attempts, 'usage entries untouched');
+
+  const accepted = h.derive([started('s1', 'spec'), ended('s1')]);
+  await h.write('spec', 'v2', accepted);
+  h.acc.enqueue([accepted]);
+  assert.equal(h.acc.snapshotsSettled(accepted), false, 'waits for the second snapshot');
+  await h.acc.idle();
+  assert.equal(calls, 2);
+  assert.equal(h.snapshot('spec'), 'v2');
+  assert.equal(h.acc.snapshotsSettled(accepted), true);
+  assert.deepEqual(h.doc().attempts, attempts);
+});
+
+test('an enqueue while invalidateSnapshot writes starts no snapshot of that attempt, and the next enqueue snapshots it', async () => {
+  let calls = 0;
+  const snapshotImpl = async (...args) => {
+    calls += 1;
+    return snapshotArtifact(...args);
+  };
+  const h = await snapshotSetup({ snapshotImpl });
+  const failed = h.derive([started('s1', 'spec'), ended('s1', 'failed', 'invalid-result')]);
+  await h.write('spec', 'v1', failed);
+  await h.run([failed]);
+  assert.equal(calls, 1);
+
+  const accepted = h.derive([started('s1', 'spec'), ended('s1')]);
+  await h.write('spec', 'v2', accepted);
+  const invalidating = h.acc.invalidateSnapshot('j1', 's1');
+  h.acc.enqueue([accepted]);
+  await invalidating;
+  await h.acc.idle();
+  assert.equal(calls, 1, 'no snapshot ran during the invalidate');
+
+  h.acc.enqueue([accepted]);
+  assert.equal(h.acc.snapshotsSettled(accepted), false);
+  await h.acc.idle();
+  assert.equal(calls, 2);
+  assert.equal(h.snapshot('spec'), 'v2');
+  assert.deepEqual([h.progress().spec.attemptId, h.progress().spec.state], ['s1', 'done']);
+  assert.equal(h.acc.snapshotsSettled(accepted), true);
+});
+
+test('invalidateSnapshot aborts a running snapshot of the attempt and no other starts until it is done', async () => {
+  const gate = deferred();
+  let calls = 0;
+  const snapshotImpl = async (...args) => {
+    calls += 1;
+    if (calls === 1) await gate.promise;
+    return snapshotArtifact(...args);
+  };
+  const h = await snapshotSetup({ snapshotImpl });
+  const failed = h.derive([started('s1', 'spec'), ended('s1', 'failed', 'invalid-result')]);
+  await h.write('spec', 'v1', failed);
+  h.acc.enqueue([failed]);
+  while (calls < 1) await sleep(5);
+
+  const accepted = h.derive([started('s1', 'spec'), ended('s1')]);
+  await h.write('spec', 'v2', accepted);
+  const invalidating = h.acc.invalidateSnapshot('j1', 's1');
+  await settle();
+  h.acc.enqueue([accepted]);
+  await settle();
+  gate.resolve();
+  await invalidating;
+  await h.acc.idle();
+  assert.equal(calls, 1, 'nothing started while the aborted snapshot was settling');
+  assert.equal(h.snapshot('spec'), undefined, 'the aborted snapshot wrote nothing');
+  assert.equal(h.acc.snapshotsSettled(accepted), false);
+
+  h.acc.enqueue([accepted]);
+  await h.acc.idle();
+  assert.equal(calls, 2);
+  assert.equal(h.snapshot('spec'), 'v2');
+  assert.equal(h.acc.snapshotsSettled(accepted), true);
+});

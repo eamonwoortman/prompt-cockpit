@@ -893,3 +893,21 @@ The companion iframe in the Superagent tab showed "This content is blocked": Coc
 - `server-auth.test.mjs`: `GET /` answers a CSP whose `frame-src` is exactly those three sources, with `frame-ancestors 'none'` and `default-src 'self'` unchanged.
 
 Not checked in a browser yet: the companion rendering inside the tab after the fix. Pre-existing and unrelated: 9 tests fail on HEAD's `server.js` exactly as with this change (`npm test`: 2429 tests, 2417 pass, 9 fail, 3 skipped): `server-auth.test.mjs` "attach-token refuses a hand-driven session that is not pilot-owned", `watch-only.test.mjs` "attach-token admits a supervisor-owned session and reports watchOnly", `superagent-routes.test.mjs` "POST /api/superagent/jobs passes fields through and defaults the title", `superagent-history.test.mjs` "entry shape: folders, workflow, mode, commitTests, renamed title", `superagent-prompts.test.mjs` "hand over, live start and live invalid texts", `superagent-view-model.test.mjs` "notifications include your-turn and checkpoint entries with action-aware copy" and "your turn appears only once the live attempt has a session", `superagent.test.mjs` "promptHistory is empty without jobs", `superagent-job-pane.test.mjs` "the Your turn card names the phase and why, opens the session and hands over once".
+
+## Commit-tests switch and override (2026-12-15)
+
+Unit-tested:
+- `superagent-results.test.mjs`: `readResult` returns the SHA-256 of the bytes (`hash` null for a directory), `branchHeads` (each tip, failure without a worktree), `branchTestCommit` (finds a test commit, clean branch, no `baseSha`), `isTestFileError`.
+- `superagent-runner.test.mjs`: a test-file rejection records `override.payload`/`resultHash`/`heads`, a second failing check or a blocked result records `override.error`, any other rejection records none, `reconcile` records it too, the nudged first rejection records nothing.
+- `superagent-store.test.mjs`: `job-settings-changed` sets `commitTests` (non-boolean ignored); `attempt-overridden` applies the payload to a per-task attempt and advances an author phase, and is ignored when stale, off the last attempt, `override.error` only, rule off, or the job is not stuck.
+- `superagent-sequencer.test.mjs`: `overrideOutcomeAllowed`, `testOverrideOffer` (offered, and null for each excluded case), `testOverrideRefusal`.
+- `superagent.test.mjs`: `setCommitTests` on, same value appends nothing, refused for stopped and legacy jobs, off refused for a branch with a test commit or an unreadable repo.
+- `superagent-pipeline.test.mjs`: `accept-result` continues the job, refuses a changed `result.json`, moved branch or changed output, a stale `needsYouSeq` or wrong attempt, routes a tester failure to a fix task, offers nothing for a blocked result; `superagent-inplace.test.mjs`: it refuses a changed in-place folder.
+- `superagent-routes.test.mjs`: `settings` and `accept-result` bodies, 400 before the supervisor, 409 mapping of `ERR_BRANCH_HAS_TESTS`, `ERR_BRANCH_CHECK_FAILED` and `ERR_RESULT_CHANGED`.
+- `superagent-accounting.test.mjs`: `invalidateSnapshot` re-snapshots an attempt, an enqueue during it starts no snapshot, a running snapshot is aborted and none starts until it is done.
+- `superagent-saved-tests.test.mjs`: `savedTests` lists every file with later tasks winning, leaves out paths a branch commit touched, returns `error` when git fails, is empty without saved tests and for legacy jobs; `superagent-prompts.test.mjs`: the card carries `savedTests`/`savedTestsError` whatever `commitTests` says.
+- `superagent-saved-tests.test.mjs`: a test path only a merge commit brought onto the branch is not listed (`--diff-merges=first-parent`).
+- `superagent-runner.test.mjs`: a launch after a task that saved a test carries `savedTests` on the card (the `buildWorkerPrompt` wiring).
+- `superagent-view-model.test.mjs`: `jobDetail.commitTests`/`commitTestsEditable`, `needsYou.testOverride`/`testOverrideRefused`, an overridden attempt is marked.
+
+Not hand-verified yet (client DOM only, no jsdom): the job pane "Commit tests" checkbox (post on change, revert and error line on refusal), the stuck-box button "Allow test commits and accept this result" with its line and refusal text, the "accepted by you" badge. The prompt wording changes (restore keyed on `savedTests`) have no real-model check.

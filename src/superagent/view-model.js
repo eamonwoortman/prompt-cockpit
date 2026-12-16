@@ -1,4 +1,4 @@
-import { attemptCap, gatedOut, retriedAway, taskStatus } from './sequencer.js';
+import { COMMIT_TESTS_LOCKED, attemptCap, gatedOut, retriedAway, taskStatus, testOverrideOffer, testOverrideRefusal } from './sequencer.js';
 import { PHASE_ATTEMPT_KINDS, TASK_ATTEMPT_KINDS, artifactPaths, reviewPaths } from './results.js';
 import { suggestBranch } from './branch-name.js';
 import { MERGE_STUCK_WHYS, mergeOffer } from './merge.js';
@@ -324,6 +324,8 @@ function needsYouView(job) {
     answerable: job.reason === 'question' && d?.kind !== 'budget',
     retryable: job.reason === 'stuck',
     acceptable: job.reason === 'stuck' && MERGE_STUCK_WHYS.has(d?.why),
+    testOverride: testOverrideOffer(job),
+    testOverrideRefused: testOverrideRefusal(job),
     ...(checkpoint ? { checkpoint: { phase: d?.phase ?? null, stage: checkpointStage(job), visit: d?.visit ?? null, feedback: d?.feedback !== false, artifacts: d?.artifacts ?? [] }, actions: { continue: true, feedback: d?.feedback !== false } } : {}),
   };
 }
@@ -459,7 +461,7 @@ export function homeJob(job, { isLive = () => false } = {}) {
 export function jobDetail(job, { isLive = () => false, usageFor = () => null, transcriptFor = () => null, artifactStates = null, liveTurn = null } = {}) {
   const summary = jobSummary(job);
   if (isCorrupt(job)) {
-    return { ...summary, idea: null, branch: null, repos: [], readyInputs: [], phases: [], tasks: null, attempts: [], artifacts: [], spend: spendView(job, []), router: routerView(job), needsYou: null, feedbackRounds: [], canGiveFeedback: false, yourTurn: null, lastUnchanged: null };
+    return { ...summary, idea: null, branch: null, commitTests: false, commitTestsEditable: false, repos: [], readyInputs: [], phases: [], tasks: null, attempts: [], artifacts: [], spend: spendView(job, []), router: routerView(job), needsYou: null, feedbackRounds: [], canGiveFeedback: false, yourTurn: null, lastUnchanged: null };
   }
   const limits = job.limits ?? {};
   const writers = artifactWriters(job);
@@ -472,6 +474,8 @@ export function jobDetail(job, { isLive = () => false, usageFor = () => null, tr
     idea: job.idea ?? null,
     branch: job.branch ?? null,
     finalBranch: job.finalBranch ?? null,
+    commitTests: job.commitTests === true,
+    commitTestsEditable: job.artifactRoot === 'ledger' && !COMMIT_TESTS_LOCKED.has(job.state),
     branchSuggestion: job.reason === 'ready-to-try' ? suggestBranch(job) : null,
     mergeOffer: job.state === 'needs-you' && job.reason === 'ready-to-try' ? mergeOffer(job) : null,
     merge: job.merge ? structuredClone(job.merge) : null,
@@ -494,6 +498,7 @@ export function jobDetail(job, { isLive = () => false, usageFor = () => null, tr
       outcome: a.outcome ?? null,
       pausedBeforeLaunch: gatedOut(a),
       retried: retriedAway(a),
+      overridden: a.overridden === true,
       liveChat: a.liveChat === true,
       live: a.outcome == null && a.sessionId != null && isLive(a.sessionId) === true,
       sessionId: a.sessionId ?? null,

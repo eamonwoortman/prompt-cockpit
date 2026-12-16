@@ -58,13 +58,14 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { writeJsonAtomic } from '../json-store.js';
 import { AUTO_ALLOW_MODES } from '../permissions.js';
-import { RESULT_FILE, attemptDir, outcomeForResult, primaryRepo, readResult, validateResult } from './results.js';
+import { RESULT_FILE, attemptDir, branchHeads, isTestFileError, outcomeForResult, primaryRepo, readResult, validateResult } from './results.js';
 import { HAND_OVER_DENY_MESSAGE, HAND_OVER_TEXT, LIVE_START_TEXT, READ_ONLY_ROLES, READ_ONLY_TOOLS, buildWorkerPrompt, denyMessageFor, liveInvalidText, nudgeText } from './prompts.js';
 import { addExcludeRule, folderChangedEvent } from './inplace.js';
 import { companionPaths } from './companion-paths.js';
 import { roundTriagePath } from './feedback.js';
-import { attemptContext, failureSignature } from './sequencer.js';
+import { attemptContext, failureSignature, overrideOutcomeAllowed } from './sequencer.js';
 import { defaultGit } from './worktree.js';
+import { savedTests as savedTestsOf } from './saved-tests.js';
 
 export const PROGRESS_TYPES = new Set(['assistant', 'user', 'result']);
 export const LIVE_REQUEST_FILE = 'live-request.json';
@@ -283,6 +284,12 @@ export function createRunner({
   async function judge(attempt, job, context) {
     const read = await safeRead(attempt.dir);
     if (read.state !== 'present') return { read };
+    const verdict = await judgeValue(read, attempt, job, context);
+    return verdict.errors ? { read, invalid: failed('invalid-result', verdict.errors[0] ?? '') } : { read, payload: verdict.payload };
+  }
+
+  // { payload } or { errors } for an already parsed result.
+  async function judgeValue(read, attempt, job, context) {
     let verdict;
     try {
       verdict = await results.validateResult(read.value, {
@@ -295,7 +302,7 @@ export function createRunner({
     } catch (err) {
       verdict = { ok: false, errors: [messageOf(err)] };
     }
-    if (!verdict.ok) return { read, invalid: failed('invalid-result', verdict.errors?.[0] ?? '') };
+    if (!verdict.ok) return { errors: verdict.errors ?? [] };
     const r = verdict.result;
     // Only a done triage's validated decision reaches attempt-ended; its brief
     // lives in triage.md, and any other result's own `triage` field is dropped.
@@ -305,7 +312,6 @@ export function createRunner({
       ? { route: r.route, summary: read.value.summary.trim(), requirementChanges: r.requirementChanges, ...(r.task !== undefined ? { task: r.task } : {}), ...(r.idea !== undefined ? { idea: r.idea } : {}) }
       : undefined;
     return {
-      read,
       payload: {
         summary: r.summary,
         artifacts: r.artifacts,
@@ -321,6 +327,28 @@ export function createRunner({
         ...outcomeForResult({ ...r, triage }),
       },
     };
+  }
+
+  // What the same parsed result would be under commitTests: true, recorded on a
+  // test-file rejection so the user can accept it later without a second read.
+  async function relaxedOverride(attempt, job, context, read) {
+    const relaxed = await judgeValue(read, attempt, { ...job, commitTests: true }, context);
+    let override;
+    if (relaxed.errors) override = { error: relaxed.errors[0] ?? 'invalid result' };
+    else if (!overrideOutcomeAllowed(job, attempt, relaxed.payload)) override = { error: `the worker published ${read.value.status}; use Retry` };
+    if (override) return { override };
+    const tips = await branchHeads(job, { git });
+    return tips.ok ? { override: { payload: relaxed.payload, resultHash: read.hash, heads: tips.heads } } : {};
+  }
+
+  async function withOverride(invalid, attempt, job, context, read) {
+    if (!invalid.detail || !isTestFileError(invalid.detail)) return invalid;
+    try {
+      return { ...invalid, ...(await relaxedOverride(attempt, job, context, read)) };
+    } catch (err) {
+      log(`could not judge attempt ${attempt.attemptId} without the test-file rule`, err);
+      return invalid;
+    }
   }
 
   // A live attempt's one classification: { payload } finishes it, { error } is
@@ -440,7 +468,11 @@ export function createRunner({
       if (verdict.read.state !== 'missing' && request.state !== 'missing') log(`attempt ${live.attemptId} wrote ${RESULT_FILE} and ${LIVE_REQUEST_FILE}; the result wins`);
     }
     if (verdict.payload) return finish(live, verdict.payload);
-    if (verdict.invalid) return live.nudge === null ? nudge(live, verdict.invalid) : finish(live, verdict.invalid);
+    if (verdict.invalid) {
+      if (live.nudge === null) return nudge(live, verdict.invalid);
+      const job = store.get(live.jobId);
+      return finish(live, await withOverride(verdict.invalid, live, job, contextOf(live), verdict.read));
+    }
     if (live.nudge === null) return nudge(live, null, liveRequestError);
     if (live.sawMaxTurns) return finish(live, failed('turn-cap', 'turn limit reached'));
     if (verdict.read.state === 'unparseable') return finish(live, failed('invalid-result', verdict.read.error));
@@ -676,9 +708,11 @@ export function createRunner({
     let prompt;
     try {
       const current = store.get(jobId) ?? job;
+      const savedTests = await savedTestsOf(current, { git }).catch((err) => ({ error: err?.message ?? String(err) }));
       prompt = await buildWorkerPrompt({
         role: action.role,
         job: current,
+        savedTests,
         phase: current.pipeline.find((p) => p.phase === action.phase),
         attempt: {
           attemptId,
@@ -763,7 +797,9 @@ export function createRunner({
       if (attempt.outcome) continue;
       if (lives.get(job.jobId)?.attemptId === attempt.attemptId) continue;
       const context = attemptContext(job, attempt);
-      const verdict = attempt.dir ? await judge({ ...attempt, jobId: job.jobId }, job, context) : {};
+      const ended = { ...attempt, jobId: job.jobId };
+      const verdict = attempt.dir ? await judge(ended, job, context) : {};
+      if (verdict.invalid) verdict.invalid = await withOverride(verdict.invalid, ended, job, context, verdict.read);
       const outcome = context.liveChat ? liveGoneOutcome(verdict) : (verdict.payload ?? verdict.invalid ?? { outcome: 'interrupted' });
       await store.append(job.jobId, { type: 'attempt-ended', attemptId: attempt.attemptId, ...outcome, tokens: null });
     }

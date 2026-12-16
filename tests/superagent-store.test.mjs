@@ -588,7 +588,8 @@ test('old event logs derive unchanged: feature job through plan, a retried revie
     assert.deepEqual([a.feedbackRound, a.reportOrdinal, a.triage], [0, null, null]);
     assert.deepEqual([a.liveChat, a.liveRequest, a.handedOver, a.checkpointRound, a.unchanged], [false, null, false, 0, null]);
     assert.deepEqual([a.merge, a.mergeRequest, a.merged], [null, null, null]);
-    const { feedbackRound: _r, reportOrdinal: _o, triage: _t, liveChat: _l, liveRequest: _q, handedOver: _h, checkpointRound: _c, unchanged: _u, merge: _m, mergeRequest: _mr, merged: _md, ...rest } = a;
+    assert.deepEqual([a.override, a.overridden], [null, false]);
+    const { override: _ov, overridden: _ovd, feedbackRound: _r, reportOrdinal: _o, triage: _t, liveChat: _l, liveRequest: _q, handedOver: _h, checkpointRound: _c, unchanged: _u, merge: _m, mergeRequest: _mr, merged: _md, ...rest } = a;
     return rest;
   });
   job.retries = job.retries.map((r) => {
@@ -1111,4 +1112,74 @@ test('merge-requested applies only to the needs-you it was written for, from rea
   assert.equal(deriveJob(stamp([...stuck, request(stuck.length)])).state, 'running');
   const otherStuck = [...base, { type: 'needs-you', reason: 'stuck', detail: { why: 'attempt-cap' } }];
   assert.equal(deriveJob(stamp([...otherStuck, request(otherStuck.length)])).state, 'needs-you');
+});
+
+const ledgerLog = (...more) => stamp([jobCreated({ pipeline: MILESTONE_2_PIPELINE, artifactRoot: 'ledger', commitTests: false }), { type: 'job-provisioned' }, ...more]);
+const PAYLOAD = { outcome: 'done', summary: 'ok', commits: ['c1'], outputs: { 'spec.md': 'h1' }, signature: null };
+const rejected = (attemptId, over = {}) => ended(attemptId, 'failed', { reason: 'invalid-result', detail: 'commit includes test files: a.test.js', signature: 'sig', tokens: { input: 5 }, at: 5000, override: { payload: PAYLOAD, resultHash: 'r', heads: { primary: 'sha' } }, ...over });
+const stuckAt = (phase, task = null) => ({ type: 'needs-you', reason: 'stuck', detail: { phase, task, why: 'attempt-cap' } });
+const overrideLog = (extra = [], over = {}) => {
+  const base = [started('x1', 'spec'), ended('x1', 'failed', { reason: 'no-result', signature: 's0' }), started('x2', 'spec', { n: 2 }), rejected('x2', over), stuckAt('spec')];
+  return ledgerLog(...base, ...extra);
+};
+const overrideEv = (log, over = {}) => ({ type: 'attempt-overridden', attemptId: 'x2', forNeedsYouSeq: log.length, ...over });
+const allowed = (log) => [...log.map(({ seq, ...e }) => e), { type: 'job-settings-changed', commitTests: true }];
+
+test('job-settings-changed sets commitTests; a non-boolean leaves it', () => {
+  assert.equal(deriveJob(ledgerLog({ type: 'job-settings-changed', commitTests: true })).commitTests, true);
+  assert.equal(deriveJob(ledgerLog({ type: 'job-settings-changed', commitTests: true }, { type: 'job-settings-changed', commitTests: false })).commitTests, false);
+  assert.equal(deriveJob(ledgerLog({ type: 'job-settings-changed', commitTests: 'yes' })).commitTests, false);
+});
+
+test('attempt-overridden applies the recorded payload to a per-task attempt', () => {
+  const toImplement = [0, 1, 2, 3].map((i) => ev.phaseCompleted(MILESTONE_2_PIPELINE[i].phase, 1));
+  const base = [
+    ...toImplement, ev.tasksLoaded([taskCreated('t1'), taskCreated('t2')]),
+    started('o1', 'implement', { task: 't2', purpose: 'implement' }), ended('o1', 'failed', { reason: 'failed', signature: 'o' }),
+    started('x1', 'implement', { task: 't1', purpose: 'implement' }), ended('x1', 'failed', { reason: 'no-result', signature: 's0' }),
+    started('x2', 'implement', { task: 't1', purpose: 'implement', n: 2 }), rejected('x2'), stuckAt('implement', 't1'),
+  ];
+  const log = ledgerLog(...base);
+  const job = deriveJob(stamp([...allowed(log), overrideEv(log)]));
+  const byId = Object.fromEntries(job.attempts.map((a) => [a.attemptId, a]));
+  assert.deepEqual([byId.x2.outcome, byId.x2.overridden, byId.x2.commits, byId.x2.outputs], ['done', true, ['c1'], { 'spec.md': 'h1' }]);
+  assert.deepEqual([byId.x2.tokens, byId.x2.endedAt], [{ input: 5 }, 5000]);
+  assert.deepEqual([byId.x1.retried, byId.o1.retried, byId.x2.retried], [true, false, false]);
+  assert.equal(job.state, 'running');
+});
+
+test('attempt-overridden on an author phase advances phaseIndex', () => {
+  const log = overrideLog();
+  const job = deriveJob(stamp([...allowed(log), overrideEv(log)]));
+  assert.equal(job.attempts.find((a) => a.attemptId === 'x2').overridden, true);
+  assert.equal(job.phaseId, 'spec-review');
+  assert.equal(job.state, 'running');
+});
+
+const unchanged = (job) => {
+  const a = job.attempts.find((x) => x.attemptId === 'x2');
+  return [a.outcome, a.overridden, a.retried, job.state];
+};
+const REJECTED_STATE = ['failed', false, false, 'needs-you'];
+
+for (const [name, build] of [
+  ['the attemptId is wrong', (log) => [...allowed(log), overrideEv(log, { attemptId: 'x1' })]],
+  ['forNeedsYouSeq is stale', (log) => [...allowed(log), overrideEv(log, { forNeedsYouSeq: log.length - 1 })]],
+  ['forNeedsYouSeq is missing', (log) => [...allowed(log), overrideEv(log, { forNeedsYouSeq: undefined })]],
+  ['commitTests is still false', (log) => [...log.map(({ seq, ...e }) => e), overrideEv(log)]],
+])
+  test(`attempt-overridden is ignored when ${name}`, () => {
+    const log = overrideLog();
+    assert.deepEqual(unchanged(deriveJob(stamp(build(log)))), REJECTED_STATE);
+  });
+
+test('attempt-overridden is ignored when the attempt only has override.error', () => {
+  const log = overrideLog([], { override: { error: 'nope' } });
+  assert.deepEqual(unchanged(deriveJob(stamp([...allowed(log), overrideEv(log)]))), REJECTED_STATE);
+});
+
+test('attempt-overridden is ignored when the job is needs-you but not stuck', () => {
+  const log = ledgerLog(started('x2', 'spec'), rejected('x2'), { type: 'needs-you', reason: 'question', detail: { phase: 'spec', task: null } });
+  const job = deriveJob(stamp([...allowed(log), overrideEv(log)]));
+  assert.deepEqual([job.attempts[0].outcome, job.attempts[0].overridden, job.state, job.reason], ['failed', false, 'needs-you', 'question']);
 });

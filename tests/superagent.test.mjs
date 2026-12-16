@@ -2627,3 +2627,75 @@ test('two overlapping creates of one name give one success and one ERR_TEMPLATE_
   assert.deepEqual(results.map((r) => r.status).sort(), ['fulfilled', 'rejected']);
   assert.equal(results.find((r) => r.status === 'rejected').reason.code, 'ERR_TEMPLATE_EXISTS');
 });
+
+test('setCommitTests turns the rule on, and the same value appends nothing', async () => {
+  try {
+    const h = await harness();
+    const job = await create(h);
+    assert.equal(job.commitTests, false);
+    await assert.rejects(h.sa.setCommitTests(job.jobId, 'yes'), { code: 'ERR_INVALID_REQUEST' });
+    let lines = lineCount(h, job.jobId);
+    assert.equal((await h.sa.setCommitTests(job.jobId, false)).commitTests, false);
+    assert.equal(lineCount(h, job.jobId), lines, 'the same value appends nothing');
+    const on = await h.sa.setCommitTests(job.jobId, true);
+    assert.equal(on.commitTests, true);
+    assert.equal(lineCount(h, job.jobId), lines + 1);
+    assert.equal(h.store.get(job.jobId).commitTests, true);
+    lines = lineCount(h, job.jobId);
+    await h.sa.setCommitTests(job.jobId, true);
+    assert.equal(lineCount(h, job.jobId), lines);
+    assert.equal((await h.sa.setCommitTests(job.jobId, false)).commitTests, false, 'off on a clean branch');
+    await h.sa.stop();
+  } finally { registry._reset(); }
+});
+
+test('setCommitTests is refused for a stopped job and for a legacy job', async () => {
+  try {
+    const h = await harness();
+    const job = await create(h);
+    await h.sa.stopJob(job.jobId);
+    await assert.rejects(h.sa.setCommitTests(job.jobId, true), { code: 'ERR_INVALID_STATE' });
+    await assert.rejects(h.sa.setCommitTests('nope', true), { code: 'ERR_UNKNOWN_JOB' });
+    const legacy = await create(h, { title: 'Legacy thing' });
+    const file = path.join(h.jobsRoot, legacy.jobId, 'events.jsonl');
+    const [first, ...rest] = readFileSync(file, 'utf8').split('\n');
+    const { artifactRoot, ...created } = JSON.parse(first);
+    await fs.writeFile(file, [JSON.stringify(created), ...rest].join('\n'));
+    await h.sa.stop();
+    const fresh = await h.restart();
+    await fresh.sa.start();
+    await assert.rejects(fresh.sa.setCommitTests(legacy.jobId, true), { code: 'ERR_INVALID_REQUEST' });
+    await fresh.sa.stop();
+  } finally { registry._reset(); }
+});
+
+test('setCommitTests off refuses a branch with a test commit, and a repo it cannot check', async () => {
+  try {
+    const h = await harness();
+    const job = await create(h, { commitTests: true });
+    const repo = job.repos[0];
+    await fs.mkdir(path.join(repo.worktree, 'tests'), { recursive: true });
+    await fs.writeFile(path.join(repo.worktree, 'tests', 'a.test.mjs'), 'x\n');
+    gitIn(repo.worktree, 'add', 'tests/a.test.mjs');
+    gitIn(repo.worktree, 'commit', '-q', '-m', 'add a test');
+    const sha = gitIn(repo.worktree, 'rev-parse', 'HEAD');
+    const lines = lineCount(h, job.jobId);
+    await assert.rejects(h.sa.setCommitTests(job.jobId, false), (err) => {
+      assert.equal(err.code, 'ERR_BRANCH_HAS_TESTS');
+      assert.ok(err.message.includes(repo.id) && err.message.includes(sha.slice(0, 7)) && err.message.includes('tests/a.test.mjs'), err.message);
+      return true;
+    });
+    assert.equal(lineCount(h, job.jobId), lines);
+    assert.equal(h.store.get(job.jobId).commitTests, true);
+
+    gitIn(repo.worktree, 'revert', '--no-edit', 'HEAD');
+    await assert.rejects(h.sa.setCommitTests(job.jobId, false), { code: 'ERR_BRANCH_HAS_TESTS' }, 'a reverted test commit still counts');
+
+    const other = await create(h, { title: 'Other', commitTests: true });
+    await h.store.append(other.jobId, { type: 'job-settings-changed', commitTests: true });
+    gitIn(other.repos[0].worktree, 'checkout', '-q', '--detach');
+    gitIn(other.repos[0].worktree, 'branch', '-D', other.branch);
+    await assert.rejects(h.sa.setCommitTests(other.jobId, false), { code: 'ERR_BRANCH_CHECK_FAILED' });
+    await h.sa.stop();
+  } finally { registry._reset(); }
+});

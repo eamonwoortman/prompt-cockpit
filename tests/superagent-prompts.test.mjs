@@ -359,14 +359,20 @@ test('prompt surface: pinned strings in the pipeline templates and the contract'
   for (const f of ['task-reviewer.md', 'fix-reviewer.md']) await has(f, 'An updated test listed under `## Tests that need updating` in the task report, saved and not committed, is not a blocker.');
   for (const f of ['tester.md', 'verifier-tester.md']) await has(f, 'copy every entry under `## Tests that need updating` in the task reports', 'into the test report under the same heading');
   for (const f of ['task-reviewer.md', 'fix-reviewer.md', 'tester.md', 'verifier-tester.md']) {
-    await has(f, 'from `tasks/<task>-tests/<repoId>/` into that repo');
+    await has(f, 'each from its `from` into `path` in its `repo`', '`savedTestsError`, report the error and restore nothing');
+    assert.ok(!(await read(f)).includes('With `commitTests: false`, put the saved tests'), `${f}: restore no longer keyed on commitTests`);
     const closing = (await read(f)).split(/\r?\n/).find((l) => l.startsWith('Do not edit files outside your listed outputs'));
     assert.ok(closing.includes('except putting the saved tests back and removing them again'), `${f}: closing line carries the put-back exception`);
   }
   assert.ok(!(await read('fix-reviewer.md')).includes('says.)'), 'fix-reviewer: no stray ".)"');
   for (const f of ['task-reviewer.md', 'fix-reviewer.md', 'tester.md', 'verifier-tester.md']) await has(f, 'put the saved tests back first', 'The one exception: putting the saved tests back and removing them again.');
   await has('fix-reviewer.md', 'as it is, plus the saved tests');
-  await has('contract.md', "first copies the saved tests from `tasks/<task>-tests/<repoId>/` under your card's `artifactRoot`", 'back to the same repo-relative paths in that repo');
+  await has('contract.md', 'When your card has `savedTests`', 'first copies exactly the listed files, each from its `from`', 'never stages a restored file it did not change', 'with `commitTests: true` it commits its updated version', 'with `commitTests: false` it saves its updated version to its own task\'s tests folder', 'When your card has `savedTestsError`, report that error in your result and restore nothing');
+  for (const f of ['tester.md', 'verifier-tester.md']) await has(f, 'When your card has `savedTests`, copy every entry under `## Tests that need updating`');
+  for (const f of ['fixer.md', 'implementer.md']) {
+    await has(f, 'Unless your card says `commitTests: true`, tests are not committed', 'With `commitTests: true`, step 5 commits the tests with the fix', 'Never stage a file you restored from `savedTests` and did not change', 'with `commitTests: true` commit your updated version in step 5', 'with `commitTests: false` save your updated version as above', 'a file you restored from `savedTests` and did not change is not saved again');
+    assert.ok(!(await read(f)).includes('with either value'), `${f}: the absolute ban on committing a restored file is gone`);
+  }
   for (const f of ['fix-reviewer.md', 'task-reviewer.md']) await has(f, 'a fix commit that adds or changes a test is a blocker');
   const purposeLine = (p) => contract.split(/\r?\n/).find((l) => l.startsWith(`- \`${p}\`:`));
   for (const p of ['review', 'test']) assert.ok(purposeLine(p).includes('`severity` (`blocker`, `major` or `minor`)'), `contract ${p} line lists severities`);
@@ -403,6 +409,28 @@ test('a ledger job card carries commitTests and testPaths, not artifactsCommitte
   assert.ok(!('artifactRoot' in legacy));
   assert.equal(legacy.commitTests, true);
   assert.deepEqual(legacy.testPaths, []);
+});
+
+test('the card carries savedTests whatever commitTests says, savedTestsError on failure, nothing when empty', async () => {
+  const build = async (savedTests, over = {}) => {
+    const emptyDir = await tempDir('sa-prompts-');
+    const job = deriveJob(provisionedEvents({ jobId: 'j1', slug: 'add-hello-12345678', createdDate: '2026-11-03', idea: IDEA, artifactRoot: 'ledger', commitTests: true, ...over }));
+    const phase = job.pipeline[0];
+    const attempt = { attemptId: 'a1', phase: phase.phase, task: null, n: 1, recovery: false, previousAttemptId: null, dir: path.join(emptyDir, 'a1') };
+    return parseCard((await buildWorkerPrompt({ role: 'spec-writer', job, phase, attempt, projectDir: emptyDir, savedTests })).card);
+  };
+  const list = [{ repo: 'primary', path: 'tests/x.test.mjs', from: '.superpowers/superagent/j1/artifacts/tasks/A-tests/primary/tests/x.test.mjs' }];
+  const withList = await build({ list });
+  assert.equal(withList.commitTests, true);
+  assert.deepEqual(withList.savedTests, list);
+  assert.ok(!('savedTestsError' in withList));
+  const failed = await build({ error: 'git broke' });
+  assert.equal(failed.savedTests, null);
+  assert.equal(failed.savedTestsError, 'git broke');
+  for (const empty of [{ list: [] }, null, undefined]) {
+    const card = await build(empty);
+    assert.ok(!('savedTests' in card) && !('savedTestsError' in card));
+  }
 });
 
 test('the turn-cap nudge says writing your outputs', () => {

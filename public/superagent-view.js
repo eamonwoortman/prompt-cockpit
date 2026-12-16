@@ -955,6 +955,9 @@ export function initSuperagentView() {
     onInspect: (attempt) => inspect(attempt),
     onRetrospective: (selector) => retrospective(selector),
     onRename: (job) => openRename(job),
+    onSetCommitTests: async (jobId, value) => {
+      if (!(await act('settings', middleError, { commitTests: value }))) throw new Error('not changed');
+    },
     stopButton: () => stopButton(middleError),
   });
 
@@ -1745,6 +1748,15 @@ export function initSuperagentView() {
         box.append(input);
         row.append(retry);
       }
+      const override = needsYou.testOverride;
+      if (override) {
+        const allow = button('Allow test commits and accept this result', null, async () => {
+          allow.disabled = true;
+          const name = `attempts/${encodeURIComponent(override.attemptId)}/accept-result`;
+          if (!(await act(name, rightError, { needsYouSeq: needsYou.seq }))) allow.disabled = false;
+        });
+        row.append(allow);
+      }
       if (mergeHelp) {
         const plain = button('Accept without merging', null, async () => {
           plain.disabled = true;
@@ -1755,6 +1767,8 @@ export function initSuperagentView() {
       }
       row.append(stopButton(rightError));
       box.append(row);
+      if (override) box.append(el('div', 'sa-note', 'Turns Commit tests on for this job and accepts the worker\'s last result without running it again. Later steps still run.'));
+      else if (needsYou.testOverrideRefused) box.append(el('div', 'sa-muted', `Can't accept this result without a rerun: ${needsYou.testOverrideRefused}`));
     }
     return box;
   }

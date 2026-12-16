@@ -1126,3 +1126,57 @@ test('template errors map to 400, 404 and 409', async (t) => {
     assert.equal((await api('/api/superagent/history')).status, status);
   }
 });
+
+test('settings passes commitTests through, refuses a bad body before the supervisor, and maps refusals', async (t) => {
+  const calls = [];
+  const supervisor = {
+    setCommitTests: async (jobId, value) => {
+      calls.push([jobId, value]);
+      if (jobId === 'nope') throw Object.assign(new Error('no job'), { code: 'ERR_UNKNOWN_JOB' });
+      if (jobId === 'tests') throw Object.assign(new Error('has tests'), { code: 'ERR_BRANCH_HAS_TESTS' });
+      if (jobId === 'broken') throw Object.assign(new Error('cannot check'), { code: 'ERR_BRANCH_CHECK_FAILED' });
+      if (jobId === 'done') throw Object.assign(new Error('done'), { code: 'ERR_INVALID_STATE' });
+      return job({ jobId });
+    },
+  };
+  const api = await serve(t, { host: fakeHost({ supervisor }) });
+  for (const body of [{ commitTests: 'yes' }, { commitTests: true, extra: 1 }, {}, { commitTests: null }]) {
+    const res = await api('/api/superagent/jobs/job-1/settings', { method: 'POST', body });
+    assert.deepEqual([res.status, res.body.code, res.body.error], [400, 'ERR_INVALID_REQUEST', 'commitTests must be true or false'], JSON.stringify(body));
+  }
+  assert.deepEqual(calls, []);
+  const ok = await api('/api/superagent/jobs/job-1/settings', { method: 'POST', body: { commitTests: false } });
+  assert.deepEqual([ok.status, ok.body.jobId], [200, 'job-1']);
+  assert.deepEqual(calls, [['job-1', false]]);
+  for (const [id, status] of [['tests', 409], ['broken', 409], ['done', 409], ['nope', 404]]) {
+    const res = await api(`/api/superagent/jobs/${id}/settings`, { method: 'POST', body: { commitTests: true } });
+    assert.equal(res.status, status, id);
+  }
+});
+
+test('accept-result passes needsYouSeq and the attempt through, refuses a bad body first, and maps ERR_RESULT_CHANGED to 409', async (t) => {
+  const calls = [];
+  const supervisor = {
+    acceptRejectedResult: async (jobId, opts) => {
+      calls.push([jobId, opts]);
+      if (opts.attemptId === 'changed') throw Object.assign(new Error('result.json changed'), { code: 'ERR_RESULT_CHANGED' });
+      if (opts.attemptId === 'stale') throw Object.assign(new Error('stale'), { code: 'ERR_INVALID_STATE' });
+      if (opts.attemptId === 'folder') throw Object.assign(new Error('folder'), { code: 'ERR_FOLDER_CHANGED' });
+      return job({ jobId });
+    },
+  };
+  const api = await serve(t, { host: fakeHost({ supervisor }) });
+  const post = (attemptId, body) => api(`/api/superagent/jobs/job-1/attempts/${attemptId}/accept-result`, { method: 'POST', body });
+  for (const body of [{}, { needsYouSeq: '7' }, { needsYouSeq: 7.5 }, { needsYouSeq: null }]) {
+    const res = await post('a1', body);
+    assert.deepEqual([res.status, res.body.code], [400, 'ERR_INVALID_REQUEST'], JSON.stringify(body));
+  }
+  assert.deepEqual(calls, []);
+  const ok = await post('a1', { needsYouSeq: 7 });
+  assert.deepEqual([ok.status, ok.body.jobId], [200, 'job-1']);
+  assert.deepEqual(calls, [['job-1', { needsYouSeq: 7, attemptId: 'a1' }]]);
+  for (const [attemptId, status] of [['changed', 409], ['stale', 409], ['folder', 400]]) {
+    const res = await post(attemptId, { needsYouSeq: 7 });
+    assert.equal(res.status, status, attemptId);
+  }
+});
