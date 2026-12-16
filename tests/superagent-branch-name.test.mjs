@@ -2,8 +2,8 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { isValidBranchName, suggestBranch, ticketFromIdea } from '../src/superagent/branch-name.js';
 
-const IDEA = 'https://tracker.example.com/issue/12345 export header bug';
-const TITLE = 'Fix root cause: Foo is used before Start when the export header begins and ends in one update phase';
+const IDEA = 'Fix the export header, see #12345';
+const TITLE = 'Fix the export header when the first cell is empty';
 const job = (over = {}) => ({
   idea: IDEA,
   title: 'Export header',
@@ -13,20 +13,21 @@ const job = (over = {}) => ({
   ...over,
 });
 
-test('ticketFromIdea finds work item urls, issue references and long issue numbers', () => {
+test('ticketFromIdea finds long issue numbers', () => {
   assert.equal(ticketFromIdea(IDEA), '12345');
-  assert.equal(ticketFromIdea('Fix issue #170001 crash'), '170001');
+  assert.equal(ticketFromIdea('Fix #170001 crash'), '170001');
+  assert.equal(ticketFromIdea('see #12'), '');
   assert.equal(ticketFromIdea('see #12345'), '12345');
   assert.equal(ticketFromIdea('no ticket'), '');
   assert.equal(ticketFromIdea(null), '');
 });
 
 test('suggestBranch fills the template from the ticket and the first task title', () => {
-  assert.equal(suggestBranch(job()), 'bugfix/12345-fix-root-cause-foo-is-used');
+  assert.equal(suggestBranch(job()), 'bugfix/12345-fix-the-export-header-when-the');
 });
 
 test('suggestBranch without a ticket drops the empty segment', () => {
-  assert.equal(suggestBranch(job({ idea: 'no ticket' })), 'bugfix/fix-root-cause-foo-is-used');
+  assert.equal(suggestBranch(job({ idea: 'no ticket' })), 'bugfix/fix-the-export-header-when-the');
 });
 
 test('suggestBranch uses the job title when there are no tasks', () => {

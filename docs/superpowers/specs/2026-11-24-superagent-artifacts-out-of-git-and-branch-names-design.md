@@ -59,7 +59,7 @@ The operator wants:
 "projects": { "C:\\workspace\\git\\app": { "branchTemplates": { "troubleshooting": "bugfix/{ticket}-{description}" } } }
 ```
 
-Placeholders: `{ticket}` (the first work-item number in the idea: a `issue/<n>` URL, else `issue <n>`, else `#<n>` with 4+ digits; empty if none), `{description}` (the first task's title, else the job title, slugified to at most 6 words), `{slug}` (the job slug). No template: the suggestion is the current branch name. Validated in `checkScalars` (`config.js:256-284`): an object of non-empty strings. The resolved template is recorded on `job-created` (like `copyLocalClaudeSettings`, `index.js:915`), so a later config edit does not change a running job.
+Placeholders: `{ticket}` (the first `#<n>` with 4+ digits in the idea; empty if none), `{description}` (the first task's title, else the job title, slugified to at most 6 words), `{slug}` (the job slug). No template: the suggestion is the current branch name. Validated in `checkScalars` (`config.js:256-284`): an object of non-empty strings. The resolved template is recorded on `job-created` (like `copyLocalClaudeSettings`, `index.js:915`), so a later config edit does not change a running job.
 
 **Suggestion.** `jobDetail` (`view-model.js`) gains `branchSuggestion`, computed from the recorded template when the job is `ready-to-try`.
 
@@ -108,6 +108,6 @@ Jobs whose `job-created` has no `artifactRoot` keep the current behaviour end to
 
 ## Decisions (2026-11-24, operator)
 
-1. `{description}` from the first task's title (`fix-root-cause-foo-is-used` for 12345) is fine as an editable suggestion.
+1. `{description}` from the first task's title (`fix-the-export-header-when-the` for 12345) is fine as an editable suggestion.
 2. A project without a template falls back to a built-in default per workflow: `bugfix/{ticket}-{description}` for `troubleshooting` (`bugfix/{description}` when there is no ticket), `feature/{description}` for `feature`, and the current name for any other workflow.
 3. Tests are never committed in any project unless the user asks for it (config `commitTests` or the per-job checkbox).

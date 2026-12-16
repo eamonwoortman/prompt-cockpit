@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** When the operator accepts a job, the job branch is renamed to a name that follows the project's convention, e.g. `bugfix/12345-fix-root-cause-foo-is-used`, suggested from a per-project, per-workflow template and editable before accepting.
+**Goal:** When the operator accepts a job, the job branch is renamed to a name that follows the project's convention, e.g. `bugfix/12345-fix-the-export-header`, suggested from a per-project, per-workflow template and editable before accepting.
 
 **Architecture:** `config.json` gains `branchTemplates` keyed by workflow id, with built-in defaults; `createJob` records the template for the job's workflow on `job-created`. A new pure module `src/superagent/branch-name.js` fills the template from the job (ticket from the idea, description from the first task's title). `jobDetail` exposes the suggestion; the ready-to-try box sends the chosen name with Accept; `accept()` validates and renames the branch in every repo, with rollback, and appends `branch-renamed` before `job-accepted`. During the job the branch stays `superagent/<slug>`.
 
@@ -14,7 +14,7 @@
 
 - Built-in `branchTemplates` default, verbatim: `{ "troubleshooting": "bugfix/{ticket}-{description}", "feature": "feature/{description}" }`; any other workflow, or no workflow, has no template and the suggestion is the current `job.branch`.
 - Placeholders: `{ticket}`, `{description}`, `{slug}` only.
-- `{ticket}`: first match of `issue/(\d+)`, else `\bADO\s*#?(\d+)` (case-insensitive), else `#(\d{4,})`, in `job.idea`; empty string if none.
+- `{ticket}`: first match of `#(\d{4,})`, in `job.idea`; empty string if none.
 - `{description}`: the first task's `title` (`job.tasks[0].title`), else `job.title`, lowercased, non-alphanumerics to `-`, at most 6 words, joined with `-`.
 - After filling: collapse `/-+` to `/`, `-{2,}` to `-`, trim `-` from each `/`-segment end (so a missing ticket gives `bugfix/<description>`).
 - Template keys are compared with `sameWorkflowId` (case-insensitive).
@@ -80,9 +80,9 @@ git commit -m "feat(superagent): per-project branch templates, recorded on the j
 
 - [ ] **Step 1: Write the failing tests**
 
-- `ticketFromIdea` on the 12345 idea (`https://tracker.example.com/issue/12345 ...`) → `'12345'`; `'Fix issue #170001 crash'` → `'170001'`; `'see #12345'` → `'12345'`; `'no ticket'` → `''`.
-- `suggestBranch` for a job with `branchTemplate: 'bugfix/{ticket}-{description}'`, the 12345 idea and first task title `Fix root cause: Foo is used before Start when the export header begins and ends in one update phase` → `'bugfix/12345-fix-root-cause-foo-is-used'`.
-- No ticket → `'bugfix/fix-root-cause-foo-is-used'`; no tasks → description from `job.title`; `branchTemplate: null` → `job.branch`.
+- `ticketFromIdea` on `'Fix the export header, see #12345'` → `'12345'`; `'Fix #170001 crash'` → `'170001'`; `'see #12'` → `''`; `'no ticket'` → `''`.
+- `suggestBranch` for a job with `branchTemplate: 'bugfix/{ticket}-{description}'`, the 12345 idea and first task title `Fix the export header when the first cell is empty` → `'bugfix/12345-fix-the-export-header-when-the'`.
+- No ticket → `'bugfix/fix-the-export-header-when-the'`; no tasks → description from `job.title`; `branchTemplate: null` → `job.branch`.
 - `falls back to the job branch when the filled name is invalid`: title `'!!!'`, template `'bugfix/{description}'` → `job.branch`.
 - `isValidBranchName`: `'a/b'` true; `'a..b'`, `'a/'`, `'-a'`, `'a.lock'`, `'a b'`, `''` false.
 - `view-model`: ready-to-try job → `branchSuggestion` as above; running job → `null`.
