@@ -243,6 +243,12 @@ export function routeTestFailure(job, phase) {
   return { attemptId: last.attemptId, findings: last.findings };
 }
 
+export function overrideOutcomeAllowed(job, attempt, payload) {
+  if (payload.outcome === 'done') return true;
+  const phase = job.pipeline.find((p) => p.phase === attempt.phase);
+  return phase?.test === true && perTaskPhase(job) !== null && payload.outcome === 'failed' && payload.reason === 'failed' && payload.findings?.length > 0;
+}
+
 // Non-object findings are ignored, not thrown on: a throw here would repeat
 // on every tick for a bad stored event.
 export function buildFixTask(job, attemptId, rawFindings) {

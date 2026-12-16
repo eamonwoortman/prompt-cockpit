@@ -1669,3 +1669,22 @@ test('a checkpoint note stays with the feedback round it was given in', () => {
   const planning = guided(...toReady, given(1), ...triaged(1, 'subplan'), routedTo(1, 'subplan'), ...ma({ id: 'p2', phase: 'plan', purpose: 'feedback-plan', cr: 1, fr: 1, outcome: null }));
   assert.equal(contextOf(planning, 'p2').checkpointBaseline, null);
 });
+
+test('overrideOutcomeAllowed offers done, and a tester failure with findings only with a per-task phase', () => {
+  const m2 = deriveJob([...provisionedEvents({ pipeline: MILESTONE_2_PIPELINE })].map((e, i) => ({ seq: i + 1, at: 1, ...e })));
+  const testPhase = m2.pipeline.find((p) => p.test === true).phase;
+  const m1 = deriveJob([...provisionedEvents()].map((e, i) => ({ seq: i + 1, at: 1, ...e })));
+  const tester = { phase: testPhase };
+  const implementer = { phase: 'implement' };
+  const failing = { outcome: 'failed', reason: 'failed', findings: [{ id: 'F1' }] };
+  const allowed = sequencer.overrideOutcomeAllowed;
+  assert.equal(allowed(m2, implementer, { outcome: 'done' }), true);
+  assert.equal(allowed(m2, tester, failing), true);
+  assert.equal(allowed({ ...m2, pipeline: m2.pipeline.filter((p) => p.kind !== 'per-task') }, tester, failing), false);
+  assert.equal(allowed(m1, { phase: m1.pipeline[0].phase }, failing), false);
+  assert.equal(allowed(m2, tester, { ...failing, findings: [] }), false);
+  assert.equal(allowed(m2, tester, { outcome: 'failed', reason: 'failed', findings: null }), false);
+  assert.equal(allowed(m2, implementer, failing), false);
+  assert.equal(allowed(m2, tester, { outcome: 'question' }), false);
+  assert.equal(allowed(m2, tester, { outcome: 'failed', reason: 'blocked', findings: [{ id: 'F1' }] }), false);
+});

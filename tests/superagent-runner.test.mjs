@@ -2188,3 +2188,101 @@ test('handOver sends once asked and reports a missing chat', async () => {
     assert.equal(runner.isLiveChat(attempt.sessionId), false);
   } finally { registry._reset(); }
 });
+
+// A test-file rejection records what the same result is under commitTests: true.
+async function testRejectSetup(createdOver = {}) {
+  const g = await gitSetup({ artifactRoot: 'ledger', createdOver: { commitTests: false, testPaths: ['**/tests/**'], ...createdOver } });
+  const spec = artifactPaths(g.job).spec;
+  await g.write({ [spec]: '# Hello design\n' });
+  const tip = await g.commit({ 'tests/a.test.mjs': 'export {};\n' }, 'tests');
+  return { ...g, spec, tip };
+}
+const sha256 = (text) => createHash('sha256').update(text).digest('hex');
+const specAction = () => launchAction();
+
+test('a test-file rejection records the relaxed verdict', async () => {
+  registry._reset();
+  try {
+    const g = await testRejectSetup();
+    const attempt = await runLive(g, specAction(), (a) => g.result(a, { artifacts: [g.spec] }));
+    const end = await g.endOf(attempt.attemptId);
+    assert.deepEqual([end.outcome, end.reason], ['failed', 'invalid-result']);
+    assert.match(end.detail, /^commit includes test files: /);
+    assert.equal(end.override.payload.outcome, 'done');
+    assert.equal(end.override.payload.summary, 'Did the work.');
+    const raw = await fs.readFile(path.join(attempt.dir, RESULT_FILE), 'utf8');
+    assert.equal(end.override.resultHash, sha256(raw));
+    assert.deepEqual(end.override.heads, { primary: g.tip });
+  } finally { registry._reset(); }
+});
+
+test('a rejection that also fails another check records override.error', async () => {
+  registry._reset();
+  try {
+    const g = await testRejectSetup();
+    await fs.rm(path.join(g.worktree, ...g.spec.split('/')));
+    const attempt = await runLive(g, specAction(), (a) => g.result(a, { artifacts: [g.spec] }));
+    const end = await g.endOf(attempt.attemptId);
+    assert.equal(end.reason, 'invalid-result');
+    assert.match(end.detail, /^commit includes test files: /);
+    assert.equal(typeof end.override.error, 'string');
+    assert.doesNotMatch(end.override.error, /^commit includes test files/);
+    assert.equal(end.override.payload, undefined);
+  } finally { registry._reset(); }
+});
+
+test('a blocked result records override.error "the worker published blocked; use Retry"', async () => {
+  registry._reset();
+  try {
+    const g = await testRejectSetup();
+    const attempt = await runLive(g, specAction(), (a) => g.result(a, { status: 'blocked', artifacts: [g.spec], summary: 'Cannot go on.' }));
+    const end = await g.endOf(attempt.attemptId);
+    assert.equal(end.reason, 'invalid-result');
+    assert.deepEqual(end.override, { error: 'the worker published blocked; use Retry' });
+  } finally { registry._reset(); }
+});
+
+test('another rejection reason records no override', async () => {
+  registry._reset();
+  try {
+    const g = await testRejectSetup();
+    const attempt = await runLive(g, specAction(), (a) => g.result(a, { status: 'nonsense' }));
+    const end = await g.endOf(attempt.attemptId);
+    assert.equal(end.reason, 'invalid-result');
+    assert.equal('override' in end, false);
+  } finally { registry._reset(); }
+});
+
+test('reconcile records the override for a test-file rejection on disk', async () => {
+  registry._reset();
+  try {
+    const g = await testRejectSetup();
+    const attempt = await g.startedOnly('a1', { phase: 'spec', role: 'spec-writer', purpose: 'author' });
+    await g.publish(attempt, g.result(attempt, { artifacts: [g.spec] }));
+    await reconcileWith(g);
+    const end = await g.endOf('a1');
+    assert.equal(end.reason, 'invalid-result');
+    assert.equal(end.override.payload.outcome, 'done');
+    assert.equal(end.override.resultHash, sha256(await fs.readFile(path.join(attempt.dir, RESULT_FILE), 'utf8')));
+    assert.deepEqual(end.override.heads, { primary: g.tip });
+  } finally { registry._reset(); }
+});
+
+test('the nudged first rejection records nothing', async () => {
+  registry._reset();
+  try {
+    const g = await testRejectSetup();
+    const { registry: reg, impls } = sessionFactory(registry);
+    const runner = createRunner({ registry: reg, store: g.store, now: () => T0, idImpl: ids('n'), logImpl: quiet });
+    await runner.launch(g.store.get(g.jobId), specAction());
+    const attempt = lastAttempt(g.store, g.jobId);
+    await g.publish(attempt, g.result(attempt, { artifacts: [g.spec] }));
+    endTurn(impls.get(attempt.sessionId));
+    await runner.review(g.store.get(g.jobId));
+    await runner.drain();
+    assert.equal(await g.endOf(attempt.attemptId), undefined);
+    assert.deepEqual(lastAttempt(g.store, g.jobId).nudges.map((n) => n.kind), ['invalid-result']);
+    await runner.stopAttempt(g.jobId);
+    await runner.drain();
+  } finally { registry._reset(); }
+});
