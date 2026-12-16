@@ -22,6 +22,7 @@ import { STAND_IN_ROLE } from './config.js';
 import { ANSWER_TAGS } from './results.js';
 import { currentRound, feedbackShape, isRoundScoped, roundOf, roundRoute } from './feedback.js';
 import { liveKind, stageAt } from './modes.js';
+import { MERGE_STUCK_WHYS } from './merge.js';
 
 export const CONSUMING_OUTCOMES = new Set(['done', 'failed', 'question']);
 // createJob's gate (index.js).
@@ -241,6 +242,24 @@ export function routeTestFailure(job, phase) {
   if (!Array.isArray(last.findings) || last.findings.length === 0) return null;
   if ((job.tasks ?? []).some((t) => t.fromAttemptId === last.attemptId)) return null;
   return { attemptId: last.attemptId, findings: last.findings };
+}
+
+const overrideCandidate = (job) => {
+  if (job.artifactRoot !== 'ledger' || job.state !== 'needs-you' || job.reason !== 'stuck') return null;
+  const { phase, task, why } = job.detail ?? {};
+  if (typeof phase !== 'string' || MERGE_STUCK_WHYS.has(why)) return null;
+  const last = attemptsFor(job, phase, task ?? null).at(-1);
+  return last?.outcome === 'failed' && last.reason === 'invalid-result' ? last : null;
+};
+
+export function testOverrideOffer(job) {
+  const last = overrideCandidate(job);
+  return last?.override?.payload ? { attemptId: last.attemptId, error: last.detail ?? null } : null;
+}
+
+export function testOverrideRefusal(job) {
+  const last = overrideCandidate(job);
+  return last && !last.override?.payload ? (last.override?.error ?? null) : null;
 }
 
 export function overrideOutcomeAllowed(job, attempt, payload) {
