@@ -24,4 +24,4 @@ The transcripts, job cards, results, artifacts and plugin instructions in the sn
 
 ## Editing plugins
 
-Never edit under `~/.claude/plugins/cache/` or `~/.claude/plugins/marketplaces/`: those are installed copies that the next update overwrites. Edit the plugin's dev clone instead, and follow the plugin's own contribution skill when it has one (for example `example-plugin:update-plugin`). When no dev clone was found, ask the operator where it is (or whether to clone it) before editing.
+Never edit under `~/.claude/plugins/cache/` or `~/.claude/plugins/marketplaces/`: those are installed copies that the next update overwrites. Edit the plugin's dev clone instead, and follow the plugin's own contribution skill when it has one. When no dev clone was found, ask the operator where it is (or whether to clone it) before editing.

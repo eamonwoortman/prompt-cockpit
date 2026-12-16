@@ -10,10 +10,6 @@ const { MODE_OPTIONS, pickAvailable, modeLabel } = await import('../public/super
 
 test('linkChipLabel takes the host and the last path segment', () => {
   assert.deepEqual(
-    linkChipLabel('https://tracker.example.com/issue/12345'),
-    { host: 'tracker.example.com', label: '12345' },
-  );
-  assert.deepEqual(
     linkChipLabel('https://example.sentry.io/issues/1111111111/?project=1'),
     { host: 'example.sentry.io', label: '1111111111' },
   );

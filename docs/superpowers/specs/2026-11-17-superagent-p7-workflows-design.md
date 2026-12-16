@@ -6,7 +6,7 @@ Labels: **[Decided]** = decided by the user in the 2026-11-17 brainstorm. **[Aut
 
 ## Intent
 
-The user ran the first real job from the Superagent tab: a bug investigation in a Unity repo (an issue work item plus two Sentry issues). Two things got in the way.
+The user ran the first real job from the Superagent tab: a bug investigation in a large Unity repo. Two things got in the way.
 
 1. **Provisioning is far too slow for a big repo.** Every job runs `git worktree add`, which wrote out ~52 GB (43.8 GB of it LFS content, 34,178 LFS files) at ~14 MB/s, about an hour before the first worker started. A fresh worktree also has no Unity `Library/`, so any worker that opens the project re-imports it from scratch. The user wants, as a per-job option, to run the job in a folder they already have instead of creating a worktree every time. **[Decided]**
 2. **Bug fixing does not fit the feature flow.** brainstorm → spec → spec-review → plan → plan-review → implement → test → accept is a feature process. For a bug the user wants a troubleshooting flow built on the systematic-debugging method (reproduce, find the root cause with evidence, test one hypothesis, then fix with a failing test first and verify), chosen per job. **[Decided]**
@@ -160,7 +160,7 @@ Jobs created before Plan 7 have no `workflow` or `artifacts`; they read as `feat
 
 Shipped as `workflows/troubleshooting.json` with its own role prompts. **[Decided: shape B]**
 
-1. **investigate** (`author`): read the idea (it may hold issue and Sentry links; the worker uses whatever tools its session has, such as the user's MCP servers and agents like an-agent). Reproduce the bug. Write **`diagnosis`**: reproduction steps, evidence, the root cause, and the hypothesis tested with its result. Also write **`tasks`**: normally one task, "fix root cause X", with acceptance criteria that name the failing test to write and the reproduction to re-run. A worker that cannot reproduce the bug returns `status: blocked` with a question, which reaches the user through the existing needs-you question path (`answerQuestion` resumes it). **[Author's call: reuse the question path rather than a new stop reason]**
+1. **investigate** (`author`): read the idea (it may hold issue-tracker links; the worker uses whatever tools its session has, such as the user's MCP servers). Reproduce the bug. Write **`diagnosis`**: reproduction steps, evidence, the root cause, and the hypothesis tested with its result. Also write **`tasks`**: normally one task, "fix root cause X", with acceptance criteria that name the failing test to write and the reproduction to re-run. A worker that cannot reproduce the bug returns `status: blocked` with a question, which reaches the user through the existing needs-you question path (`answerQuestion` resumes it). **[Author's call: reuse the question path rather than a new stop reason]**
 2. **diagnosis-review** (`review`, up to 3 rounds, with the existing verifier): a reviewer challenges the root cause against the evidence. At the round cap today's review-loop outcome applies unchanged (`capOutcome`, `src/superagent/sequencer.js:91-115`): no blocker left → the phase completes; contested blockers go to the verifier; a blocker the verifier confirms becomes an answerable `question` to the user (answering it earns one extra round, Plan 5); none confirmed → the phase completes as `disputed-not-verified` and the fix proceeds. No new engine behaviour. **[Author's call]**
 3. **fix** (`per-task`, with task review): the fixer writes a failing test that shows the bug, makes one fix aimed at the root cause, and verifies. The fix reviewer checks that the test fails without the fix and that the fix targets the diagnosed cause rather than a symptom. Existing task-review rounds (`limits.taskReviewRounds`, default 2) and alternate-model retries apply. The fix phase takes `diagnosis` as an input, so the fixer and the fix reviewer get the diagnosed cause and the reproduction directly, including on fix tasks generated from a failed verify.
 4. **verify** (`author`, `test: true`): re-run the reproduction and the test suite; write `testReport`. Failures route back into **fix** as fix tasks, as today's test phase does.
@@ -272,7 +272,7 @@ Unit-tested, no network, no real model, under a temp `COCKPIT_HOME`, temp repos 
 
 Hand-verified with Playwright under a temp `COCKPIT_HOME`, as in Plan 6, with the no-launch fixture proof before any Cockpit runs: the workflow select, the in-place checkbox and its errors, the `in place` marker. Never clicking Send and never creating a job that passes the checks (that would launch a paid worker).
 
-No real-model run in this plan. A real troubleshooting run on app is the user's to start, after the plan.
+No real-model run in this plan. A real troubleshooting run is the user's to start, after the plan.
 
 ## Left to the builder
 

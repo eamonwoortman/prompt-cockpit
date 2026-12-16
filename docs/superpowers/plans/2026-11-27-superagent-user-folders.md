@@ -276,7 +276,7 @@
   - In CSS, style the rows with the existing `sa-*` tokens. Confirm `.modal-box > .modal-body` (`style-overlays.css:119-120`) still scrolls; give the body `overflow-y: auto` explicitly only if it doesn't.
 
 - [ ] **Step 6: Hand-verify in the app.** Run `npm start`, open `/?view=superagent` and click Settings. Then check:
-  1. The global row shows `custom-flow` as used.
+  1. The global row shows the seeded workflow as used.
   2. Add a second folder and confirm it is created with `workflows/` and `prompts/`.
   3. Copy a workflow into both user folders and confirm the lower copy reads "Shadowed by …".
   4. Reorder and confirm the shadowing flips.

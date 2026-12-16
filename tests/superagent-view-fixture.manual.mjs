@@ -298,7 +298,7 @@ function troubleshootingPipeline() {
 }
 
 const TROUBLESHOOTING_IDEA = [
-  'The CSV export loses its header row when the first cell is empty. Investigate [the work item](https://tracker.example.com/issue/12345) for these two Sentry issues:',
+  'The CSV export loses its header row when the first cell is empty. Investigate these two Sentry issues:',
   '',
   '- https://example.sentry.io/issues/1111111111/?project=1',
   '- https://example.sentry.io/issues/2222222222/',

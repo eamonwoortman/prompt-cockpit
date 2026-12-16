@@ -2,7 +2,7 @@
 
 ## Intent
 
-The Settings dialog (`#superagentSettingsModal`) shows one user folder, and it misleads: it says "Workflows found / None found." while the New-job picker lists `custom-flow`, because `settings()` (`src/superagent/index.js`) keeps only `source === 'user'` workflows and `custom-flow.json` lives in the `global` folder (`<superagent root>/workflows`). The user wants to see every folder that feeds workflows and prompts, to source them from more than one place, and to control which one wins.
+The Settings dialog (`#superagentSettingsModal`) shows one user folder, and it misleads: it says "Workflows found / None found." while the New-job picker lists a workflow, because `settings()` (`src/superagent/index.js`) keeps only `source === 'user'` workflows and that workflow's file lives in the `global` folder (`<superagent root>/workflows`). The user wants to see every folder that feeds workflows and prompts, to source them from more than one place, and to control which one wins.
 
 ## Goals
 

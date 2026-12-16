@@ -43,12 +43,12 @@ function attempt(overrides = {}) {
 function detail(overrides = {}) {
   return {
     jobId: 'job-1',
-    title: 'Investigate this issue issue',
+    title: 'Investigate this issue',
     status: 'needs-you',
     reason: 'ready-to-try',
     createdAt: Date.UTC(2026, 10, 18, 12, 5),
     workflow: { id: 'troubleshooting', name: 'Troubleshooting' },
-    idea: 'Investigate https://tracker.example.com/issue/12345 for:\n\n- https://example.sentry.io/issues/1111111111/\n- https://example.sentry.io/issues/2222222222/',
+    idea: 'Investigate these Sentry issues:\n\n- https://example.sentry.io/issues/1111111111/\n- https://example.sentry.io/issues/2222222222/',
     branch: 'superagent/investigate',
     repos: [{ id: 'app', origin: '/repo', worktree: '/repo', inPlace: true }],
     readyInputs: [],

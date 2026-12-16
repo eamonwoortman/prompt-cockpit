@@ -212,7 +212,7 @@ Round files are engine artifacts with the `feedback:<N>:` keys above. `accountin
 - Manual, real models: job `cf6435ce-1902-485a-a903-52eca855f534` with feedback asking for a human-readable, locally hostable site version of the book that stays in sync with the markdown. Expected:
   1. Triage routes `subplan`.
   2. `feedback/round-1/outputs/plan.md` and `outputs/tasks.json` are written and reviewed.
-  3. Only the new tasks run, in place on `superagent/my-project-cf6435ce`.
+  3. Only the new tasks run, in place on `superagent/<slug>`.
   4. The book's existing pages and `check_book.py` still pass.
   5. `feedback/round-1/tests/testReport-1.md` is written and the original test report is untouched.
   6. The job returns to ready-to-try, and Accept then works as today.

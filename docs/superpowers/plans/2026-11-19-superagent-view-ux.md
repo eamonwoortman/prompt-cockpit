@@ -253,7 +253,7 @@ test('costForUsage still returns null for an unknown prefixed id', () => {
 
 - [ ] **Step 1: Write the failing tests:**
   - Markdown: `autolink off leaves bare URLs as text` (existing behaviour); `autolink turns a bare https URL into a link`; `renderLink receives only sanitised http(s) hrefs` (spy; `javascript:`, tab-split `java\tscript:`, `JaVaScRiPt:`, leading spaces → label rendered as text, spy never called); `mailto stays a plain anchor with renderLink set`; `a malformed URL renders as text`.
-  - Format: `linkChipLabel` for `https://tracker.example.com/issue/12345` → `{ host: 'tracker.example.com', label: '12345' }`; `https://example.sentry.io/issues/1111111111/?project=1` → `{ host: 'example.sentry.io', label: '1111111111' }`; `https://www.github.com/a/b/pull/12` → host `github.com`, label `12`; `https://example.com/` → label `''`. `formatUsd(0.004) === '< $0.01'`, `formatUsd(16.06) === '$16.06'`, `formatUsd(null) === '—'`; `formatTokens(7_276_245) === '7.3M'`; `formatDuration(840_000) === '14m'`.
+  - Format: `linkChipLabel` for `https://example.sentry.io/issues/1111111111/?project=1` → `{ host: 'example.sentry.io', label: '1111111111' }`; `https://www.github.com/a/b/pull/12` → host `github.com`, label `12`; `https://example.com/` → label `''`. `formatUsd(0.004) === '< $0.01'`, `formatUsd(16.06) === '$16.06'`, `formatUsd(null) === '—'`; `formatTokens(7_276_245) === '7.3M'`; `formatDuration(840_000) === '14m'`.
 - [ ] **Step 2:** Run. Expected: FAIL.
 - [ ] **Step 3:** Implement; thread `options` through `renderInline`/`appendInline` (signature change is internal).
 - [ ] **Step 4:** Run the files and the full suite (the transcript renderer's tests must be unchanged). Expected: PASS.

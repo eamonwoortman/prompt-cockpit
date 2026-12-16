@@ -526,8 +526,7 @@ git commit -m "docs(superagent): Give feedback"
 Expected:
 - triage routes `subplan`;
 - `feedback/round-1/outputs/plan.md` and `outputs/tasks.json` are written and reviewed;
-- only the new tasks run, in place on `superagent/my-project-cf6435ce`;
-- `python -I my-project/tools/check_book.py --tools` still exits 0;
+- only the new tasks run, in place on `superagent/<slug>`;
 - `feedback/round-1/tests/testReport-1.md` exists and the original `test-report.md` is unchanged;
 - the job returns to ready-to-try;
 - you try the site, then Accept (with the suggested branch name), and the branch is renamed as today.

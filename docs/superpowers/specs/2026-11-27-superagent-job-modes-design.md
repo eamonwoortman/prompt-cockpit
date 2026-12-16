@@ -4,7 +4,7 @@ Status: design, 2026-11-27. Reviewed by a builder check and by Codex (2026-11-27
 
 ## Intent
 
-Every job today runs fully automatically: the stand-in answers the brainstormer, and the user only hears back when the job is blocked or ready to try. That is right for small, well-understood work, but it produces thin designs where the design itself is the point. The user's examples: the "custom workflow folders" feature came out meagre because the user was not part of its design, and the user's own `custom-flow` workflow (a game level, `~/.prompt-cockpit/superagent/workflows/custom-flow.json`) needs real collaboration on the concept and spec, and sometimes the user's hands during the playtest.
+Every job today runs fully automatically: the stand-in answers the brainstormer, and the user only hears back when the job is blocked or ready to try. That is right for small, well-understood work, but it produces thin designs where the design itself is the point. The user's examples: the "custom workflow folders" feature came out meagre because the user was not part of its design, and a user's own custom workflows can need real collaboration on the concept and spec, and sometimes the user's hands during a manual playtest.
 
 So a job gets a **mode**, picked when it is created:
 
@@ -46,8 +46,6 @@ The New job form also moves out of the narrow left pane into its own modal, with
 |---|---|---|
 | Feature (built-in) | `brainstorm` | creative |
 | Troubleshooting (built-in) | `investigate` | creative |
-| `custom-flow` (user's own file, edited by the user) | `concept`, `spec` | creative |
-| `custom-flow` | `playtest` | on request |
 
 ### What each mode does with a live phase
 
@@ -118,7 +116,7 @@ A phase may carry `"live"`:
 - `spec-writer.md` (`:8` always carries the brief's unattended headings forward): only when the card says the brainstorm ran unattended.
 - `tester.md` / `verifier-tester.md`: none needed (no built-in test phase is on request).
 
-User-folder and project prompt overrides apply as today; `custom-flow`'s own prompts are the user's to adjust (its `playtest` prompt should say when to write `live-request.json`).
+User-folder and project prompt overrides apply as today; a custom workflow's own prompts are the user's to adjust (a prompt for an on-request phase should say when to write `live-request.json`).
 
 ### The Feature brainstorm, live
 
@@ -141,7 +139,7 @@ In Semi-Automatic and Guided, a worker on a `"live": "on-request"` phase that hi
 - the `test: true` phase (ready-to-try follows it and already has Give feedback);
 - the `human` phase.
 
-For Feature that is: brainstorm (live, none), spec + spec-review (checkpoint), plan + plan-review (checkpoint), implement (checkpoint), test (none), accept. For `custom-flow`: concept (live, none), spec (live) + spec-review (checkpoint), build-plan + review (checkpoint), build (checkpoint), playtest (none), accept.
+For Feature that is: brainstorm (live, none), spec + spec-review (checkpoint), plan + plan-review (checkpoint), implement (checkpoint), test (none), accept.
 
 **Durable identity** (Codex review). By the next `nextAction` the cursor has already moved: a done author or brainstorm attempt advances `phaseIndex` inside `attempt-ended` (`store.js:264-265`), a review or per-task phase inside `phase-completed` (`store.js:333-336`). So `deriveJob` records the pending checkpoint at that same boundary: for a Guided job, whenever one of those advances completes a phase that ends a stage needing a checkpoint, it sets `job.checkpoint = { phase, visit, feedback: true|false }` (the stage's last phase and its visit). `nextAction` returns `needs-you` with reason `checkpoint` and `detail: { phase, visit, feedback, artifacts }` (the stage's output keys) while `job.checkpoint` is set, before anything else for that job, including the supervisor's task-loading step (`loadTasksStep`, `index.js:390`) and test routing. The supervisor appends that `needs-you`, whose `seq` becomes the checkpoint's `needsYouSeq`.
 
@@ -190,7 +188,7 @@ The picker re-checks the selected workflow's `modes` (Workflow listing above): w
 
 1. **Mode as a job-level rule read by the sequencer and runner (picked).** Live attempts are flagged attempts; Guided adds a checkpoint gate in `nextAction`. Changes are spread across sequencer, runner, server and view but each is small, and the recorded pipeline stays as the workflow file wrote it.
 2. **Compile the mode into the pipeline at creation** (a `live-author` kind, inserted `checkpoint` phases). Rejected: `feedbackShape` locates per-task, test and human by position (`feedback.js:18-27`), so inserted phases break Give feedback for Guided jobs, and validation would have to allow phases no one wrote.
-3. **Keep live work outside the job** (a plain chat before `createJob`, its brief passed as the idea). Rejected: covers only a first phase, not `custom-flow`'s `spec`, live on request, or Guided.
+3. **Keep live work outside the job** (a plain chat before `createJob`, its brief passed as the idea). Rejected: covers only a first phase, not a later creative phase, live on request, or Guided.
 
 ## Left to the builder
 

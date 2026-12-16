@@ -4,15 +4,13 @@ Date: 2026-11-24. Branch: `feature/superagent`.
 
 ## Intent
 
-A finished troubleshooting job (5f2d3c36, issue 12345) left the app job branch with seven commits for a 4-line fix: six of them only added job documents (`diagnosis.md`, `tasks.json`, review files, the task report, the test report) under `docs/superpowers/jobs/<slug>/`, and the fix commit itself carried the task report. The operator had to rebuild the branch by hand before it could go anywhere. The branch was also called `superagent/investigate-this-issue-5f2d3c36`, while the team convention for bug fixes is `bugfix/<bug_number>-<small_description>` (example-plugin `skills/skill/SKILL.md:26-27`; nothing in the app repo documents it).
+A finished troubleshooting job left its job branch with seven commits for a 4-line fix: six of them only added job documents (`diagnosis.md`, `tasks.json`, review files, the task report, the test report) under `docs/superpowers/jobs/<slug>/`, and the fix commit itself carried the task report. The operator had to rebuild the branch by hand before it could go anywhere. The branch was also called `superagent/investigate-this-issue-5f2d3c36`, while the team convention for bug fixes is `bugfix/<bug_number>-<small_description>` (nothing in the repo documents it).
 
 The operator wants:
 
 1. Superagent never commits its job artifacts to the project repo.
 2. Superagent never commits tests either, in any project, unless the user asks for it. Tests are still written and run to prove the fix (red before, green after), but only the fix itself is committed.
 3. The branch a job hands over follows the project's naming convention, e.g. `bugfix/12345-fix-SomeException-exception`.
-
-The 12345 branch was rebuilt by hand to match: `e098cabd1b3` holds only the `Foo.cs` change (the old commits are kept as `backup/superagent-5f2d3c36`).
 
 ## Goals
 

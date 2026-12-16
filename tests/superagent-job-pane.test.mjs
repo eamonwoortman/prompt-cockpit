@@ -43,12 +43,12 @@ function attempt(overrides = {}) {
 function detail(overrides = {}) {
   return {
     jobId: 'job-1',
-    title: 'Investigate this issue issue',
+    title: 'Investigate this issue',
     status: 'needs-you',
     reason: 'ready-to-try',
     createdAt: Date.UTC(2026, 10, 18, 12, 5),
     workflow: { id: 'troubleshooting', name: 'Troubleshooting' },
-    idea: 'Investigate https://tracker.example.com/issue/12345 for:\n\n- https://example.sentry.io/issues/1111111111/\n- https://example.sentry.io/issues/2222222222/',
+    idea: 'Investigate these Sentry issues:\n\n- https://example.sentry.io/issues/1111111111/\n- https://example.sentry.io/issues/2222222222/',
     branch: 'superagent/investigate',
     repos: [{ id: 'app', origin: '/repo', worktree: '/repo', inPlace: true }],
     readyInputs: [],
@@ -105,12 +105,12 @@ test('renders the idea as markdown with link chips', () => {
   pane.render(detail());
   const description = root.querySelector('.sa-description');
   const chips = description.querySelectorAll('.sa-link-chip');
-  assert.equal(chips.length, 3);
-  assert.deepEqual(chips.slice(1).map((c) => c.textContent), [
+  assert.equal(chips.length, 2);
+  assert.deepEqual(chips.map((c) => c.textContent), [
     'example.sentry.io · 1111111111',
     'example.sentry.io · 2222222222',
   ]);
-  assert.equal(chips[1].title, 'https://example.sentry.io/issues/1111111111/');
+  assert.equal(chips[0].title, 'https://example.sentry.io/issues/1111111111/');
   assert.equal(description.querySelectorAll('li').length, 2);
 });
 
@@ -118,7 +118,7 @@ test('the header carries title, status badge, Stop and a meta line with workflow
   const { root, pane } = mount();
   pane.render(detail());
   const head = root.querySelector('.sa-jp-head');
-  assert.equal(head.querySelector('.sa-jp-title').textContent, 'Investigate this issue issue');
+  assert.equal(head.querySelector('.sa-jp-title').textContent, 'Investigate this issue');
   const badge = head.querySelector('.sa-badge');
   assert.equal(badge.textContent, 'needs you');
   assert.ok(badge.classList.contains('status-needs-you'));
@@ -670,7 +670,7 @@ test('the header has a Rename button that hands the job to onRename, in every st
   root.querySelector('.sa-jp-head').querySelector('.sa-rename').click();
   pane.render(detail({ status: 'done', reason: null }));
   root.querySelector('.sa-jp-head').querySelector('.sa-rename').click();
-  assert.deepEqual(renamed, [['job-1', 'Investigate this issue issue'], ['job-1', 'Investigate this issue issue']]);
+  assert.deepEqual(renamed, [['job-1', 'Investigate this issue'], ['job-1', 'Investigate this issue']]);
 });
 
 test('the header shows the mode badge after the status badge, an unknown mode as its text', () => {
