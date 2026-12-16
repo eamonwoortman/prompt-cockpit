@@ -4,6 +4,10 @@
 // server via static-files.js's SHARED_SRC_FILES, so the option list here and
 // the server's own validation are literally the same array).
 //
+// The agent and the permission mode are native radiogroups (`fields.provider`
+// and `fields.mode` are their containers), read and written only through
+// providerValue()/setProvider() and modeValue()/setMode().
+//
 // Two misconfigurations the form is required to warn about, because both are
 // silently ineffective rather than loudly wrong:
 //   1. `default` mode with "pick the recommended answer" - the mode still
@@ -11,9 +15,17 @@
 //      those, not the input policy.
 //   2. A Grok or Codex pilot with "pick the recommended answer" -
 //      AskUserQuestion is Claude-only, so the field does nothing at all. The
-//      field is DISABLED for those providers rather than left to look active.
+//      field is HIDDEN for those providers rather than left to look active.
+// Each warning is written under the field it is about (fields.modeWarn,
+// inputPolicyWarn, gateWarn, windowWarn).
 import { PERMISSION_MODES, AUTO_ALLOW_MODES } from '/permissions.js';
-import { WEEKDAY_LABELS, formatMinuteOfDay } from '/autopilot-format.js';
+import { WEEKDAY_LABELS, formatMinuteOfDay, modeCards, upcomingRuns, describeUpcoming } from '/autopilot-format.js';
+import { nextRunAt } from '/autopilot-schedule.js';
+import { attachRecentFolders } from '/recent-folder-field.js';
+
+const PREVIEW_COUNT = 4;
+const PREVIEW_REFRESH_MS = 60_000;
+const PREVIEW_INVALID = 'Fix the schedule above to see the next runs.';
 
 function minuteOfDayFromTimeInput(value) {
   const [h, m] = String(value || '').split(':').map(Number);
@@ -21,18 +33,65 @@ function minuteOfDayFromTimeInput(value) {
   return h * 60 + m;
 }
 
+function groupValue(group) {
+  return group.querySelector('input[type="radio"]:checked')?.value ?? '';
+}
+
+// Checks the radio whose value matches; returns false (and checks nothing)
+// when there is none.
+function setGroupValue(group, value) {
+  let found = false;
+  for (const input of group.querySelectorAll('input[type="radio"]')) {
+    input.checked = input.value === value;
+    if (input.checked) found = true;
+  }
+  return found;
+}
+
+function setSlot(slot, texts) {
+  slot.textContent = '';
+  for (const text of texts) {
+    const line = document.createElement('div');
+    line.textContent = text;
+    slot.append(line);
+  }
+  slot.hidden = texts.length === 0;
+}
+
 export function initAutopilotForm({
-  modal, form, titleEl, errorEl, warningsEl, fields, cancelBtn, browseBtn,
+  modal, form, titleEl, errorEl, fields, cancelBtn, browseBtn,
   getProviderCatalog, openDirBrowser, onSaved,
 }) {
   let editingId = null;
+  let editingPilot = null;
+  let draft = null;
+  let savedOk = false;
+  let previewTimer = null;
 
-  // Weekday checkboxes, built once.
+  const recentFolders = attachRecentFolders({
+    input: fields.cwd,
+    anchor: fields.cwd.closest('.sa-recent-anchor'),
+  });
+
+  const providerValue = () => groupValue(fields.provider);
+  const modeValue = () => groupValue(fields.mode);
+  function setProvider(id) {
+    if (setGroupValue(fields.provider, id)) return;
+    const first = fields.provider.querySelector('input[type="radio"]');
+    if (first) first.checked = true;
+  }
+  function setMode(mode) {
+    setGroupValue(fields.mode, mode);
+  }
+
+  // Weekday chips, built once.
   const weekdayInputs = [];
   for (let day = 0; day < 7; day++) {
     const label = document.createElement('label');
+    label.className = 'ap-chip-toggle';
     const input = document.createElement('input');
     input.type = 'checkbox';
+    input.className = 'visually-hidden';
     input.checked = true;
     input.addEventListener('change', renderWarnings);
     const text = document.createElement('span');
@@ -42,29 +101,52 @@ export function initAutopilotForm({
     weekdayInputs.push(input);
   }
 
+  // One card per mode. The set does not depend on the agent.
   function fillModes() {
     fields.mode.textContent = '';
-    for (const mode of PERMISSION_MODES) {
-      const option = document.createElement('option');
-      option.value = mode;
-      option.textContent = mode;
-      fields.mode.append(option);
+    for (const card of modeCards(PERMISSION_MODES, AUTO_ALLOW_MODES)) {
+      const label = document.createElement('label');
+      label.className = 'ap-mode-card';
+      const input = document.createElement('input');
+      input.type = 'radio';
+      input.name = 'apMode';
+      input.value = card.mode;
+      const name = document.createElement('span');
+      name.className = 'ap-mode-name';
+      name.textContent = card.label;
+      const text = document.createElement('span');
+      text.className = 'ap-mode-text';
+      text.textContent = card.text;
+      label.append(input, name, text);
+      if (card.unattended) {
+        const marker = document.createElement('span');
+        marker.className = 'sa-marker';
+        marker.textContent = 'writes unattended';
+        label.append(marker);
+      }
+      fields.mode.append(label);
     }
+    setMode('default');
   }
 
   // createProviderCatalog returns { add, get, has, list, label, validate }
   // (public/provider-catalog.js:89) - list() yields descriptors, not ids.
   function fillProviders() {
     const catalog = getProviderCatalog();
-    const previous = fields.provider.value;
+    const previous = providerValue();
     fields.provider.textContent = '';
     for (const descriptor of catalog.list()) {
-      const option = document.createElement('option');
-      option.value = descriptor.id;
-      option.textContent = catalog.label(descriptor.id);
-      fields.provider.append(option);
+      const label = document.createElement('label');
+      const input = document.createElement('input');
+      input.type = 'radio';
+      input.name = 'apProvider';
+      input.value = descriptor.id;
+      const text = document.createElement('span');
+      text.textContent = catalog.label(descriptor.id);
+      label.append(input, text);
+      fields.provider.append(label);
     }
-    if (previous && catalog.has(previous)) fields.provider.value = previous;
+    setProvider(previous && catalog.has(previous) ? previous : '');
   }
 
   function fillEfforts() {
@@ -74,7 +156,7 @@ export function initAutopilotForm({
     // spreads that payload onto the descriptor verbatim. Empty until
     // /api/providers resolves, which is why app.js calls refreshProviders()
     // afterwards.
-    const efforts = catalog.get(fields.provider.value)?.launch?.efforts || [];
+    const efforts = catalog.get(providerValue())?.launch?.efforts || [];
     const previous = fields.effort.value;
     fields.effort.textContent = '';
     const blank = document.createElement('option');
@@ -92,47 +174,79 @@ export function initAutopilotForm({
     fields.effort.value = efforts.includes(previous) ? previous : '';
   }
 
-  function warn(text) {
-    const box = document.createElement('div');
-    box.className = 'autopilot-form-warning';
-    box.textContent = text;
-    warningsEl.append(box);
-  }
-
   function renderWarnings() {
-    warningsEl.textContent = '';
-    const provider = fields.provider.value;
-    const claude = provider === 'claude';
+    const claude = providerValue() === 'claude';
+    const mode = modeValue();
+    const modeWarnings = [];
+    const policyWarnings = [];
+    const gateWarnings = [];
+    const windowWarnings = [];
 
     // Misconfiguration 2: hide the control entirely for a provider that has
     // no AskUserQuestion, rather than leaving a setting that does nothing.
     fields.inputPolicyRow.hidden = !claude;
     if (!claude) fields.inputPolicy.value = 'ask';
 
-    if (claude && fields.inputPolicy.value === 'recommended' && fields.mode.value === 'default') {
+    if (claude && fields.inputPolicy.value === 'recommended' && mode === 'default') {
       // Misconfiguration 1.
-      warn('Heads up: "pick the recommended answer" only covers questions the agent asks you. In "default" mode this pilot will still stop and wait on ordinary tool-permission prompts, because the permission mode governs those.');
+      policyWarnings.push('Heads up: "pick the recommended answer" only covers questions the agent asks you. In "default" mode this pilot will still stop and wait on ordinary tool-permission prompts, because the permission mode governs those.');
     }
-    if (AUTO_ALLOW_MODES.has(fields.mode.value)) {
-      warn(`"${fields.mode.value}" writes to ${fields.cwd.value || 'the project folder'} without asking, unattended, on a timer. Make sure that folder is one you are happy for an agent to change while you are not watching.`);
+    if (AUTO_ALLOW_MODES.has(mode)) {
+      modeWarnings.push(`"${mode}" writes to ${fields.cwd.value || 'the project folder'} without asking, unattended, on a timer. Make sure that folder is one you are happy for an agent to change while you are not watching.`);
     }
     if (fields.gateEnabled.checked) {
-      warn('The run-gate command is executed as shell in the project folder before every firing.');
+      gateWarnings.push('The run-gate command is executed as shell in the project folder before every firing.');
     }
     const from = minuteOfDayFromTimeInput(fields.windowFrom.value);
     const to = minuteOfDayFromTimeInput(fields.windowTo.value);
     if (fields.windowEnabled.checked && from != null && to != null && from > to) {
-      warn('This window crosses midnight. The weekday set is the day the window OPENS, so a Friday window covers Friday night into Saturday morning.');
+      windowWarnings.push('This window crosses midnight. The weekday set is the day the window OPENS, so a Friday window covers Friday night into Saturday morning.');
     }
     // BLOCKS submission rather than only warning: autopilot-store.js rejects
     // an explicitly empty weekday set (it refuses to silently widen it to
     // every day, which would be the opposite of what the operator selected),
     // so letting this through would just produce a 400.
-    if (fields.windowEnabled.checked && weekdayInputs.every((i) => !i.checked)) {
-      warn('Select at least one weekday - a window with no days selected cannot be saved.');
-      return false;
+    const noWeekday = fields.windowEnabled.checked && weekdayInputs.every((i) => !i.checked);
+    if (noWeekday) {
+      windowWarnings.push('Select at least one weekday - a window with no days selected cannot be saved.');
     }
-    return true;
+
+    setSlot(fields.modeWarn, modeWarnings);
+    setSlot(fields.inputPolicyWarn, policyWarnings);
+    setSlot(fields.gateWarn, gateWarnings);
+    setSlot(fields.windowWarn, windowWarnings);
+    return !noWeekday;
+  }
+
+  function scheduleValid(body) {
+    const every = body.schedule.everyMinutes;
+    if (!Number.isInteger(every) || every < 1 || every > 10080) return false;
+    const window = body.schedule.window;
+    if (!window) return true;
+    return window.fromMinute != null && window.toMinute != null && window.weekdays.length > 0;
+  }
+
+  // Edit mode carries the stored back-off state so the preview matches what
+  // the supervisor will actually do.
+  function renderPreview() {
+    const el = fields.schedulePreview;
+    if (!el) return;
+    try {
+      const body = readForm();
+      if (!scheduleValid(body)) {
+        el.textContent = PREVIEW_INVALID;
+        return;
+      }
+      const now = Date.now();
+      const pilotLike = {
+        schedule: body.schedule,
+        lastRunAt: editingPilot?.lastRunAt ?? null,
+        consecutiveFailures: editingPilot?.consecutiveFailures ?? 0,
+      };
+      el.textContent = describeUpcoming(upcomingRuns(pilotLike, now, PREVIEW_COUNT, { nextRunAt }), now);
+    } catch {
+      el.textContent = PREVIEW_INVALID;
+    }
   }
 
   function readForm() {
@@ -141,10 +255,10 @@ export function initAutopilotForm({
     return {
       name: fields.name.value.trim(),
       cwd: fields.cwd.value.trim(),
-      provider: fields.provider.value,
+      provider: providerValue(),
       model: fields.model.value.trim() || null,
       effort: fields.effort.value || null,
-      mode: fields.mode.value,
+      mode: modeValue(),
       prompt: fields.prompt.value,
       schedule: {
         everyMinutes: Number(fields.everyMinutes.value),
@@ -163,15 +277,27 @@ export function initAutopilotForm({
     };
   }
 
+  function showError(text) {
+    errorEl.textContent = text;
+    errorEl.title = text;
+    errorEl.hidden = false;
+  }
+
+  function clearError() {
+    errorEl.textContent = '';
+    errorEl.title = '';
+    errorEl.hidden = true;
+  }
+
   function writeForm(pilot) {
     fields.name.value = pilot?.name ?? '';
     fields.cwd.value = pilot?.cwd ?? '';
     fillProviders();
-    fields.provider.value = pilot?.provider ?? 'claude';
+    setProvider(pilot?.provider ?? 'claude');
     fillEfforts();
     fields.model.value = pilot?.model ?? '';
     fields.effort.value = pilot?.effort ?? '';
-    fields.mode.value = pilot?.mode ?? 'default';
+    setMode(pilot?.mode ?? 'default');
     fields.prompt.value = pilot?.prompt ?? '';
     fields.everyMinutes.value = pilot?.schedule?.everyMinutes ?? 60;
 
@@ -192,16 +318,81 @@ export function initAutopilotForm({
     fields.inputPolicy.value = pilot?.inputPolicy ?? 'ask';
     fields.maxStallMinutes.value = Math.round((pilot?.maxTurnStallMs ?? 3_600_000) / 60_000);
 
-    errorEl.hidden = true;
+    clearError();
     renderWarnings();
+    renderPreview();
+  }
+
+  // Raw control values, so a half-typed (even invalid) form survives intact.
+  function snapshotForm() {
+    return {
+      name: fields.name.value,
+      cwd: fields.cwd.value,
+      provider: providerValue(),
+      model: fields.model.value,
+      effort: fields.effort.value,
+      mode: modeValue(),
+      prompt: fields.prompt.value,
+      everyMinutes: fields.everyMinutes.value,
+      windowEnabled: fields.windowEnabled.checked,
+      windowFrom: fields.windowFrom.value,
+      windowTo: fields.windowTo.value,
+      weekdays: weekdayInputs.map((input) => input.checked),
+      gateEnabled: fields.gateEnabled.checked,
+      gateCommand: fields.gateCommand.value,
+      gateTimeout: fields.gateTimeout.value,
+      inputPolicy: fields.inputPolicy.value,
+      maxStallMinutes: fields.maxStallMinutes.value,
+    };
+  }
+
+  function restoreForm(snap) {
+    fields.name.value = snap.name;
+    fields.cwd.value = snap.cwd;
+    fillProviders();
+    setProvider(snap.provider);
+    fillEfforts();
+    fields.effort.value = snap.effort;
+    fields.model.value = snap.model;
+    setMode(snap.mode);
+    fields.prompt.value = snap.prompt;
+    fields.everyMinutes.value = snap.everyMinutes;
+    fields.windowEnabled.checked = snap.windowEnabled;
+    fields.windowRow.hidden = !snap.windowEnabled;
+    fields.windowFrom.value = snap.windowFrom;
+    fields.windowTo.value = snap.windowTo;
+    weekdayInputs.forEach((input, day) => { input.checked = snap.weekdays[day]; });
+    fields.gateEnabled.checked = snap.gateEnabled;
+    fields.gateRow.hidden = !snap.gateEnabled;
+    fields.gateCommand.value = snap.gateCommand;
+    fields.gateTimeout.value = snap.gateTimeout;
+    fields.inputPolicy.value = snap.inputPolicy;
+    fields.maxStallMinutes.value = snap.maxStallMinutes;
+    clearError();
+    renderWarnings();
+    renderPreview();
   }
 
   function open(pilot) {
     editingId = pilot?.id ?? null;
+    editingPilot = pilot ?? null;
+    savedOk = false;
     titleEl.textContent = pilot ? `Edit "${pilot.name}"` : 'New pilot';
-    writeForm(pilot);
+    cancelBtn.title = pilot ? 'Discard changes' : 'Close; the draft is kept for next time';
+    if (!pilot && draft) restoreForm(draft);
+    else writeForm(pilot);
+    clearInterval(previewTimer);
+    previewTimer = setInterval(renderPreview, PREVIEW_REFRESH_MS);
+    recentFolders.load();
     modal.showModal();
   }
+
+  // Covers Cancel and Esc alike. Edit never touches the draft.
+  modal.addEventListener('close', () => {
+    clearInterval(previewTimer);
+    previewTimer = null;
+    if (editingId === null && !savedOk) draft = snapshotForm();
+  });
 
   form.addEventListener('submit', async (event) => {
     event.preventDefault();
@@ -211,7 +402,7 @@ export function initAutopilotForm({
     if (!renderWarnings()) return;
     const body = readForm();
     const url = editingId ? `/api/autopilots/${editingId}` : '/api/autopilots';
-    errorEl.hidden = true;
+    clearError();
     try {
       const res = await fetch(url, {
         method: 'POST',
@@ -220,25 +411,32 @@ export function initAutopilotForm({
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.error || `save failed (${res.status})`);
+      savedOk = true;
+      if (!editingId) draft = null;
       modal.close();
       onSaved?.(data);
     } catch (err) {
       // The server is the authority on provider/effort/model/cwd validity
       // (routes/autopilot.js) - surface its message rather than duplicating
       // those rules here and drifting.
-      errorEl.textContent = String(err?.message || err);
-      errorEl.hidden = false;
+      showError(String(err?.message || err));
     }
   });
 
   cancelBtn.addEventListener('click', () => modal.close());
-  browseBtn.addEventListener('click', () => openDirBrowser((selected) => {
+  browseBtn.addEventListener('click', () => openDirBrowser(recentFolders.browseStart(), (selected) => {
     fields.cwd.value = selected;
     renderWarnings();
+    renderPreview();
   }));
 
+  // `change` bubbles from the radios, so one listener per group is enough.
   fields.provider.addEventListener('change', () => { fillEfforts(); renderWarnings(); });
-  for (const el of [fields.mode, fields.inputPolicy, fields.cwd, fields.windowFrom, fields.windowTo]) {
+  // `input` fires while typing; `change` covers radios, checkboxes and selects.
+  form.addEventListener('input', renderPreview);
+  form.addEventListener('change', renderPreview);
+  fields.mode.addEventListener('change', renderWarnings);
+  for (const el of [fields.inputPolicy, fields.cwd, fields.windowFrom, fields.windowTo]) {
     el.addEventListener('change', renderWarnings);
   }
   fields.windowEnabled.addEventListener('change', () => {

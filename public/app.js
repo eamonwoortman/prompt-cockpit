@@ -217,6 +217,14 @@ const autopilotPanel = initAutopilotPanel({
   onWidthChange: (width) => patchSettings({ autopilotPaneWidth: width }),
   onEdit: (pilot) => autopilotForm.openEdit(pilot),
   onCreate: () => autopilotForm.openCreate(),
+  onOpenRun: (open, label) => historyPane.open({
+    sessionId: open.providerSessionId,
+    cwd: open.cwd,
+    provider: open.provider,
+    label,
+    assistantLabel: providerCatalog.label(open.provider),
+  }),
+  providerLabel: (id) => providerCatalog.label(id),
 });
 
 const autopilotForm = initAutopilotForm({
@@ -224,11 +232,10 @@ const autopilotForm = initAutopilotForm({
   form: document.getElementById('autopilotForm'),
   titleEl: document.getElementById('autopilotFormTitle'),
   errorEl: document.getElementById('autopilotFormError'),
-  warningsEl: document.getElementById('autopilotFormWarnings'),
   cancelBtn: document.getElementById('apCancelBtn'),
   browseBtn: document.getElementById('apBrowseBtn'),
   getProviderCatalog: () => providerCatalog,
-  openDirBrowser: (onSelect) => dirBrowser.open(cwdInput.value || '', onSelect),
+  openDirBrowser: (start, onSelect) => dirBrowser.open(start || '', onSelect),
   onSaved: () => autopilotPanel.refresh(),
   fields: {
     name: document.getElementById('apName'),
@@ -250,7 +257,12 @@ const autopilotForm = initAutopilotForm({
     gateTimeout: document.getElementById('apGateTimeout'),
     inputPolicy: document.getElementById('apInputPolicy'),
     inputPolicyRow: document.getElementById('apInputPolicyRow'),
+    modeWarn: document.getElementById('apModeWarn'),
+    inputPolicyWarn: document.getElementById('apInputPolicyWarn'),
+    gateWarn: document.getElementById('apGateWarn'),
+    windowWarn: document.getElementById('apWindowWarn'),
     maxStallMinutes: document.getElementById('apMaxStallMinutes'),
+    schedulePreview: document.getElementById('apSchedulePreview'),
   },
 });
 

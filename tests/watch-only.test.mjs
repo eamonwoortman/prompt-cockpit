@@ -171,7 +171,7 @@ test('a session that is not watch-only is unaffected', async (t) => {
   assert.equal(summary.body.live, false);
 });
 
-test('attach-token admits a supervisor-owned session and reports watchOnly', async (t) => {
+test('attach-token reports watchOnly for a worker session and not for any other', async (t) => {
   registry._reset();
   const { row } = await makeRow(t);
   const api = await serve(t, { policies: { [row.id]: 'watch-only' }, supervisorOwned: new Set([row.id]) });
@@ -179,10 +179,10 @@ test('attach-token admits a supervisor-owned session and reports watchOnly', asy
   assert.equal(res.status, 200);
   assert.deepEqual(res.body, { id: row.id, token: row.token, watchOnly: true, live: false });
 
-  const refused = await serve(t, { policies: {} });
-  const denied = await refused(`/api/sessions/${row.id}/attach-token`);
-  assert.equal(denied.status, 403);
-  assert.equal(denied.body.error, 'attach-token is only available for auto-pilot and superagent sessions');
+  const plain = await serve(t, { policies: {} });
+  const normal = await plain(`/api/sessions/${row.id}/attach-token`);
+  assert.equal(normal.status, 200);
+  assert.deepEqual(normal.body, { id: row.id, token: row.token, watchOnly: false, live: false });
 });
 
 function fakeWsRegistry() {

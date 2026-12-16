@@ -724,7 +724,11 @@ test('your turn appears only once the live attempt has a session', () => {
   assert.equal(jobDetail(before, notLive).yourTurn, null);
   const job = m2([liveStart(), { type: 'attempt-session', attemptId: 'a1', sessionId: 's1' }]);
   const turn = jobDetail(job, notLive).yourTurn;
-  assert.deepEqual(turn, { key: `superagent:${job.jobId}:live:a1`, attemptId: 'a1', phase: 'spec', sessionId: 's1', reason: 'creative', requestReason: null, handedOver: false, text: '"Add hello": your turn in spec' });
+  assert.deepEqual(turn, { key: null, attemptId: 'a1', phase: 'spec', sessionId: 's1', reason: 'creative', requestReason: null, handedOver: false, status: 'working', waiting: false, waitId: null, requests: [], companion: null, text: '"Add hello": your turn in spec' });
+  const waiting = jobDetail(job, { ...notLive, liveTurn: { status: 'reply', waitId: 't:3', requests: [] } }).yourTurn;
+  assert.equal(waiting.key, `superagent:${job.jobId}:live:a1:t:3`);
+  assert.equal(waiting.waiting, true);
+  assert.equal(waiting.waitId, 't:3');
   assert.equal(jobDetail(job, notLive).attempts[0].liveChat, true);
   const ended = m2([liveStart(), { type: 'attempt-session', attemptId: 'a1', sessionId: 's1' }, done('a1')]);
   assert.equal(jobDetail(ended, notLive).yourTurn, null);
@@ -770,11 +774,17 @@ test('notifications include your-turn and checkpoint entries with action-aware c
   const noSession = m2([liveStart()], { jobId: 'j2', slug: 'j2' });
   const cp = { ...withCheckpoint(true, { jobId: 'j3', slug: 'j3' }) };
   const cpPlain = { ...withCheckpoint(false, { jobId: 'j4', slug: 'j4' }) };
-  const entries = superagentNotifications([live, noSession, cp, cpPlain]);
-  assert.deepEqual(entries.map((e) => [e.jobId, e.type, e.key, e.message]), [
+  const checkpoints = [
     ['j3', 'checkpoint', 'superagent:j3:9', '"Add hello" finished spec: continue or send feedback'],
     ['j4', 'checkpoint', 'superagent:j4:9', '"Add hello" finished spec: continue when ready'],
-    ['j1', 'your-turn', 'superagent:j1:live:a1', '"Add hello": your turn in spec'],
+  ];
+  const shape = (entries) => entries.map((e) => [e.jobId, e.type, e.key, e.message]);
+  assert.deepEqual(shape(superagentNotifications([live, noSession, cp, cpPlain])), checkpoints, 'a working live turn raises no entry');
+  const liveTurnFor = (jobId) => (jobId === 'j1' || jobId === 'j2' ? { status: 'reply', waitId: 't:5', requests: [] } : null);
+  const entries = superagentNotifications([live, noSession, cp, cpPlain], { liveTurnFor });
+  assert.deepEqual(shape(entries), [
+    ...checkpoints,
+    ['j1', 'your-turn', 'superagent:j1:live:a1:t:5', '"Add hello": your turn in spec'],
   ]);
   assert.equal(entries[0].kind, 'superagent');
 });

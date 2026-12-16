@@ -2162,3 +2162,93 @@ test('no cooldowns dependency keeps row-based back-off unchanged', async () => {
     await h.cleanup();
   }
 });
+
+test('A1: a finished run logs provider, cwd and the providerSessionId a heartbeat saw; fired carries provider and cwd', async () => {
+  const h = await harness();
+  try {
+    await h.store.createPilot(pilotInput({ cwd: '/work/a', provider: 'grok' }));
+    await h.supervisor.tick();
+    h.registry.get('s-1').providerSessionId = 'prov-1';
+    h.registry.advance('s-1', { seq: 3, result: true, state: 'idle' });
+    await h.supervisor.tick();
+    await h.supervisor.drain();
+    const entries = await h.log.tail({});
+    const fired = entries.find((e) => e.event === 'fired');
+    assert.equal(fired.provider, 'grok');
+    assert.equal(fired.cwd, '/work/a');
+    assert.equal('providerSessionId' in fired, false);
+    const finished = entries.find((e) => e.event === 'finished');
+    assert.equal(finished.provider, 'grok');
+    assert.equal(finished.cwd, '/work/a');
+    assert.equal(finished.providerSessionId, 'prov-1');
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('A1: a run closed externally after a heartbeat keeps the cached providerSessionId; one closed before any heartbeat has none', async () => {
+  const h = await harness();
+  try {
+    await h.store.createPilot(pilotInput({ name: 'A' }));
+    await h.store.createPilot(pilotInput({ name: 'B', cwd: '/repo-b' }));
+    await h.supervisor.tick();
+    await h.supervisor.tick();
+    h.registry.get('s-1').providerSessionId = 'prov-1';
+    h.registry.advance('s-1', { seq: 2 });
+    await h.supervisor.tick();
+    h.registry.emitRemoved('s-1', 'closed');
+    h.registry.emitRemoved('s-2', 'closed');
+    await h.supervisor.drain();
+    const closed = (await h.log.tail({})).filter((e) => e.event === 'closed-externally');
+    const a = closed.find((e) => e.pilotName === 'A');
+    const b = closed.find((e) => e.pilotName === 'B');
+    assert.equal(a.providerSessionId, 'prov-1');
+    assert.equal(a.provider, 'claude');
+    assert.equal(a.cwd, '/repo');
+    assert.equal('providerSessionId' in b, false);
+    assert.equal(b.cwd, '/repo-b');
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('A1: timed-out and blocked entries carry the same fields', async () => {
+  const h = await harness();
+  try {
+    await h.store.createPilot(pilotInput({ maxTurnStallMs: 10 * MIN }));
+    await h.supervisor.tick();
+    const row = h.registry.get('s-1');
+    row.providerSessionId = 'prov-9';
+    row.pendingApprovals = [{ toolName: 'Bash' }];
+    await h.supervisor.tick();
+    row.pendingApprovals = [];
+    await h.supervisor.tick();
+    h.advanceClock(11 * MIN);
+    await h.supervisor.tick();
+    await h.supervisor.drain();
+    const entries = await h.log.tail({});
+    for (const event of ['blocked', 'timed-out']) {
+      const e = entries.find((x) => x.event === event);
+      assert.ok(e, event);
+      assert.equal(e.provider, 'claude');
+      assert.equal(e.cwd, '/repo');
+      assert.equal(e.providerSessionId, 'prov-9');
+    }
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('A1: the createSession-failure errored entry is unchanged', async () => {
+  const h = await harness();
+  try {
+    await h.store.createPilot(pilotInput());
+    h.registry.failCreateWith = new Error('boom');
+    await h.supervisor.tick();
+    const errored = (await h.log.tail({})).find((e) => e.event === 'errored');
+    assert.equal(errored.reason, 'boom');
+    for (const k of ['provider', 'cwd', 'providerSessionId', 'sessionId']) assert.equal(k in errored, false, k);
+  } finally {
+    await h.cleanup();
+  }
+});

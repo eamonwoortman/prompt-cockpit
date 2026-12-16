@@ -52,6 +52,43 @@ test('a reply wait with a running companion says the pick travels with the reply
   assert.ok(card.querySelectorAll('.sa-note').some((n) => /visual companion/.test(n.textContent)));
 });
 
+const cardButtons = (card) => card.querySelectorAll('.sa-actions').at(-1).querySelectorAll('button');
+
+test('the card names the phase, opens the session and hands over once', async () => {
+  const opened = [];
+  const handed = [];
+  const handOverState = new Map();
+  let answer = false;
+  const card = buildLiveTurnCard(replyTurn({ phase: 'concept', sessionId: 's9' }), {
+    jobId: 'j1',
+    handOverState,
+    onOpenSession: (turn) => opened.push(turn.sessionId),
+    onHandOver: async (jobId, turn) => { handed.push([jobId, turn.attemptId]); return answer; },
+  });
+  assert.equal(card.querySelector('.sa-your-turn-phase').textContent, 'concept');
+  const [open, handOver] = cardButtons(card);
+  open.click();
+  assert.deepEqual(opened, ['s9']);
+
+  handOver.click();
+  assert.equal(handOver.textContent, 'Sending…');
+  await tick();
+  assert.equal(handOver.textContent, 'Hand over');
+  assert.equal(handOver.disabled, false);
+
+  answer = true;
+  handOver.click();
+  await tick();
+  assert.equal(handOver.textContent, 'Hand-over sent');
+  assert.equal(handOver.disabled, true);
+  assert.deepEqual(handed, [['j1', 'a1'], ['j1', 'a1']]);
+
+  const rebuilt = buildLiveTurnCard(replyTurn(), { jobId: 'j1', handOverState });
+  assert.equal(cardButtons(rebuilt)[1].textContent, 'Hand-over sent', 'the sent state survives a rebuild');
+  const handedOver = buildLiveTurnCard(replyTurn({ attemptId: 'a2', handedOver: true }), { jobId: 'j1' });
+  assert.equal(cardButtons(handedOver)[1].textContent, 'Hand-over sent');
+});
+
 test('a working turn has no reply box', () => {
   const card = buildLiveTurnCard(replyTurn({ status: 'working', waitId: null }), { jobId: 'j1' });
   assert.equal(card.querySelector('textarea'), null);

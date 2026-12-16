@@ -175,7 +175,7 @@
     <div class="detail-pane-header">
       <span class="detail-pane-header-label">Auto-pilot</span>
       <span id="autopilotSpend" class="autopilot-spend" title="Total spend across every pilot today. The cap is a precondition only - it never kills a run already in flight."></span>
-      <button type="button" id="autopilotNewBtn" class="btn" title="Create a new pilot">+ New</button>
+      <button type="button" id="autopilotNewBtn" class="btn btn-primary" title="Create a new pilot">+ New pilot</button>
       <button type="button" id="autopilotCloseBtn" class="btn" title="Close" aria-label="Close auto-pilot panel">✕</button>
     </div>
     <div class="detail-pane-tabs" role="tablist" id="autopilotTabs">
@@ -836,102 +836,123 @@
   <dialog id="autopilotFormModal" class="modal" aria-labelledby="autopilotFormTitle">
     <form class="modal-box" id="autopilotForm" method="dialog">
       <header class="modal-header"><strong id="autopilotFormTitle">New pilot</strong></header>
-      <div class="modal-body settings-body">
-        <div id="autopilotFormWarnings"></div>
-        <div id="autopilotFormError" class="mcp-error" hidden></div>
+      <div class="modal-body">
+        <div class="sa-form ap-form-grid">
+          <div class="ap-col">
+            <h3 class="ap-section-title">What and where</h3>
 
-        <label class="settings-row">
-          <span>Name</span>
-          <input type="text" id="apName" required maxlength="80" placeholder="Nightly triage" />
-          <span class="hint" title="Unique across all pilots. The session it fires is named after the pilot, so another session can /ask it by name.">?</span>
-        </label>
+            <label class="sa-field">
+              <span class="sa-field-label">Name</span>
+              <input type="text" id="apName" required maxlength="80" placeholder="Nightly triage" />
+              <span class="sa-note" title="Unique across all pilots. The session it fires is named after the pilot, so another session can /ask it by name.">Unique across all pilots. The session it fires is named after the pilot, so another session can /ask it by name.</span>
+            </label>
 
-        <div class="settings-row">
-          <span>Project folder</span>
-          <input type="text" id="apCwd" required placeholder="C:\path\to\project" />
-          <button type="button" id="apBrowseBtn" class="btn" title="Browse for a project folder">Browse</button>
+            <div class="sa-field">
+              <label class="sa-field-label" for="apCwd">Project folder</label>
+              <div class="sa-recent-anchor" id="apCwdAnchor">
+                <div class="sa-folder-row" id="apCwdRow">
+                  <input type="text" id="apCwd" required placeholder="C:\path\to\project" />
+                  <button type="button" id="apBrowseBtn" class="btn" title="Browse for a project folder">Browse</button>
+                </div>
+              </div>
+            </div>
+
+            <label class="sa-field">
+              <span class="sa-field-label">Prompt</span>
+              <textarea id="apPrompt" required rows="4" placeholder="/triage-backlog"></textarea>
+              <span class="sa-note" title="Sent verbatim on every firing, into a brand-new conversation. It may itself be a slash command.">Sent verbatim on every firing, into a brand-new conversation. It may itself be a slash command.</span>
+            </label>
+
+            <div class="sa-field">
+              <span class="sa-field-label" id="apProviderLabel">Agent</span>
+              <div id="apProvider" class="ap-segmented" role="radiogroup" aria-labelledby="apProviderLabel"></div>
+            </div>
+
+            <div class="ap-pair">
+              <label class="sa-field">
+                <span class="sa-field-label">Model</span>
+                <input type="text" id="apModel" placeholder="(provider default)" title="Leave blank for the provider's default. Validated against the same safe-argument rule a hand-started session uses." />
+              </label>
+              <label class="sa-field">
+                <span class="sa-field-label">Reasoning effort</span>
+                <select id="apEffort" title="Reasoning effort levels the chosen agent supports."></select>
+              </label>
+            </div>
+
+            <div class="sa-field">
+              <span class="sa-field-label" id="apModeLabel" title="This governs tool permissions for the whole unattended run. acceptEdits / bypassPermissions / dontAsk / auto all write to the working tree without asking.">Permission mode</span>
+              <div id="apMode" class="ap-mode-cards" role="radiogroup" aria-labelledby="apModeLabel"></div>
+              <div id="apModeWarn" class="sa-note warn" role="status" hidden></div>
+            </div>
+          </div>
+
+          <div class="ap-col">
+            <h3 class="ap-section-title">When</h3>
+
+            <label class="sa-field">
+              <span class="sa-field-label">Run every</span>
+              <span class="ap-inline"><input type="number" id="apEveryMinutes" min="1" max="10080" required /> <span>minutes</span></span>
+            </label>
+
+            <label class="sa-check">
+              <input type="checkbox" id="apWindowEnabled" />
+              <span>Only inside an active window</span>
+            </label>
+            <div class="ap-sub" id="apWindowRow" hidden>
+              <div class="ap-inline">
+                <label class="visually-hidden" for="apWindowFrom">Window start</label>
+                <input type="time" id="apWindowFrom" value="09:00" />
+                <span>to</span>
+                <label class="visually-hidden" for="apWindowTo">Window end</label>
+                <input type="time" id="apWindowTo" value="17:00" />
+              </div>
+              <div class="ap-weekdays" id="apWeekdays"></div>
+              <span class="sa-note">An end time earlier than the start crosses midnight. The weekday is the day the window OPENED, so 01:00 Saturday belongs to Friday night.</span>
+              <div id="apWindowWarn" class="sa-note warn" role="status" hidden></div>
+            </div>
+
+            <div id="apSchedulePreview" class="ap-preview" aria-live="polite"></div>
+
+            <h3 class="ap-section-title">Safety</h3>
+
+            <label class="sa-check" title="Runs in the project folder before each firing. A non-zero exit or a timeout skips the run, with the command's output as the reason. This executes arbitrary shell from your config file on a schedule.">
+              <input type="checkbox" id="apGateEnabled" />
+              <span>Only run if a command succeeds</span>
+            </label>
+            <div class="ap-sub" id="apGateRow" hidden>
+              <label class="visually-hidden" for="apGateCommand">Gate command</label>
+              <input type="text" id="apGateCommand" placeholder="git fetch && git log --oneline -1 origin/main" />
+              <div class="ap-inline">
+                <label class="visually-hidden" for="apGateTimeout">Gate timeout (ms)</label>
+                <input type="number" id="apGateTimeout" min="1000" max="600000" value="30000" />
+                <span>ms timeout</span>
+              </div>
+              <span class="sa-note">Runs in the project folder before each firing. A non-zero exit or a timeout skips the run, with the command's output as the reason. This executes arbitrary shell from your config file on a schedule.</span>
+              <div id="apGateWarn" class="sa-note warn" role="status" hidden></div>
+            </div>
+
+            <label class="sa-field" id="apInputPolicyRow">
+              <span class="sa-field-label">When it asks a question</span>
+              <select id="apInputPolicy" title="Governs AskUserQuestion only. Tool permissions stay governed by the permission mode, and an end-of-plan approval is never auto-approved. Claude only.">
+                <option value="ask">Wait for me (notify)</option>
+                <option value="recommended">Pick the recommended answer</option>
+              </select>
+              <span class="sa-note">Governs AskUserQuestion only. Tool permissions stay governed by the permission mode, and an end-of-plan approval is never auto-approved. Claude only.</span>
+              <div id="apInputPolicyWarn" class="sa-note warn" role="status" hidden></div>
+            </label>
+
+            <label class="sa-field">
+              <span class="sa-field-label">Runaway backstop</span>
+              <span class="ap-inline"><input type="number" id="apMaxStallMinutes" min="1" max="1440" value="60" /> <span>minutes</span></span>
+              <span class="sa-note">Force-closes a run after this long with no new messages. NOT a hang detector: a single long tool call (a build, a test suite) emits nothing while it works, so keep this generous.</span>
+            </label>
+          </div>
         </div>
-
-        <label class="settings-row">
-          <span>Provider</span>
-          <select id="apProvider"></select>
-        </label>
-
-        <label class="settings-row">
-          <span>Model</span>
-          <input type="text" id="apModel" placeholder="(provider default)" />
-          <span class="hint" title="Leave blank for the provider's default. Validated against the same safe-argument rule a hand-started session uses.">?</span>
-        </label>
-
-        <label class="settings-row">
-          <span>Reasoning effort</span>
-          <select id="apEffort"></select>
-        </label>
-
-        <label class="settings-row">
-          <span>Permission mode</span>
-          <select id="apMode"></select>
-          <span class="hint" title="This governs tool permissions for the whole unattended run. acceptEdits / bypassPermissions / dontAsk / auto all write to the working tree without asking.">?</span>
-        </label>
-
-        <label class="settings-row settings-row-stacked">
-          <span>Prompt</span>
-          <textarea id="apPrompt" required rows="4" placeholder="/triage-backlog"></textarea>
-          <span class="hint" title="Sent verbatim on every firing, into a brand-new conversation. It may itself be a slash command.">?</span>
-        </label>
-
-        <label class="settings-row">
-          <span>Run every</span>
-          <input type="number" id="apEveryMinutes" min="1" max="10080" required />
-          <span>minutes</span>
-        </label>
-
-        <label class="settings-row">
-          <input type="checkbox" id="apWindowEnabled" />
-          <span>Only inside an active window</span>
-        </label>
-        <div class="settings-row autopilot-window-row" id="apWindowRow" hidden>
-          <label class="visually-hidden" for="apWindowFrom">Window start</label>
-          <input type="time" id="apWindowFrom" value="09:00" />
-          <span>to</span>
-          <label class="visually-hidden" for="apWindowTo">Window end</label>
-          <input type="time" id="apWindowTo" value="17:00" />
-          <div class="autopilot-weekdays" id="apWeekdays"></div>
-          <span class="hint" title="An end time earlier than the start crosses midnight. The weekday is the day the window OPENED, so 01:00 Saturday belongs to Friday night.">?</span>
-        </div>
-
-        <label class="settings-row">
-          <input type="checkbox" id="apGateEnabled" />
-          <span>Only run if a command succeeds</span>
-          <span class="hint" title="Runs in the project folder before each firing. A non-zero exit or a timeout skips the run, with the command's output as the reason. This executes arbitrary shell from your config file on a schedule.">?</span>
-        </label>
-        <div class="settings-row autopilot-window-row" id="apGateRow" hidden>
-          <label class="visually-hidden" for="apGateCommand">Gate command</label>
-          <input type="text" id="apGateCommand" placeholder="git fetch && git log --oneline -1 origin/main" />
-          <label class="visually-hidden" for="apGateTimeout">Gate timeout (ms)</label>
-          <input type="number" id="apGateTimeout" min="1000" max="600000" value="30000" />
-          <span>ms timeout</span>
-        </div>
-
-        <label class="settings-row" id="apInputPolicyRow">
-          <span>When it asks a question</span>
-          <select id="apInputPolicy">
-            <option value="ask">Wait for me (notify)</option>
-            <option value="recommended">Pick the recommended answer</option>
-          </select>
-          <span class="hint" title="Governs AskUserQuestion only. Tool permissions stay governed by the permission mode above, and an end-of-plan approval is never auto-approved. Claude only.">?</span>
-        </label>
-
-        <label class="settings-row">
-          <span>Runaway backstop</span>
-          <input type="number" id="apMaxStallMinutes" min="1" max="1440" value="60" />
-          <span>minutes</span>
-          <span class="hint" title="Force-closes a run after this long with no new messages. NOT a hang detector: a single long tool call (a build, a test suite) emits nothing while it works, so keep this generous.">?</span>
-        </label>
       </div>
       <footer>
+        <div id="autopilotFormError" class="ap-footer-error" role="alert" hidden></div>
         <button type="button" id="apCancelBtn" class="btn" title="Discard changes">Cancel</button>
-        <button type="submit" id="apSaveBtn" class="btn btn-primary" title="Save this pilot">Save</button>
+        <button type="submit" id="apSaveBtn" class="btn btn-primary" title="Save this pilot">Save pilot</button>
       </footer>
     </form>
   </dialog>

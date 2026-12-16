@@ -2461,7 +2461,7 @@ test('promptHistory marks a missing folder and drops a folder config adds today'
 
 test('promptHistory is empty without jobs', async () => {
   const h = await harness();
-  assert.deepEqual(await h.sa.promptHistory(), { entries: [] });
+  assert.deepEqual(await h.sa.promptHistory(), { entries: [], folders: [] });
 });
 
 const tplFile = (name, extra = '') => `---\nname: ${JSON.stringify(name)}\n${extra}---\nDo ${name}\n`;

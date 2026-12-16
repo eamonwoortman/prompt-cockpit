@@ -1143,7 +1143,7 @@ test('contract.md has the live sections', async () => {
 
 test('hand over, live start and live invalid texts', () => {
   assert.equal(HAND_OVER_TEXT, 'The user is handing over. Write your outputs now and publish result.json in the attempt folder (result.json.tmp, then rename).');
-  assert.equal(LIVE_START_TEXT('the level needs a playtest'), 'The user is joining this session (you asked: the level needs a playtest). From now on they are here: ask them directly, work it out together, and publish result.json when they say they are done. Never publish a blocked question.');
+  assert.equal(LIVE_START_TEXT('the level needs a playtest'), 'The user is joining this session (you asked: the level needs a playtest). From now on they are here: ask them through AskUserQuestion, work it out together, and publish result.json when they say they are done. Never publish a blocked question.');
   const text = liveInvalidText('brief is missing', '/d/a1');
   assert.ok(text.startsWith(nudgeText('invalid-result', { dir: '/d/a1', ledger: true, error: 'brief is missing' })));
   assert.ok(text.endsWith('Tell the user what you are fixing.'));

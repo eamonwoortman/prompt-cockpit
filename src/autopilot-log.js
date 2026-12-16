@@ -24,6 +24,22 @@ import path from 'node:path';
 
 export const ROTATE_BYTES = 2 * 1024 * 1024;
 
+const WEEK_MS = 7 * 24 * 60 * 60 * 1000;
+const SQUARE_EVENTS = new Set(['finished', 'errored', 'timed-out', 'closed-externally', 'skipped', 'blocked']);
+const ENDING_EVENTS = new Set(['finished', 'errored', 'timed-out', 'closed-externally']);
+
+// Money in the Superagent shape: usd is null when unknown, complete is false
+// when any part of it is unknown.
+function entryMoney(entry) {
+  if (typeof entry.costUsd === 'number' && Number.isFinite(entry.costUsd)) {
+    return { usd: entry.costUsd, complete: !entry.costUnpriced };
+  }
+  if (entry.costUnpriced) return { usd: null, complete: false };
+  // No session was ever created, so nothing was spent; a real session with no
+  // recorded cost is unknown, not free.
+  return entry.sessionId ? { usd: null, complete: false } : { usd: 0, complete: true };
+}
+
 // `carry-forward` is not one of the spec's outcome events - it is the
 // synthetic first line rotate() writes so dailyCostUsd survives a rotation.
 // It is included only when a pilotId filter is absent, since it belongs to no pilot.
@@ -82,6 +98,35 @@ export function createAutopilotLog({
   // Serialize appends: two entries landing in the same tick must not
   // interleave partial lines.
   let chain = Promise.resolve();
+  // The rotated generation changes only at rotation, so parse it once per
+  // mtime/size instead of on every pane poll.
+  let previousCache = null;
+
+  async function readPrevious() {
+    const previous = `${filePath}.1`;
+    let info;
+    try {
+      info = await stat(previous);
+    } catch (err) {
+      if (err?.code === 'ENOENT') return [];
+      throw err;
+    }
+    if (previousCache && previousCache.mtimeMs === info.mtimeMs && previousCache.size === info.size) {
+      return previousCache.entries;
+    }
+    const entries = parseLines(await readFile(previous, 'utf-8'));
+    previousCache = { mtimeMs: info.mtimeMs, size: info.size, entries };
+    return entries;
+  }
+
+  async function readLive() {
+    try {
+      return parseLines(await readFile(filePath, 'utf-8'));
+    } catch (err) {
+      if (err?.code === 'ENOENT') return [];
+      throw err;
+    }
+  }
 
   async function readAll() {
     try {
@@ -195,6 +240,78 @@ export function createAutopilotLog({
       const entries = await readAll();
       const filtered = pilotId ? entries.filter((e) => e && e.pilotId === pilotId) : entries;
       return limit > 0 ? filtered.slice(-limit) : filtered;
+    },
+
+    // Per-pilot run strip data for the Pilots tab. Never throws: any read
+    // error other than a missing file gives an empty map, so one bad log does
+    // not take the whole pane down.
+    async runHistory({ atMs = now(), perPilot = 12, windowMs = WEEK_MS, excludeSessionIds = [] } = {}) {
+      const result = new Map();
+      let entries;
+      try {
+        entries = [...(await readPrevious()), ...(await readLive())];
+      } catch {
+        return result;
+      }
+      const excluded = new Set(excludeSessionIds);
+      const windowStart = atMs - windowMs;
+      const first = entries.find((e) => e && typeof e === 'object');
+      const truncated = Boolean(first && first.event === 'carry-forward' && typeof first.ts === 'number' && first.ts > windowStart);
+
+      // Newest first, so a blocked entry can see whether its run ended later.
+      const endedSessions = new Set();
+      const kept = [];
+      for (let i = entries.length - 1; i >= 0; i--) {
+        const e = entries[i];
+        if (!e || typeof e !== 'object' || !e.pilotId || !SQUARE_EVENTS.has(e.event)) continue;
+        if (ENDING_EVENTS.has(e.event) && e.sessionId) endedSessions.add(e.sessionId);
+        if (e.event === 'blocked' && e.sessionId && (endedSessions.has(e.sessionId) || excluded.has(e.sessionId))) continue;
+        kept.push(e);
+      }
+      kept.reverse();
+
+      const slots = new Map();
+      for (const e of kept) {
+        let slot = slots.get(e.pilotId);
+        if (!slot) {
+          slot = { runs: [], lastCost: null, weekUsd: 0, known: 0, unknown: 0, complete: !truncated };
+          slots.set(e.pilotId, slot);
+        }
+        const hasDuration = typeof e.durationMs === 'number' && Number.isFinite(e.durationMs);
+        const open = typeof e.provider === 'string' && typeof e.cwd === 'string' && typeof e.providerSessionId === 'string'
+          ? { provider: e.provider, cwd: e.cwd, providerSessionId: e.providerSessionId }
+          : null;
+        slot.runs.push({
+          event: e.event,
+          ts: e.ts,
+          startedAt: hasDuration ? e.ts - e.durationMs : e.ts,
+          durationMs: hasDuration ? e.durationMs : null,
+          costUsd: typeof e.costUsd === 'number' ? e.costUsd : null,
+          costUnpriced: Boolean(e.costUnpriced),
+          reason: e.reason ?? null,
+          open,
+        });
+        if (e.event === 'skipped' || e.event === 'blocked') continue;
+        const money = entryMoney(e);
+        slot.lastCost = money;
+        if (typeof e.ts === 'number' && e.ts >= windowStart) {
+          if (money.usd === null) slot.unknown += 1;
+          else {
+            slot.weekUsd += money.usd;
+            slot.known += 1;
+          }
+          if (!money.complete) slot.complete = false;
+        }
+      }
+
+      for (const [id, slot] of slots) {
+        result.set(id, {
+          runs: slot.runs.slice(-perPilot),
+          lastCost: slot.lastCost,
+          weekCost: { usd: slot.unknown > 0 && slot.known === 0 ? null : slot.weekUsd, complete: slot.complete },
+        });
+      }
+      return result;
     },
 
     async dailyCostUsd(atMs = now()) {

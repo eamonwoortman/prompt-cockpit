@@ -911,3 +911,20 @@ Unit-tested:
 - `superagent-view-model.test.mjs`: `jobDetail.commitTests`/`commitTestsEditable`, `needsYou.testOverride`/`testOverrideRefused`, an overridden attempt is marked.
 
 Not hand-verified yet (client DOM only, no jsdom): the job pane "Commit tests" checkbox (post on change, revert and error line on refusal), the stuck-box button "Allow test commits and accept this result" with its line and refusal text, the "accepted by you" badge. The prompt wording changes (restore keyed on `savedTests`) have no real-model check.
+
+## Auto-pilot UI renewal (2026-12-15)
+
+Unit-tested (all in `npm test`; the last full run was 2429 tests, 0 failures):
+
+- `autopilot.test.mjs`: finished, closed-externally (with the cached `providerSessionId` and without one before a heartbeat), blocked and timed-out entries carry `provider`/`cwd` (and the id when seen); `fired` carries `provider`/`cwd`; the createSession-failure `errored` entry is unchanged.
+- `autopilot-log.test.mjs`: `runHistory` (last 12 oldest first, blocked deduped against a later ending entry and `excludeSessionIds`, `open` only with all three fields, `lastCost`/`weekCost` money rules, the rotated `.1` file, `carry-forward` making `weekCost.complete` false, an empty map on a read error); `tail` and `dailyCostUsd` unchanged.
+- `autopilot-routes.test.mjs`: `?history=1` adds `history` and the bare URL does not, live sessions excluded; `/api/autopilot-folders` merges pilot and Superagent folders, dedupes, caps at 10, orders newest first, survives a throwing source, and both routes 401 without the operator token.
+- `autopilot-format.test.mjs`: `stateBadge`, `formatElapsed`, `squareKind`, `squareTitle` (never `$0.00` for an unknown cost), `logEventBadge`, `groupLogsByDay`, `modeCards` (unattended flag equals `AUTO_ALLOW_MODES`), `upcomingRuns` and `describeUpcoming` (midnight, weekday window, unreachable and non-advancing schedules).
+
+Stale tests fixed along the way (existing tests that lagged behind earlier behaviour, not caused by this work): `server-auth`, `watch-only` (attach-token answers every live row), `superagent-view-model` (your-turn key per `waitId`), `superagent-history`, `superagent`, `superagent-routes`, `superagent-prompts`, `superagent-job-pane` (Your turn card moved to `superagent-live-turn`).
+
+Hand checks (Chromium via Playwright against a throwaway Cockpit with a temp `COCKPIT_HOME`):
+
+- Ran, task `form-layout`: two columns, Agent radios, six mode cards, unattended warning under the cards, gate warning under the gate row, Grok hides the question policy, one column at 700 px. The modal still scrolls by about 44 px at 1280 x 800 with every warning showing.
+- Ran, task `form-preview`: preview text, live update on typing, blank interval message, window preview, 1-minute refresh, draft kept over Cancel, Esc and Edit-then-Cancel, cleared by a successful create, Edit keeps none, edited pilot shows the stored schedule. Not run: back-off in the preview for a pilot with `consecutiveFailures > 0` (covered by the `upcomingRuns` unit tests only).
+- NOT run in a browser: pilot cards (idle, running, needs input, disabled), switch revert on failure, strip clicks (live opens `/?attach=`, finished opens the transcript, old entries not clickable), spend text including unpriced, the more-actions menu by mouse and keyboard, the empty state button, the 10 s poll keeping an open menu and focus, Logs day headers and badges, the recent-folders list (history button, ArrowUp, greyed missing folders, Esc order) and Browse's starting folder, light/dark and forced-colors.

@@ -7,7 +7,9 @@ import assert from 'node:assert/strict';
 import {
   describeSchedule, describeNextRun, formatRelativeTime, formatDuration,
   describeSpend, describeOutcome, formatMinuteOfDay,
+  stateBadge, formatElapsed, squareKind, squareTitle, logEventBadge, groupLogsByDay,
 } from '../public/autopilot-format.js';
+import { LOG_EVENTS } from '../src/autopilot-log.js';
 // The same functions the browser gets at /autopilot-schedule.js, reached here
 // by a normal relative path. describeNextRun takes them as a parameter so
 // autopilot-format.js itself stays import-free and therefore Node-importable.
@@ -151,4 +153,133 @@ test('describeOutcome names the last outcome and surfaces a failure streak', () 
     describeOutcome(pilot({ lastRunAt: now - MIN, lastOutcome: 'timed-out', consecutiveFailures: 1 }), now),
     'timed out 1 min ago (1 failure in a row)',
   );
+});
+
+test('formatElapsed', () => {
+  assert.equal(formatElapsed(30_000), '<1m');
+  assert.equal(formatElapsed(4 * MIN), '4m');
+  assert.equal(formatElapsed(72 * MIN), '1h 12m');
+});
+
+test('stateBadge: running, blocked, disabled, next, backoff, unreachable', () => {
+  const now = at(2026, 12, 11, 10, 0);
+  const p = pilot({ lastRunAt: now - 10 * MIN });
+  const running = stateBadge(p, { startedAt: now - 4 * MIN, blocked: false }, now, SCHEDULE);
+  assert.equal(running.kind, 'running');
+  assert.equal(running.text, '● Running · 4m');
+  assert.equal(stateBadge(p, { startedAt: now, blocked: true }, now, SCHEDULE).text, 'Needs input');
+  const off = stateBadge(pilot({ enabled: false }), null, now, SCHEDULE);
+  assert.deepEqual([off.kind, off.text], ['off', 'Next: off']);
+  const auto = stateBadge(pilot({ enabled: false, consecutiveFailures: 3 }), null, now, SCHEDULE);
+  assert.match(auto.title, /automatically/);
+  const next = stateBadge(p, null, now, SCHEDULE);
+  assert.equal(next.kind, 'next');
+  assert.equal(next.text, 'Next: in 20 min');
+  assert.equal(next.title, describeNextRun(p, now, SCHEDULE));
+  const due = stateBadge(pilot({ lastRunAt: now - 60 * MIN }), null, now, SCHEDULE);
+  assert.equal(due.text, 'Next: due now');
+  const backed = stateBadge(pilot({ lastRunAt: now - MIN, consecutiveFailures: 1 }), null, now, SCHEDULE);
+  assert.match(backed.text, / · backing off$/);
+  const stuck = pilot({ schedule: { everyMinutes: 30, window: { fromMinute: 540, toMinute: 600, weekdays: [] } } });
+  assert.equal(stateBadge(stuck, null, now, SCHEDULE).text, 'Next: none');
+});
+
+test('squareKind', () => {
+  const kind = (event) => squareKind({ event });
+  assert.equal(kind('finished'), 'ok');
+  assert.equal(kind('errored'), 'error');
+  assert.equal(kind('timed-out'), 'error');
+  assert.equal(kind('skipped'), 'muted');
+  assert.equal(kind('closed-externally'), 'muted');
+  assert.equal(kind('blocked'), 'warn');
+  assert.equal(squareKind({ live: true }), 'running');
+  assert.equal(squareKind({ live: true, blocked: true }), 'warn');
+});
+
+test('squareTitle: time, outcome, duration, money rules, reason', () => {
+  const start = at(2026, 12, 8, 14, 0);
+  const days = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+  const dow = days[new Date(start).getDay()];
+  const base = { event: 'finished', ts: start + 192_000, startedAt: start, durationMs: 192_000, costUsd: 0.04 };
+  assert.equal(squareTitle(base), `${dow} 14:00 · finished · 3m 12s · $0.04`);
+  assert.match(squareTitle({ ...base, costUsd: 0.001 }), /< \$0\.01$/);
+  assert.match(squareTitle({ ...base, costUnpriced: true }), /at least \$0\.04$/);
+  assert.match(squareTitle({ ...base, costUsd: undefined, costUnpriced: true }), /cost not available$/);
+  assert.ok(!squareTitle({ ...base, costUsd: undefined }).includes('$'));
+  assert.equal(squareTitle({ event: 'skipped', ts: start, startedAt: start, costUsd: 0 }), `${dow} 14:00 · skipped`);
+  assert.ok(!squareTitle({ event: 'errored', ts: start, reason: 'boom' }).includes('$0.00'));
+  assert.match(squareTitle({ event: 'errored', ts: start, reason: 'boom' }), /errored · boom$/);
+  assert.match(squareTitle({ event: 'timed-out', ts: start }), /timed out/);
+});
+
+test('logEventBadge covers every LOG_EVENTS value and unknown', () => {
+  for (const e of LOG_EVENTS) {
+    const b = logEventBadge(e);
+    assert.ok(b.text && b.kind, e);
+  }
+  assert.deepEqual(logEventBadge('answered'), { text: 'auto-answered', kind: 'accent' });
+  assert.deepEqual(logEventBadge('timed-out'), { text: 'timed out', kind: 'error' });
+  assert.deepEqual(logEventBadge('weird'), { text: 'weird', kind: 'muted' });
+});
+
+test('groupLogsByDay: Today/Yesterday, ordering, date label', () => {
+  const now = at(2026, 12, 11, 12, 0);
+  const entries = [
+    { ts: at(2026, 12, 10, 9, 0), event: 'fired' },
+    { ts: at(2026, 12, 11, 8, 0), event: 'fired' },
+    { ts: at(2026, 12, 11, 11, 0), event: 'finished' },
+    { ts: at(2026, 12, 1, 9, 0), event: 'fired' },
+  ];
+  const groups = groupLogsByDay(entries, now);
+  assert.deepEqual(groups.map((g) => g.key), ['2026-12-11', '2026-12-10', '2026-12-01']);
+  assert.deepEqual(groups.slice(0, 2).map((g) => g.label), ['Today', 'Yesterday']);
+  assert.ok(groups[2].label.length > 0);
+  assert.deepEqual(groups[0].entries.map((e) => e.event), ['finished', 'fired']);
+  assert.deepEqual(groupLogsByDay([], now), []);
+});
+
+test('modeCards: six cards, unattended equals AUTO_ALLOW_MODES', async () => {
+  const { PERMISSION_MODES, AUTO_ALLOW_MODES } = await import('../src/permissions.js');
+  const { modeCards, PERMISSION_MODE_INFO } = await import('../public/autopilot-format.js');
+  const cards = modeCards(PERMISSION_MODES, AUTO_ALLOW_MODES);
+  assert.equal(cards.length, 6);
+  assert.deepEqual(new Set(cards.filter((c) => c.unattended).map((c) => c.mode)), AUTO_ALLOW_MODES);
+  for (const c of cards) assert.equal(c.text, PERMISSION_MODE_INFO[c.mode].text);
+});
+
+test('upcomingRuns/describeUpcoming: no window', async () => {
+  const { upcomingRuns, describeUpcoming } = await import('../public/autopilot-format.js');
+  const now = at(2026, 12, 11, 12, 0);
+  const p = pilot({ schedule: { everyMinutes: 60, window: null } });
+  const times = upcomingRuns(p, now, 4, SCHEDULE);
+  assert.deepEqual(times, [now, now + 60 * MIN, now + 120 * MIN, now + 180 * MIN]);
+  assert.equal(describeUpcoming(times, now), 'Next: now, then 13:00, 14:00, 15:00');
+});
+
+test('upcomingRuns/describeUpcoming: window across midnight', async () => {
+  const { upcomingRuns, describeUpcoming } = await import('../public/autopilot-format.js');
+  const now = at(2026, 12, 11, 12, 0); // Friday
+  const p = pilot({ schedule: { everyMinutes: 60, window: { fromMinute: 22 * 60, toMinute: 2 * 60, weekdays: [5] } } });
+  const times = upcomingRuns(p, now, 3, SCHEDULE);
+  assert.equal(describeUpcoming(times, now), 'Next: today 22:00, then 23:00, tomorrow 00:00');
+});
+
+test('upcomingRuns/describeUpcoming: weekday skip to Monday, last run delays', async () => {
+  const { upcomingRuns, describeUpcoming } = await import('../public/autopilot-format.js');
+  const now = at(2026, 12, 11, 12, 0); // Friday
+  const p = pilot({ schedule: { everyMinutes: 60, window: { fromMinute: 9 * 60, toMinute: 10 * 60 + 30, weekdays: [1] } } });
+  const times = upcomingRuns(p, now, 2, SCHEDULE);
+  assert.equal(describeUpcoming(times, now), 'Next: Mon 09:00, then 10:00');
+  const late = upcomingRuns(pilot({ lastRunAt: now, schedule: { everyMinutes: 30, window: null } }), now, 1, SCHEDULE);
+  assert.equal(describeUpcoming(late, now), 'Next: today 12:30');
+});
+
+test('upcomingRuns/describeUpcoming: unreachable and non-advancing', async () => {
+  const { upcomingRuns, describeUpcoming } = await import('../public/autopilot-format.js');
+  const now = at(2026, 12, 11, 12, 0);
+  const p = pilot({ schedule: { everyMinutes: 60, window: { fromMinute: 540, toMinute: 600, weekdays: [] } } });
+  const times = upcomingRuns(p, now, 4, SCHEDULE);
+  assert.deepEqual(times, []);
+  assert.equal(describeUpcoming(times, now), 'No run in the next 8 days: the window never opens.');
+  assert.deepEqual(upcomingRuns(p, now, 4, { nextRunAt: () => now }), [now]);
 });

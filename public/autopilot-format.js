@@ -140,3 +140,172 @@ export function describeOutcome(pilot, atMs) {
   }
   return `${label} ${when}`;
 }
+
+// ---- Pane helpers (cards, run strip, logs) ----
+
+export function formatElapsed(ms) {
+  if (ms == null || !Number.isFinite(ms) || ms < MIN) return '<1m';
+  const totalMin = Math.floor(ms / MIN);
+  if (totalMin < 60) return `${totalMin}m`;
+  return `${Math.floor(totalMin / 60)}h ${totalMin % 60}m`;
+}
+
+// `live` is the running entry for this pilot ({ startedAt, blocked }) or null.
+export function stateBadge(pilot, live, atMs, { nextRunAt }) {
+  const title = describeNextRun(pilot, atMs, { nextRunAt });
+  if (live) {
+    if (live.blocked) return { kind: 'needs-input', text: 'Needs input', title: 'The run is waiting for an approval or an answer' };
+    const elapsed = formatElapsed(live.startedAt == null ? null : atMs - live.startedAt);
+    return { kind: 'running', text: `● Running · ${elapsed}`, title: 'A run is in progress' };
+  }
+  const failures = pilot.consecutiveFailures || 0;
+  if (!pilot.enabled) {
+    const auto = failures >= 3
+      ? `Disabled automatically after ${failures} failures in a row`
+      : 'disabled';
+    return { kind: 'off', text: 'Next: off', title: auto };
+  }
+  const next = nextRunAt(pilot, atMs);
+  const backoff = failures > 0 ? ' · backing off' : '';
+  if (next === null) return { kind: 'next', text: `Next: none${backoff}`, title };
+  if (next <= atMs) return { kind: 'next', text: `Next: due now${backoff}`, title };
+  return { kind: 'next', text: `Next: in ${formatApproxSpan(next - atMs)}${backoff}`, title };
+}
+
+export function squareKind(item) {
+  if (item.live) return item.blocked ? 'warn' : 'running';
+  switch (item.event) {
+    case 'finished': return 'ok';
+    case 'errored':
+    case 'timed-out': return 'error';
+    case 'blocked': return 'warn';
+    default: return 'muted';
+  }
+}
+
+function usd(n) {
+  if (n > 0 && n < 0.01) return '< $0.01';
+  return `$${n.toFixed(2)}`;
+}
+
+function squareCost(item) {
+  if (item.event === 'skipped' || item.event === 'blocked') return null;
+  const known = typeof item.costUsd === 'number' && Number.isFinite(item.costUsd);
+  if (item.costUnpriced) return known ? `at least ${usd(item.costUsd)}` : 'cost not available';
+  return known ? usd(item.costUsd) : null;
+}
+
+const SQUARE_LABELS = { ...OUTCOME_LABELS, skipped: 'skipped', blocked: 'blocked' };
+
+export function squareTitle(item) {
+  const d = new Date(item.startedAt ?? item.ts);
+  const when = `${WEEKDAY_LABELS[d.getDay()]} ${formatMinuteOfDay(d.getHours() * 60 + d.getMinutes())}`;
+  const parts = [when, SQUARE_LABELS[item.event] || item.event];
+  if (typeof item.durationMs === 'number') parts.push(formatDuration(item.durationMs));
+  const cost = squareCost(item);
+  if (cost) parts.push(cost);
+  if (item.reason) parts.push(item.reason);
+  return parts.join(' · ');
+}
+
+const LOG_BADGES = {
+  fired: { text: 'fired', kind: 'accent' },
+  finished: { text: 'finished', kind: 'ok' },
+  skipped: { text: 'skipped', kind: 'muted' },
+  blocked: { text: 'blocked', kind: 'warn' },
+  answered: { text: 'auto-answered', kind: 'accent' },
+  'timed-out': { text: 'timed out', kind: 'error' },
+  errored: { text: 'errored', kind: 'error' },
+  'closed-externally': { text: 'closed by hand', kind: 'muted' },
+  'carry-forward': { text: 'carried forward', kind: 'muted' },
+};
+
+export function logEventBadge(event) {
+  return LOG_BADGES[event] || { text: String(event ?? ''), kind: 'muted' };
+}
+
+const pad2 = (n) => String(n).padStart(2, '0');
+const dayKey = (ms) => {
+  const d = new Date(ms);
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+};
+
+// Same label rule as public/home-list.js (copied: this file stays import-free).
+export function groupLogsByDay(entries, atMs) {
+  const todayKey = dayKey(atMs);
+  const yesterdayKey = dayKey(atMs - DAY);
+  const nowYear = new Date(atMs).getFullYear();
+  const sorted = [...(entries || [])].sort((a, b) => b.ts - a.ts);
+  const groups = [];
+  const byKey = new Map();
+  for (const entry of sorted) {
+    const key = dayKey(entry.ts);
+    let group = byKey.get(key);
+    if (!group) {
+      let label;
+      if (key === todayKey) label = 'Today';
+      else if (key === yesterdayKey) label = 'Yesterday';
+      else {
+        const opts = { weekday: 'short', day: 'numeric', month: 'short' };
+        if (new Date(entry.ts).getFullYear() !== nowYear) opts.year = 'numeric';
+        label = new Date(entry.ts).toLocaleDateString(undefined, opts);
+      }
+      group = { key, label, entries: [] };
+      byKey.set(key, group);
+      groups.push(group);
+    }
+    group.entries.push(entry);
+  }
+  return groups;
+}
+
+// ---- Form helpers (permission-mode cards, schedule preview) ----
+
+export const PERMISSION_MODE_INFO = {
+  default: { label: 'default', text: 'Stops and waits for you on each permission prompt.' },
+  acceptEdits: { label: 'acceptEdits', text: 'Edits files without asking; other tools still ask.' },
+  plan: { label: 'plan', text: 'Plans only; does not change files.' },
+  dontAsk: { label: 'dontAsk', text: 'Never prompts: runs what your rules allow.' },
+  auto: { label: 'auto', text: 'Approves routine actions itself; asks for risky ones.' },
+  bypassPermissions: { label: 'bypassPermissions', text: 'Runs every tool without asking.' },
+};
+
+// `autoAllow` is AUTO_ALLOW_MODES (a Set), passed in so this file stays
+// import-free and the unattended mark can never drift from the real policy.
+export function modeCards(modes, autoAllow) {
+  return (modes || []).map((mode) => {
+    const info = PERMISSION_MODE_INFO[mode] || { label: mode, text: '' };
+    return { mode, label: info.label, text: info.text, unattended: Boolean(autoAllow?.has(mode)) };
+  });
+}
+
+export function upcomingRuns(pilotLike, atMs, count, { nextRunAt }) {
+  const times = [];
+  let t = nextRunAt(pilotLike, atMs);
+  while (t !== null && t !== undefined && times.length < count) {
+    if (times.length > 0 && t <= times[times.length - 1]) break;
+    times.push(t);
+    t = nextRunAt({ ...pilotLike, lastRunAt: t, consecutiveFailures: 0 }, t);
+  }
+  return times;
+}
+
+export function describeUpcoming(times, atMs) {
+  if (!times || times.length === 0) return 'No run in the next 8 days: the window never opens.';
+  const clock = (ms) => {
+    const d = new Date(ms);
+    return formatMinuteOfDay(d.getHours() * 60 + d.getMinutes());
+  };
+  const dayOf = (ms) => {
+    const key = dayKey(ms);
+    if (key === dayKey(atMs)) return 'today';
+    if (key === dayKey(atMs + DAY)) return 'tomorrow';
+    return WEEKDAY_LABELS[new Date(ms).getDay()];
+  };
+  const labels = times.map((t, i) => {
+    if (i === 0 && t - atMs <= MIN) return 'now';
+    if (i > 0 && dayKey(times[i - 1]) === dayKey(t)) return clock(t);
+    return `${dayOf(t)} ${clock(t)}`;
+  });
+  return `Next: ${labels[0]}${labels.length > 1 ? `, then ${labels.slice(1).join(', ')}` : ''}`;
+}

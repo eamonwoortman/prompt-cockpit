@@ -441,6 +441,9 @@ export function createAutopilot({
     runs.set(pilot.id, {
       pilotId: pilot.id,
       sessionId: null,
+      provider: pilot.provider,
+      cwd: pilot.cwd,
+      providerSessionId: null,
       trackedPid: null,
       startedAt: now(),
       lastProgressAt: now(),
@@ -581,7 +584,7 @@ export function createAutopilot({
     // property - a failure here must not strand a started, billing session
     // that never got its prompt. sendInput below always runs regardless.
     try {
-      await log.append({ event: 'fired', pilotId: pilot.id, pilotName: pilot.name, sessionId: row.id, reason });
+      await log.append({ event: 'fired', pilotId: pilot.id, pilotName: pilot.name, sessionId: row.id, provider: pilot.provider, cwd: pilot.cwd, reason });
     } catch (err) {
       // Round 3 review (cheap item 3): same reasoning again - sendInput below
       // must run regardless of whether this logImpl call itself throws.
@@ -706,6 +709,7 @@ export function createAutopilot({
       // deleted from the registry (session-registry.js's removeSession runs
       // before the listener), so there is no usageAcc left to read by then.
       run.lastUsage = row.usageAcc?.snapshot?.() || run.lastUsage || {};
+      run.providerSessionId = row.providerSessionId ?? run.providerSessionId;
 
       for (const { seq, message } of row.eventLog.entries) {
         if (seq <= run.scannedThrough) continue;
@@ -726,6 +730,8 @@ export function createAutopilot({
           try {
             await log.append({
               event: 'blocked', pilotId, pilotName: pilot.name, sessionId: run.sessionId,
+              provider: run.provider, cwd: run.cwd,
+              ...(run.providerSessionId ? { providerSessionId: run.providerSessionId } : {}),
               reason: `waiting on approval for ${row.pendingApprovals[0]?.toolName || 'a tool call'}`,
             });
           } catch (err) {
@@ -964,7 +970,10 @@ export function createAutopilot({
       pilotName: pilot?.name ?? null,
       sessionId: run.sessionId,
       durationMs: at - run.startedAt,
+      provider: run.provider,
+      cwd: run.cwd,
     };
+    if (run.providerSessionId) entry.providerSessionId = run.providerSessionId;
     // I3: 'errored' and 'closed-externally' never went through reviewRuns'
     // settle branches, so run.costUsd/costUnpriced are unset - fall back to
     // the snapshot reviewRuns cached on its last pass. That figure is stale

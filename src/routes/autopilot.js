@@ -5,6 +5,8 @@
 //
 // POST for update rather than PUT/PATCH because src/router.js exposes
 // get/post/delete/any only (src/router.js:69-75).
+import path from 'node:path';
+import { stat } from 'node:fs/promises';
 import { respondJson, readJsonBody } from '../http-utils.js';
 import { parseProvider } from '../provider-registry.js';
 import { isValidCwd } from '../session-launcher.js';
@@ -41,16 +43,71 @@ function statusFor(err) {
   return 500;
 }
 
-export function registerAutopilotRoutes(router, { store, log, supervisor, registry, now = () => Date.now() }) {
-  router.get('/api/autopilots', async (req, res) => {
+export const AUTOPILOT_FOLDERS_LIMIT = 10;
+
+const foldPath = (p) => {
+  const resolved = path.resolve(p);
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+};
+
+async function isDirectory(p) {
+  try {
+    return (await stat(p)).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+// Pilot project folders (timed by lastRunAt, never-run last) merged with
+// Superagent's recent primary folders (timed by createdAt), deduped by folded
+// path, newest first. Each source is caught on its own.
+async function recentFolders({ store, recentSuperagentFolders }) {
+  const candidates = [];
+  try {
+    const { pilots } = await store.read();
+    for (const p of pilots ?? []) {
+      if (p && typeof p.cwd === 'string' && p.cwd !== '') {
+        candidates.push({ path: p.cwd, time: typeof p.lastRunAt === 'number' ? p.lastRunAt : null });
+      }
+    }
+  } catch { /* the other source still answers */ }
+  try {
+    for (const f of (await recentSuperagentFolders()) ?? []) {
+      if (f && typeof f.path === 'string' && f.path !== '') {
+        candidates.push({ path: f.path, time: typeof f.createdAt === 'number' ? f.createdAt : null });
+      }
+    }
+  } catch { /* the other source still answers */ }
+  const byKey = new Map();
+  for (const c of candidates) {
+    const key = foldPath(c.path);
+    const seen = byKey.get(key);
+    if (!seen || (c.time !== null && (seen.time === null || c.time > seen.time))) byKey.set(key, c);
+  }
+  const sorted = [...byKey.values()].sort((a, b) => {
+    if (a.time === null && b.time === null) return 0;
+    if (a.time === null) return 1;
+    if (b.time === null) return -1;
+    return b.time - a.time;
+  }).slice(0, AUTOPILOT_FOLDERS_LIMIT);
+  return Promise.all(sorted.map(async (c) => ({ path: c.path, exists: await isDirectory(c.path) })));
+}
+
+export function registerAutopilotRoutes(router, { store, log, supervisor, registry, recentSuperagentFolders = async () => [], now = () => Date.now() }) {
+  router.get('/api/autopilots', async (req, res, url) => {
     const { settings, pilots } = await store.read();
     const spend = await log.dailyCostUsd(now());
-    return respondJson(res, 200, {
-      settings,
-      pilots,
-      running: supervisor.status(),
-      spend,
-    });
+    const running = supervisor.status();
+    const body = { settings, pilots, running, spend };
+    if (url?.searchParams?.get('history') === '1') {
+      const excludeSessionIds = running.map((r) => r.sessionId).filter(Boolean);
+      body.history = Object.fromEntries(await log.runHistory({ atMs: now(), excludeSessionIds }));
+    }
+    return respondJson(res, 200, body);
+  });
+
+  router.get('/api/autopilot-folders', async (req, res) => {
+    return respondJson(res, 200, { folders: await recentFolders({ store, recentSuperagentFolders }) });
   });
 
   router.post('/api/autopilots', async (req, res) => {

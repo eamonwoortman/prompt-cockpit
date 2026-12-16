@@ -46,6 +46,8 @@ function pilotBody(over = {}) {
 test('every auto-pilot route 401s without the operator token', async () => {
   const routes = [
     ['GET', '/api/autopilots'],
+    ['GET', '/api/autopilots?history=1'],
+    ['GET', '/api/autopilot-folders'],
     ['POST', '/api/autopilots'],
     ['POST', '/api/autopilots/x'],
     ['DELETE', '/api/autopilots/x'],
@@ -219,6 +221,78 @@ test('a null entry in autopilots.json survives list/create/update/toggle/logs/de
 
   const rawAfter = JSON.parse(await readFile(filePath, 'utf-8'));
   assert.ok(rawAfter.pilots.some((p) => p === null), 'the null row must survive every route operation on the unrelated pilot');
+});
+
+async function withRoutes(deps, fn) {
+  const { createServer } = await import('node:http');
+  const { createRouter } = await import('../src/router.js');
+  const { registerAutopilotRoutes } = await import('../src/routes/autopilot.js');
+  const router = createRouter();
+  registerAutopilotRoutes(router, deps);
+  const srv = createServer((req, res) => {
+    router.handle(req, res, new URL(req.url, 'http://x')).then((hit) => { if (!hit) { res.writeHead(404); res.end(); } });
+  });
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  try {
+    return await fn(`http://127.0.0.1:${srv.address().port}`);
+  } finally {
+    await new Promise((r) => srv.close(r));
+  }
+}
+
+test('GET /api/autopilots adds history only with ?history=1, excluding live sessions', async () => {
+  let seen = null;
+  const deps = {
+    store: { read: async () => ({ settings: {}, pilots: [] }) },
+    log: {
+      dailyCostUsd: async () => 0,
+      runHistory: async (opts) => { seen = opts; return new Map([['p1', { runs: [], lastCost: null, weekCost: { usd: 0, complete: true } }]]); },
+    },
+    supervisor: { status: () => [{ pilotId: 'p1', sessionId: 's1' }] },
+  };
+  await withRoutes(deps, async (base) => {
+    const plain = await (await fetch(`${base}/api/autopilots`)).json();
+    assert.equal('history' in plain, false);
+    assert.equal(seen, null);
+    const withHistory = await (await fetch(`${base}/api/autopilots?history=1`)).json();
+    assert.deepEqual(Object.keys(withHistory.history), ['p1']);
+    assert.deepEqual(seen.excludeSessionIds, ['s1']);
+  });
+});
+
+test('GET /api/autopilot-folders merges, dedupes, orders, caps and survives a throwing source', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'cockpit-ap-folders-'));
+  try {
+    const pilots = [
+      null,
+      { cwd: dir, lastRunAt: 1000 },
+      { cwd: path.join(dir, 'never'), lastRunAt: null },
+      { cwd: dir.toUpperCase(), lastRunAt: 500 },
+    ];
+    const base = { log: {}, supervisor: { status: () => [] }, store: { read: async () => ({ settings: {}, pilots }) } };
+    await withRoutes({ ...base, recentSuperagentFolders: async () => [{ path: path.join(dir, 'sa'), createdAt: 2000 }] }, async (url) => {
+      const { folders } = await (await fetch(`${url}/api/autopilot-folders`)).json();
+      assert.equal(folders[0].path, path.join(dir, 'sa'));
+      assert.equal(folders[0].exists, false);
+      assert.equal(folders[1].path, dir);
+      assert.equal(folders[1].exists, true);
+      assert.equal(folders[folders.length - 1].path, path.join(dir, 'never'));
+      if (process.platform === 'win32') assert.equal(folders.length, 3);
+    });
+    await withRoutes({ ...base, recentSuperagentFolders: async () => { throw new Error('boom'); } }, async (url) => {
+      const res = await fetch(`${url}/api/autopilot-folders`);
+      assert.equal(res.status, 200);
+      assert.ok((await res.json()).folders.some((f) => f.path === dir));
+    });
+    const many = Array.from({ length: 15 }, (_, i) => ({ cwd: path.join(dir, `f${i}`), lastRunAt: i }));
+    await withRoutes({ ...base, store: { read: async () => ({ settings: {}, pilots: many }) } }, async (url) => {
+      const { folders } = await (await fetch(`${url}/api/autopilot-folders`)).json();
+      assert.equal(folders.length, 10);
+      assert.equal(folders[0].path, path.join(dir, 'f14'));
+    });
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });
 
 test('GET /api/sessions/:id/attach-token is not shadowed by the :action catch-all', async () => {
