@@ -65,6 +65,7 @@ import { companionPaths } from './companion-paths.js';
 import { roundTriagePath } from './feedback.js';
 import { attemptContext, failureSignature, overrideOutcomeAllowed } from './sequencer.js';
 import { defaultGit } from './worktree.js';
+import { savedTests as savedTestsOf } from './saved-tests.js';
 
 export const PROGRESS_TYPES = new Set(['assistant', 'user', 'result']);
 export const LIVE_REQUEST_FILE = 'live-request.json';
@@ -707,9 +708,11 @@ export function createRunner({
     let prompt;
     try {
       const current = store.get(jobId) ?? job;
+      const savedTests = await savedTestsOf(current, { git }).catch((err) => ({ error: err?.message ?? String(err) }));
       prompt = await buildWorkerPrompt({
         role: action.role,
         job: current,
+        savedTests,
         phase: current.pipeline.find((p) => p.phase === action.phase),
         attempt: {
           attemptId,

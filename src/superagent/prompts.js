@@ -275,7 +275,7 @@ function mergeCard(job, attempt) {
   };
 }
 
-export async function buildWorkerPrompt({ role, job, phase, attempt, projectDir }) {
+export async function buildWorkerPrompt({ role, job, phase, attempt, projectDir, savedTests = null }) {
   const template = await loadRoleTemplate(role, projectDir, job.prompts?.[role] ?? null, job.userFolders ?? []);
   if (template == null) throw Object.assign(new Error(`superagent: no prompt template for role ${JSON.stringify(role)}`), { code: 'ERR_NO_TEMPLATE' });
   const contract = await fs.readFile(path.join(templatesDir(), CONTRACT_FILE), 'utf8');
@@ -313,6 +313,8 @@ export async function buildWorkerPrompt({ role, job, phase, attempt, projectDir 
     ...(job.artifactRoot === 'ledger' ? { artifactRoot: ledgerArtifactRoot(job.jobId) } : { artifactsCommitted: true }),
     commitTests: job.commitTests,
     testPaths: job.testPaths,
+    ...(savedTests?.error != null && { savedTests: null, savedTestsError: savedTests.error }),
+    ...(savedTests?.list?.length > 0 && { savedTests: savedTests.list }),
     attemptDir: attempt.dir,
     round: null,
     previousFindings: null,

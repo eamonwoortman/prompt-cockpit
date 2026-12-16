@@ -251,7 +251,7 @@ export function createJobPane({ root, onOpenArtifact = () => {}, onInspect = () 
     commitTestsBox.checked = detail.commitTests === true;
     commitTestsBox.disabled = detail.commitTestsEditable !== true;
     commitTests.append(el('span', null, 'Commit tests'));
-    commitTests.title = 'Whether workers may commit test files; saved tests are never committed when off';
+    commitTests.title = 'Whether workers may commit test files; tests workers saved earlier are never committed, on or off';
     commitTestsBox.addEventListener('change', async () => {
       const value = commitTestsBox.checked;
       commitTestsBox.disabled = true;
