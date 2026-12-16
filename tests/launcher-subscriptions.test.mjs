@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
-import { createProviderCatalog, supportedEffortsForModel } from '../public/provider-catalog.js';
+import { createProviderCatalog, supportedEffortsForModel, visibleAccounts, visibleProviders } from '../public/provider-catalog.js';
 
 const app = readFileSync(new URL('../public/app.js', import.meta.url), 'utf8');
 const source = app.slice(app.indexOf('function targetValue('), app.indexOf('let resumableGen ='));
@@ -20,7 +20,7 @@ function setup(remembered = 'claude:gmail', subscriptions = [{ id: 'default', la
   target.value = 'claude:';
   const model = selectStub();
   const context = vm.createContext({
-    URLSearchParams, encodeURIComponent, supportedEffortsForModel,
+    URLSearchParams, encodeURIComponent, supportedEffortsForModel, visibleAccounts, visibleProviders,
     startTargetSelect: target, startSubscriptionError: { hidden: true, textContent: '' },
     startModelSelect: model, startEffortSelect: selectStub(), startClaudeEffortSelect: selectStub(),
     THINKING_BUDGET_PRESETS: [],
@@ -62,6 +62,15 @@ test('a provider with a single account is listed by its own name, and the choice
   ui.target.value = 'codex:';
   ui.context.fillStartTargets();
   assert.equal(ui.target.value, 'codex:');
+});
+
+test('hidden providers and accounts are left out, even when remembered', () => {
+  const ui = setup('claude:gmail',
+    [{ id: 'default', label: 'Default' }, { id: 'gmail', label: 'Gmail', hidden: true }], undefined,
+    [{ id: 'grok', hidden: true }, { id: 'codex' }]);
+  ui.context.fillStartTargets();
+  assert.deepEqual(ui.target.children.map((option) => option.value), ['claude:default', 'codex:']);
+  assert.equal(ui.target.value, 'claude:default');
 });
 
 test('an obsolete stored target falls back to the first entry', () => {

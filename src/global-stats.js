@@ -18,6 +18,7 @@ import { antigravityDataDir } from './antigravity-cli.js';
 import { listAllAntigravityTranscripts, scanAntigravityUsageFile } from './antigravity-history.js';
 import { costForUsage } from './usage.js';
 import { safeListClaudeSubscriptions } from './claude-subscriptions.js';
+import { readHiddenAccounts } from './hidden-accounts.js';
 import { cachedScan, mapWithConcurrency, DEFAULT_SCAN_CONCURRENCY } from './scan-cache.js';
 
 // The login a config dir is signed into. Claude Code keeps it in .claude.json
@@ -367,6 +368,14 @@ function trackRefresh(cache, inFlight, key, scanFn) {
   return tracked;
 }
 
+// A Claude session is hidden with the account it's credited to. An untagged
+// session in a shared dir has no owner, so it goes only when all of them are hidden.
+function isHiddenClaudeScan({ accounts = [], owners = {}, accountUuid }, hidden) {
+  const credited = creditedAccounts(accounts, owners, accountUuid);
+  const holders = credited.length ? credited : accounts;
+  return holders.length > 0 && holders.every((id) => hidden.includes(`claude:${id}`));
+}
+
 async function scanAllProviders(projectsDir, grokSessionsDir, scanCodex, antigravityDir) {
   const dirs = Array.isArray(projectsDir) ? projectsDir : [projectsDir];
   const claudeFiles = (await Promise.all(dirs.map(async (entry) => {
@@ -410,34 +419,40 @@ async function scanAllProviders(projectsDir, grokSessionsDir, scanCodex, antigra
 
 export async function computeGlobalStats(projectsDirArg, {
   range = 'all', now = Date.now(), grokSessionsDir, scanCodexSessions, antigravityDataDir: agyDirArg,
+  hidden: hiddenArg,
 } = {}) {
   const isDefault = projectsDirArg === undefined;
-  const projectsDir = isDefault ? defaultProjectsDirs() : projectsDirArg;
-  const grokDir = grokSessionsDir === undefined
+  const hidden = hiddenArg ?? (isDefault ? await readHiddenAccounts() : []);
+  const shown = (provider) => !hidden.includes(provider);
+  const projectsDir = !isDefault ? projectsDirArg : shown('claude') ? defaultProjectsDirs() : [];
+  const grokDir = !shown('grok') ? null : grokSessionsDir === undefined
     ? (isDefault ? grokSessionsRoot() : null)
     : grokSessionsDir;
-  const codexScan = scanCodexSessions === undefined
+  const codexScan = !shown('codex') ? null : scanCodexSessions === undefined
     ? (isDefault ? () => scanCodexUsageSessions() : null)
     : scanCodexSessions;
-  const agyDir = agyDirArg === undefined
+  const agyDir = !shown('antigravity') ? null : agyDirArg === undefined
     ? (isDefault ? antigravityDataDir() : null)
     : agyDirArg;
+  const aggregate = async (at) => {
+    const scans = (await scanAllProviders(projectsDir, grokDir, codexScan, agyDir))
+      .filter((scan) => scan.provider !== 'claude' || (shown('claude') && !isHiddenClaudeScan(scan, hidden)));
+    return {
+      ...aggregateGlobalStats(scans, { range, now: at }),
+      hiddenProviders: STATS_PROVIDERS.filter((id) => !shown(id)),
+    };
+  };
   const cacheable = isDefault
     && grokSessionsDir === undefined
     && scanCodexSessions === undefined
     && agyDirArg === undefined;
-  if (!cacheable) {
-    const scans = await scanAllProviders(projectsDir, grokDir, codexScan, agyDir);
-    return aggregateGlobalStats(scans, { range, now });
-  }
+  if (!cacheable) return aggregate(now);
   // Aggregation uses a fresh Date.now() (not the possibly-stale `now`
   // captured above) - correct for a background refresh that completes
   // later, and equivalent for every real caller today, since system.js's
   // route never passes an explicit `now` and the blocking first-ever-call
   // path runs immediately anyway.
-  const scanFn = async () => {
-    const scans = await scanAllProviders(projectsDir, grokDir, codexScan, agyDir);
-    return aggregateGlobalStats(scans, { range, now: Date.now() });
-  };
-  return getCachedStats(statsCache, statsInFlight, range, STATS_CACHE_TTL_MS, scanFn, now);
+  // Keyed by the hidden list too, so toggling an account never serves the old totals.
+  const key = JSON.stringify([range, hidden]);
+  return getCachedStats(statsCache, statsInFlight, key, STATS_CACHE_TTL_MS, () => aggregate(Date.now()), now);
 }

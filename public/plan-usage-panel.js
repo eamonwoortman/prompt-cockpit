@@ -298,7 +298,8 @@ function renderClaudeUsageReport(subscriptions) {
     loading.textContent = 'Asking claude -p "/usage"…';
     body.append(loading);
     try {
-      const res = await fetch(`/api/account-limits${subscriptions.length > 1 && accountSelect.value ? `?subscription=${encodeURIComponent(accountSelect.value)}` : ''}`);
+      // Always named, even with one option: the only visible account may not be Default.
+      const res = await fetch(`/api/account-limits${accountSelect.value ? `?subscription=${encodeURIComponent(accountSelect.value)}` : ''}`);
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
       body.innerHTML = '';

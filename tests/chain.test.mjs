@@ -435,3 +435,36 @@ test('normalizeChainTarget/List reject unknown providers, and keep each account 
   assert.deepEqual(normalizeChainList([{ provider: 'grok' }, { provider: 'codex' }, { provider: 'grok' }]), [{ provider: 'grok', subscription: null }, { provider: 'codex', subscription: null }]);
   assert.deepEqual(RATE_LIMIT_ACTIONS, ['none', 'wait', 'ask', 'chain']);
 });
+
+test('hidden accounts are skipped by auto-chain and refused as a manual target', async () => {
+  away();
+  registry.setHiddenTargetCheck((t) => t.subscription === 'second');
+  try {
+    const { row, impl } = await chainRow();
+    assert.deepEqual(registry.toSummary(row).chainNext, C);
+    const tried = [];
+    registry.setChainRunner(async (source, to) => { tried.push(to.subscription); return { id: 'n', token: 't', mode: 'default' }; });
+    await assert.rejects(registry.chainSession(row, B), /hidden/);
+    impl.emitMessage(rejected);
+    await tick();
+    assert.deepEqual(tried, ['third']);
+  } finally {
+    registry.setHiddenTargetCheck(() => false);
+  }
+});
+
+test('a chain list with only hidden accounts left stops instead of chaining', async () => {
+  away();
+  registry.setHiddenTargetCheck((t) => t.subscription !== 'default');
+  try {
+    const { row, impl } = await chainRow();
+    let ran = 0;
+    registry.setChainRunner(async () => { ran += 1; return { id: 'n', token: 't', mode: 'default' }; });
+    impl.emitMessage(rejected);
+    await tick();
+    assert.equal(ran, 0);
+    assert.match(row.chainError, /used up/);
+  } finally {
+    registry.setHiddenTargetCheck(() => false);
+  }
+});

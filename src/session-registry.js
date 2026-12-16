@@ -453,7 +453,7 @@ export function toSummary(row) {
     rateLimitAction: row.rateLimitAction,
     chainList: row.chainList,
     chainOptions: row.chainOptions,
-    chainNext: nextTargets(row.chainList, ownTarget(row), row.chainedFrom?.visited)[0] || null,
+    chainNext: chainCandidates(row)[0] || null,
     chainedFrom: row.chainedFrom ? { id: row.chainedFrom.id, name: row.chainedFrom.name, providerLabel: row.chainedFrom.providerLabel } : null,
     chainOffer: row.chainOffer,
     chainError: row.chainError,
@@ -654,6 +654,17 @@ export function setChainRunner(fn) {
   chainRunner = fn;
 }
 
+// Whether a chain target was hidden in Settings > Server > Accounts. Injected
+// like the runner (server.js), so tests never read the user's settings file.
+let isHiddenTarget = () => false;
+export function setHiddenTargetCheck(fn) {
+  isHiddenTarget = fn;
+}
+
+function chainCandidates(row) {
+  return nextTargets(row.chainList, ownTarget(row), row.chainedFrom?.visited).filter((t) => !isHiddenTarget(t));
+}
+
 // Starts a session on `target` ({ provider, subscription? }), or on the next
 // account in the chain list when none is given, carrying this row's
 // conversation as a text summary. The source row is left untouched (open,
@@ -662,8 +673,9 @@ export async function chainSession(idOrRow, target, { trigger = 'manual' } = {})
   const row = typeof idOrRow === 'string' ? sessions.get(idOrRow) : idOrRow;
   if (!row) throw new Error(`unknown session: ${idOrRow}`);
   if (!chainRunner) throw new Error('chaining is not available');
-  const to = target || nextTargets(row.chainList, ownTarget(row), row.chainedFrom?.visited)[0];
+  const to = target || chainCandidates(row)[0];
   if (!to) throw new Error('no further account in the chain list');
+  if (isHiddenTarget(to)) throw new Error('that account is hidden in Settings > Server > Accounts');
   // One chain at a time per row: two tabs (or the ask-me button racing a
   // manual chain) must not each start a target session.
   if (row.chaining) throw new Error('a chain is already in progress for this session');
@@ -704,7 +716,7 @@ async function autoChain(idOrRow) {
   row.autoChaining = true;
   clearChainWatch(row);
   try {
-    const candidates = nextTargets(row.chainList, ownTarget(row), row.chainedFrom?.visited);
+    const candidates = chainCandidates(row);
     let lastError = null;
     for (const candidate of candidates) {
       try {
@@ -762,7 +774,7 @@ function onRateLimitHit(id, { detail } = {}) {
   if (row.autoContinue) scheduleAutoContinue(id);
   if (row.chainedTo || !row.chainList.length) return;
   if (row.rateLimitAction !== 'ask' && row.rateLimitAction !== 'chain') return;
-  if (!nextTargets(row.chainList, ownTarget(row), row.chainedFrom?.visited).length) {
+  if (!chainCandidates(row).length) {
     row.chainError = 'The chain list is used up: no further account to chain to.';
     logChain(row, { event: 'chain-stopped', detail: row.chainError });
     return;
@@ -799,6 +811,9 @@ export function markPresence() {
 }
 export function setAway(value) {
   presence.setForcedAway(value);
+  broadcastAllSummaries();
+}
+export function broadcastAllSummaries() {
   for (const id of sessions.keys()) broadcastSummary(id);
 }
 
