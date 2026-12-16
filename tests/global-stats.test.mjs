@@ -1,9 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
+import { mkdtemp, mkdir, writeFile, rm, symlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { aggregateGlobalStats, computeGlobalStats, getCachedStats } from '../src/global-stats.js';
+import { aggregateGlobalStats, claudeProjectsDirs, computeGlobalStats, getCachedStats } from '../src/global-stats.js';
 
 function assistantLine(ts, model, usage) {
   return JSON.stringify({ type: 'assistant', timestamp: ts, message: { model, usage } });
@@ -472,6 +472,42 @@ test('computeGlobalStats splits daily requests per Claude account', async () => 
     );
     const day = Object.keys(stats.dailyCounts)[0];
     assert.deepEqual(stats.dailyByAccount, { claude: { default: { [day]: 1 }, work: { [day]: 2 } } });
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('computeGlobalStats counts a symlinked projects dir once and credits each session to its owner', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'cockpit-stats-shared-'));
+  try {
+    const home = path.join(root, 'home');
+    const main = path.join(home, '.claude');
+    const work = path.join(home, '.claudework');
+    const proj = path.join(main, 'projects', '-p');
+    await mkdir(proj, { recursive: true });
+    await mkdir(work, { recursive: true });
+    // 'junction' needs no privileges on Windows and is ignored elsewhere.
+    await symlink(path.join(main, 'projects'), path.join(work, 'projects'), 'junction');
+    const login = (uuid) => JSON.stringify({ oauthAccount: { accountUuid: uuid } });
+    await writeFile(path.join(home, '.claude.json'), login('uuid-default'));
+    await writeFile(path.join(work, '.claude.json'), login('uuid-work'));
+    const owners = ['uuid-default', 'uuid-work', null];
+    for (const [i, uuid] of owners.entries()) {
+      const owner = uuid ? JSON.stringify({ type: 'session-owner', accountUuid: uuid }) + '\n' : '';
+      await writeFile(path.join(proj, `${i}${i}${i}${i}${i}${i}${i}${i}-1111-1111-1111-111111111111.jsonl`),
+        owner + assistantLine('2026-08-20T12:00:00.000Z', 'claude-sonnet-5', { input_tokens: 10, output_tokens: 5 }) + '\n');
+    }
+    const dirs = claudeProjectsDirs(
+      [{ id: 'default', configDir: main }, { id: 'work', configDir: work }],
+      { env: {}, home },
+    );
+    assert.equal(dirs.length, 1);
+    const stats = await computeGlobalStats(dirs, { range: 'all', now: Date.parse('2026-08-20T12:00:00Z'), grokSessionsDir: null, scanCodexSessions: null });
+    assert.equal(stats.sessions, 3);
+    assert.equal(stats.inputTokens, 30);
+    const day = Object.keys(stats.dailyCounts)[0];
+    assert.equal(stats.dailyCounts[day], 3);
+    assert.deepEqual(stats.dailyByAccount, { claude: { default: { [day]: 1 }, work: { [day]: 1 } } });
   } finally {
     await rm(root, { recursive: true, force: true });
   }

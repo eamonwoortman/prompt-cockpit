@@ -6,8 +6,9 @@
 // rollout JSONL under ~/.codex/sessions (with thread/list activity as a
 // fallback for records that are no longer on disk), and Antigravity
 // transcripts under ~/.gemini/antigravity-cli/brain.
-import { createReadStream } from 'node:fs';
+import { createReadStream, readFileSync, realpathSync } from 'node:fs';
 import { createInterface } from 'node:readline';
+import { homedir } from 'node:os';
 import path from 'node:path';
 import { listAllSessionFiles } from './session-launcher.js';
 import { grokSessionsRoot, listAllGrokSessionFiles } from './grok-launcher.js';
@@ -19,15 +20,43 @@ import { costForUsage } from './usage.js';
 import { safeListClaudeSubscriptions } from './claude-subscriptions.js';
 import { cachedScan, mapWithConcurrency, DEFAULT_SCAN_CONCURRENCY } from './scan-cache.js';
 
-// Every configured Claude account's projects dir, so named accounts count
-// toward the totals too. Deduped: accounts sharing a dir are listed together.
-function defaultProjectsDirs() {
-  const accountsByDir = new Map();
-  for (const { id, configDir } of safeListClaudeSubscriptions().subscriptions) {
-    const dir = path.join(configDir, 'projects');
-    accountsByDir.set(dir, [...(accountsByDir.get(dir) || []), id]);
+// The login a config dir is signed into. Claude Code keeps it in .claude.json
+// inside the config dir, except for the stock ~/.claude, whose file is ~/.claude.json.
+function loginUuid(id, configDir, env, home) {
+  const dir = id === 'default' && !env.CLAUDE_CONFIG_DIR ? home : configDir;
+  try {
+    return JSON.parse(readFileSync(path.join(dir, '.claude.json'), 'utf8')).oauthAccount?.accountUuid || null;
+  } catch {
+    return null;
   }
-  return [...accountsByDir].map(([dir, accounts]) => ({ dir, accounts }));
+}
+
+// Every configured Claude account's projects dir, so named accounts count
+// toward the totals too. Deduped by real path: accounts sharing a dir (directly
+// or through a symlink) are scanned once and listed together, with each one's
+// login uuid so sessions can be credited to their owner.
+export function claudeProjectsDirs(subscriptions, { env = process.env, home = homedir() } = {}) {
+  const byDir = new Map();
+  for (const { id, configDir } of subscriptions) {
+    let dir = path.join(configDir, 'projects');
+    try { dir = realpathSync(dir); } catch { /* not created yet */ }
+    if (!byDir.has(dir)) byDir.set(dir, { dir, accounts: [], owners: {} });
+    const entry = byDir.get(dir);
+    entry.accounts.push(id);
+    entry.owners[id] = loginUuid(id, configDir, env, home);
+  }
+  return [...byDir.values()];
+}
+
+function defaultProjectsDirs() {
+  return claudeProjectsDirs(safeListClaudeSubscriptions().subscriptions);
+}
+
+// A private dir belongs to its one account. In a shared dir only the session's
+// recorded owner gets credit; untagged sessions count in the totals alone.
+function creditedAccounts(accounts, owners, accountUuid) {
+  if (accounts.length <= 1) return accounts;
+  return accounts.filter((id) => accountUuid && owners[id] === accountUuid);
 }
 
 const RANGE_DAYS = { '7d': 7, '30d': 30, all: null };
@@ -70,11 +99,12 @@ async function scanSessionFile(filePath) {
   const rows = [];
   let firstTs = null;
   let lastTs = null;
+  let accountUuid = null;
   let rl;
   try {
     rl = createInterface({ input: createReadStream(filePath, { encoding: 'utf8' }) });
   } catch {
-    return { rows, firstTs, lastTs };
+    return { rows, firstTs, lastTs, accountUuid };
   }
   try {
     for await (const line of rl) {
@@ -90,6 +120,7 @@ async function scanSessionFile(filePath) {
         if (firstTs == null || ts < firstTs) firstTs = ts;
         if (lastTs == null || ts > lastTs) lastTs = ts;
       }
+      if (entry.type === 'session-owner' && entry.accountUuid) accountUuid = entry.accountUuid;
       if (entry.type === 'assistant' && entry.message && entry.message.usage) {
         rows.push({ ts: Number.isFinite(ts) ? ts : null, model: entry.message.model || null, usage: entry.message.usage });
       }
@@ -98,7 +129,7 @@ async function scanSessionFile(filePath) {
     // Truncated/unreadable file mid-stream - keep whatever was parsed so
     // far rather than losing the whole session over one bad tail.
   }
-  return { rows, firstTs, lastTs };
+  return { rows, firstTs, lastTs, accountUuid };
 }
 
 // Pure aggregation over already-scanned sessions - split out from
@@ -127,7 +158,8 @@ export function aggregateGlobalStats(sessionScans, { range = 'all', now = Date.n
   let sessionsInRange = 0;
   let longestSessionMs = 0;
 
-  for (const { rows, firstTs, lastTs, provider, accounts = [] } of sessionScans) {
+  for (const { rows, firstTs, lastTs, provider, accounts = [], owners = {}, accountUuid } of sessionScans) {
+    const credited = creditedAccounts(accounts, owners, accountUuid);
     const knownProvider = STATS_PROVIDERS.includes(provider);
     const inRangeRows = cutoff ? rows.filter((r) => r.ts && r.ts >= cutoff) : rows;
     if (inRangeRows.length === 0) continue;
@@ -165,7 +197,7 @@ export function aggregateGlobalStats(sessionScans, { range = 'all', now = Date.n
           const byP = dailyByProvider.get(key) || {};
           byP[provider] = (byP[provider] || 0) + 1;
           dailyByProvider.set(key, byP);
-          for (const account of accounts) {
+          for (const account of credited) {
             const days = ((dailyByAccount[provider] ||= {})[account] ||= {});
             days[key] = (days[key] || 0) + 1;
           }
@@ -338,13 +370,14 @@ function trackRefresh(cache, inFlight, key, scanFn) {
 async function scanAllProviders(projectsDir, grokSessionsDir, scanCodex, antigravityDir) {
   const dirs = Array.isArray(projectsDir) ? projectsDir : [projectsDir];
   const claudeFiles = (await Promise.all(dirs.map(async (entry) => {
-    const { dir, accounts } = typeof entry === 'string' ? { dir: entry } : entry;
-    return (await listAllSessionFiles(dir)).map((file) => ({ ...file, accounts }));
+    const { dir, accounts, owners } = typeof entry === 'string' ? { dir: entry } : entry;
+    return (await listAllSessionFiles(dir)).map((file) => ({ ...file, accounts, owners }));
   }))).flat();
   const scans = await mapWithConcurrency(claudeFiles, DEFAULT_SCAN_CONCURRENCY, async (f) => ({
     ...await cachedScan(f.filePath, f.mtimeMs, scanSessionFile),
     provider: 'claude',
     accounts: f.accounts,
+    owners: f.owners,
   }));
   if (grokSessionsDir) {
     const grokFiles = await listAllGrokSessionFiles(grokSessionsDir);
