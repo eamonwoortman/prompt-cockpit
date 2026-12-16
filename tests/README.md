@@ -885,3 +885,19 @@ Second merge of main (2026-12-11): main's hooks are now the auto-mode safety rec
 - `superagent-transcripts.test.mjs`: the `anthropic.` fallback case now uses `claude-fable-5-2`, since main's pricing lists `anthropic.claude-opus-5-5` itself.
 
 Not checked in a browser: the launcher toggle with two Claude accounts (quota labels, switching account reloads the home list), the Git-push modal next to the live-worker stepper, live-question cancellation, and reconnect.
+
+## Commit-tests switch and override (2026-12-15)
+
+Unit-tested:
+- `superagent-results.test.mjs`: `readResult` returns the SHA-256 of the bytes (`hash` null for a directory), `branchHeads` (each tip, failure without a worktree), `branchTestCommit` (finds a test commit, clean branch, no `baseSha`), `isTestFileError`.
+- `superagent-runner.test.mjs`: a test-file rejection records `override.payload`/`resultHash`/`heads`, a second failing check or a blocked result records `override.error`, any other rejection records none, `reconcile` records it too, the nudged first rejection records nothing.
+- `superagent-store.test.mjs`: `job-settings-changed` sets `commitTests` (non-boolean ignored); `attempt-overridden` applies the payload to a per-task attempt and advances an author phase, and is ignored when stale, off the last attempt, `override.error` only, rule off, or the job is not stuck.
+- `superagent-sequencer.test.mjs`: `overrideOutcomeAllowed`, `testOverrideOffer` (offered, and null for each excluded case), `testOverrideRefusal`.
+- `superagent.test.mjs`: `setCommitTests` on, same value appends nothing, refused for stopped and legacy jobs, off refused for a branch with a test commit or an unreadable repo.
+- `superagent-pipeline.test.mjs`: `accept-result` continues the job, refuses a changed `result.json`, moved branch or changed output, a stale `needsYouSeq` or wrong attempt, routes a tester failure to a fix task, offers nothing for a blocked result; `superagent-inplace.test.mjs`: it refuses a changed in-place folder.
+- `superagent-routes.test.mjs`: `settings` and `accept-result` bodies, 400 before the supervisor, 409 mapping of `ERR_BRANCH_HAS_TESTS`, `ERR_BRANCH_CHECK_FAILED` and `ERR_RESULT_CHANGED`.
+- `superagent-accounting.test.mjs`: `invalidateSnapshot` re-snapshots an attempt, an enqueue during it starts no snapshot, a running snapshot is aborted and none starts until it is done.
+- `superagent-saved-tests.test.mjs`: `savedTests` lists every file with later tasks winning, leaves out paths a branch commit touched, returns `error` when git fails, is empty without saved tests and for legacy jobs; `superagent-prompts.test.mjs`: the card carries `savedTests`/`savedTestsError` whatever `commitTests` says.
+- `superagent-view-model.test.mjs`: `jobDetail.commitTests`/`commitTestsEditable`, `needsYou.testOverride`/`testOverrideRefused`, an overridden attempt is marked.
+
+Not hand-verified yet (client DOM only, no jsdom): the job pane "Commit tests" checkbox (post on change, revert and error line on refusal), the stuck-box button "Allow test commits and accept this result" with its line and refusal text, the "accepted by you" badge. The prompt wording changes (restore keyed on `savedTests`) have no real-model check.

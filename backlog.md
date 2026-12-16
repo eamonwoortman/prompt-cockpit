@@ -195,3 +195,6 @@ Plan 6 (the Superagent view) shipped without each of these; every one is a contr
   - [L] The resolve folder `<worktrees root>/<slug>-resolve/<repo>` is 8 characters longer than the job worktree and is not in the win32 path-length guard.
   - [L] The merger's resolution commit is not checked for `.superpowers/` or test paths (it only merges two already-checked branches, but its own edits are not inspected).
   - [L] A parent that moves between the resolution and the merge goes stuck (`merge-failed`) instead of resolving again on its own; Retry starts a new merger.
+- [2026-12-15] Pre-existing, found while building the commit-tests switch (not changed by it):
+  - [L] The `.superpowers/` commit check is a case-sensitive prefix match (`results.js` `forbiddenPathErrors`); on a case-insensitive filesystem a differently cased path can pass.
+  - [L] Restoring a repo after putting saved tests back (contract Outputs section) can discard an in-place user's own uncommitted edit to the same path.
