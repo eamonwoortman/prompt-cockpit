@@ -367,9 +367,12 @@ test('prompt surface: pinned strings in the pipeline templates and the contract'
   assert.ok(!(await read('fix-reviewer.md')).includes('says.)'), 'fix-reviewer: no stray ".)"');
   for (const f of ['task-reviewer.md', 'fix-reviewer.md', 'tester.md', 'verifier-tester.md']) await has(f, 'put the saved tests back first', 'The one exception: putting the saved tests back and removing them again.');
   await has('fix-reviewer.md', 'as it is, plus the saved tests');
-  await has('contract.md', 'When your card has `savedTests`', 'first copies exactly the listed files, each from its `from`', 'never stages or commits a restored file, even with `commitTests: true`', 'When your card has `savedTestsError`, report that error in your result and restore nothing');
+  await has('contract.md', 'When your card has `savedTests`', 'first copies exactly the listed files, each from its `from`', 'never stages a restored file it did not change', 'with `commitTests: true` it commits its updated version', 'with `commitTests: false` it saves its updated version to its own task\'s tests folder', 'When your card has `savedTestsError`, report that error in your result and restore nothing');
   for (const f of ['tester.md', 'verifier-tester.md']) await has(f, 'When your card has `savedTests`, copy every entry under `## Tests that need updating`');
-  for (const f of ['fixer.md', 'implementer.md']) await has(f, 'Unless your card says `commitTests: true`, tests are not committed', 'With `commitTests: true`, step 5 commits the tests with the fix', 'Never stage a file you restored from `savedTests`');
+  for (const f of ['fixer.md', 'implementer.md']) {
+    await has(f, 'Unless your card says `commitTests: true`, tests are not committed', 'With `commitTests: true`, step 5 commits the tests with the fix', 'Never stage a file you restored from `savedTests` and did not change', 'with `commitTests: true` commit your updated version in step 5', 'with `commitTests: false` save your updated version as above', 'a file you restored from `savedTests` and did not change is not saved again');
+    assert.ok(!(await read(f)).includes('with either value'), `${f}: the absolute ban on committing a restored file is gone`);
+  }
   for (const f of ['fix-reviewer.md', 'task-reviewer.md']) await has(f, 'a fix commit that adds or changes a test is a blocker');
   const purposeLine = (p) => contract.split(/\r?\n/).find((l) => l.startsWith(`- \`${p}\`:`));
   for (const p of ['review', 'test']) assert.ok(purposeLine(p).includes('`severity` (`blocker`, `major` or `minor`)'), `contract ${p} line lists severities`);
