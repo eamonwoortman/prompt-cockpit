@@ -4,6 +4,9 @@ All notable changes to this project are documented here.
 
 ## [Unreleased]
 - Antigravity: auto-continue after a rate limit is now available
+- Auto-pilot: scheduled unattended sessions, with a Pilots and Logs pane, a daily spend cap and failure back-off
+- Superagent: a tab that runs a job (brainstorm, spec, plan, implement, test) through a workflow in git worktrees, with Automatic, Semi-Automatic and Guided modes, templates, attachments and merge on accept
+- Home page: sessions grouped by day and folder, job cards with stage bars, Running now, and command pills
 
 ## [0.4.0]
 - Antigravity: new fourth provider (`agy acp`), with resume and transcripts,
