@@ -9,7 +9,7 @@ import { slugify, createWorktree, defaultGit } from '../src/superagent/worktree.
 import { deriveJob } from '../src/superagent/store.js';
 import { MILESTONE_2_PIPELINE, defaultConfig } from '../src/superagent/config.js';
 import {
-  ANSWER_TAGS, BRAINSTORM_BATCH, BRIEF_HEADINGS, RESULT_FILE, artifactPaths, attemptDir, baselineErrors, commitPathErrors, headingErrors, ledgerArtifactRoot, outcomeForResult, parseTasks, readResult, requiredOutputs, reviewPaths, reviseOutputs, validateResult,
+  ANSWER_TAGS, BRAINSTORM_BATCH, BRIEF_HEADINGS, RESULT_FILE, artifactPaths, attemptDir, baselineErrors, branchHeads, branchTestCommit, commitPathErrors, isTestFileError, headingErrors, ledgerArtifactRoot, outcomeForResult, parseTasks, readResult, requiredOutputs, reviewPaths, reviseOutputs, validateResult,
 } from '../src/superagent/results.js';
 import { roundOutputPaths } from '../src/superagent/feedback.js';
 
@@ -129,7 +129,68 @@ test('readResult ignores a tmp-only publish and reports an unparseable file', as
   assert.equal(bad.state, 'unparseable');
   assert.equal(typeof bad.error, 'string');
   await fs.writeFile(path.join(dir, RESULT_FILE), '\uFEFF{"status":"done"}');
-  assert.deepEqual(await readResult(dir), { state: 'present', value: { status: 'done' } });
+  const bytes = Buffer.from('\uFEFF{"status":"done"}');
+  assert.deepEqual(await readResult(dir), { state: 'present', value: { status: 'done' }, hash: createHash('sha256').update(bytes).digest('hex') });
+});
+
+test('readResult returns the sha256 of the bytes it read', async () => {
+  const dir = await tempDir('sa-res-hash-');
+  const bytes = Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from('{"status":"done"}')]);
+  await fs.writeFile(path.join(dir, RESULT_FILE), bytes);
+  assert.equal((await readResult(dir)).hash, createHash('sha256').update(bytes).digest('hex'));
+  await fs.writeFile(path.join(dir, RESULT_FILE), '{"status":');
+  const bad = await readResult(dir);
+  assert.equal(bad.hash, createHash('sha256').update('{"status":').digest('hex'));
+});
+
+test('readResult gives hash null for a directory', async () => {
+  const dir = await tempDir('sa-res-hashdir-');
+  await fs.mkdir(path.join(dir, RESULT_FILE));
+  const r = await readResult(dir);
+  assert.equal(r.state, 'unparseable');
+  assert.equal(r.hash, null);
+});
+
+test('branchHeads reads each repo\'s tip', async () => {
+  const f = await fixture({ extraRepos: ['lib'] });
+  const libSha = await f.commitIn('lib', 'src/l.js');
+  const res = await branchHeads(f.job, { git: defaultGit });
+  assert.deepEqual(res, { ok: true, heads: { primary: f.specSha, lib: libSha } });
+});
+
+test('branchHeads fails for a repo without a worktree', async () => {
+  const f = await fixture();
+  const job = { ...f.job, repos: f.job.repos.map((r) => ({ ...r, worktree: null })) };
+  const res = await branchHeads(job, { git: defaultGit });
+  assert.equal(res.ok, false);
+  assert.equal(res.repo, 'primary');
+  assert.equal(typeof res.error, 'string');
+});
+
+test('branchTestCommit finds a test commit', async () => {
+  const f = await fixture({ commitSpec: false, created: NO_TESTS });
+  const sha = await f.commit('tests/a.test.mjs', 'x\n');
+  assert.deepEqual(await branchTestCommit(f.job, { git: defaultGit }), { ok: false, code: 'ERR_BRANCH_HAS_TESTS', repo: 'primary', commit: sha, file: 'tests/a.test.mjs' });
+});
+
+test('branchTestCommit is ok on a clean branch', async () => {
+  const f = await fixture({ commitSpec: false, created: NO_TESTS });
+  await f.commit('src/a.js', 'x\n');
+  assert.deepEqual(await branchTestCommit(f.job, { git: defaultGit }), { ok: true });
+});
+
+test('branchTestCommit refuses a repo with no baseSha', async () => {
+  const f = await fixture({ commitSpec: false, created: NO_TESTS });
+  const job = { ...f.job, repos: f.job.repos.map((r) => ({ ...r, baseSha: null })) };
+  const res = await branchTestCommit(job, { git: defaultGit });
+  assert.equal(res.ok, false);
+  assert.equal(res.code, 'ERR_BRANCH_CHECK_FAILED');
+  assert.equal(res.repo, 'primary');
+});
+
+test('isTestFileError matches only the test-file error', () => {
+  assert.equal(isTestFileError('commit includes test files: a.test.js'), true);
+  assert.equal(isTestFileError('commit includes superagent files: .superpowers/x'), false);
 });
 
 test('schema errors are reported', async () => {
