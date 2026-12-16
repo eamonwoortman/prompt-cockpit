@@ -38,7 +38,7 @@ const BAD_REQUEST = new Set([
 function statusFor(err) {
   if (err?.code === 'ERR_SUPERAGENT_UNAVAILABLE') return err.status;
   if (err?.code === 'ERR_UNKNOWN_JOB' || err?.code === 'ERR_UNKNOWN_ATTEMPT' || err?.code === 'ERR_UNKNOWN_SELECTION' || err?.code === 'ERR_ARTIFACT_MISSING' || err?.code === 'ERR_TRANSCRIPT_MISSING' || err?.code === 'ERR_UNKNOWN_TEMPLATE') return 404;
-  if (err?.code === 'ERR_INVALID_STATE' || err?.code === 'ERR_FOLDER_IN_USE' || err?.code === 'ERR_TRANSCRIPT_AMBIGUOUS' || err?.code === 'ERR_NAME_TAKEN' || err?.code === 'ERR_TEMPLATE_EXISTS' || err?.code === 'ERR_MERGE_CONFLICT' || err?.code === 'ERR_MERGE_FAILED' || err?.code === 'ERR_REQUEST_GONE') return 409;
+  if (err?.code === 'ERR_INVALID_STATE' || err?.code === 'ERR_FOLDER_IN_USE' || err?.code === 'ERR_TRANSCRIPT_AMBIGUOUS' || err?.code === 'ERR_NAME_TAKEN' || err?.code === 'ERR_TEMPLATE_EXISTS' || err?.code === 'ERR_MERGE_CONFLICT' || err?.code === 'ERR_MERGE_FAILED' || err?.code === 'ERR_REQUEST_GONE' || err?.code === 'ERR_BRANCH_HAS_TESTS' || err?.code === 'ERR_BRANCH_CHECK_FAILED') return 409;
   if (err?.code === 'ERR_ARTIFACT_GONE') return 410;
   if (BAD_REQUEST.has(err?.code)) return 400;
   return 500;
@@ -424,6 +424,7 @@ export function registerSuperagentRoutes(router, { host, registry, readArtifactI
     checkpoint: (supervisor, id, body) => supervisor.answerCheckpoint(id, { needsYouSeq: body.needsYouSeq, action: body.action, text: body.text }),
     stop: (supervisor, id) => supervisor.stopJob(id),
     rename: (supervisor, id, body) => supervisor.renameJob(id, body.title),
+    settings: (supervisor, id, body) => supervisor.setCommitTests(id, body.commitTests),
   };
   for (const [name, act] of Object.entries(actions)) {
     router.post(`/api/superagent/jobs/:id/${name}`, async (req, res, url, { id }) => {
@@ -433,6 +434,9 @@ export function registerSuperagentRoutes(router, { host, registry, readArtifactI
       }
       if (name === 'rename' && typeof body.title !== 'string') {
         return respondJson(res, 400, { error: 'title must be text', code: 'ERR_INVALID_REQUEST' });
+      }
+      if (name === 'settings' && !(Object.keys(body).length === 1 && typeof body.commitTests === 'boolean')) {
+        return respondJson(res, 400, { error: 'commitTests must be true or false', code: 'ERR_INVALID_REQUEST' });
       }
       if (name === 'accept' && body.branch !== undefined && typeof body.branch !== 'string') {
         return respondJson(res, 400, { error: 'branch must be text', code: 'ERR_INVALID_REQUEST' });

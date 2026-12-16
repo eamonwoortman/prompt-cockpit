@@ -456,10 +456,12 @@ export function homeJob(job, { isLive = () => false } = {}) {
   };
 }
 
+const COMMIT_TESTS_LOCKED = new Set(['provisioning', 'done', 'stopped', 'failed']);
+
 export function jobDetail(job, { isLive = () => false, usageFor = () => null, transcriptFor = () => null, artifactStates = null, liveTurn = null } = {}) {
   const summary = jobSummary(job);
   if (isCorrupt(job)) {
-    return { ...summary, idea: null, branch: null, repos: [], readyInputs: [], phases: [], tasks: null, attempts: [], artifacts: [], spend: spendView(job, []), router: routerView(job), needsYou: null, feedbackRounds: [], canGiveFeedback: false, yourTurn: null, lastUnchanged: null };
+    return { ...summary, idea: null, branch: null, commitTests: false, commitTestsEditable: false, repos: [], readyInputs: [], phases: [], tasks: null, attempts: [], artifacts: [], spend: spendView(job, []), router: routerView(job), needsYou: null, feedbackRounds: [], canGiveFeedback: false, yourTurn: null, lastUnchanged: null };
   }
   const limits = job.limits ?? {};
   const writers = artifactWriters(job);
@@ -472,6 +474,8 @@ export function jobDetail(job, { isLive = () => false, usageFor = () => null, tr
     idea: job.idea ?? null,
     branch: job.branch ?? null,
     finalBranch: job.finalBranch ?? null,
+    commitTests: job.commitTests === true,
+    commitTestsEditable: job.artifactRoot === 'ledger' && !COMMIT_TESTS_LOCKED.has(job.state),
     branchSuggestion: job.reason === 'ready-to-try' ? suggestBranch(job) : null,
     mergeOffer: job.state === 'needs-you' && job.reason === 'ready-to-try' ? mergeOffer(job) : null,
     merge: job.merge ? structuredClone(job.merge) : null,

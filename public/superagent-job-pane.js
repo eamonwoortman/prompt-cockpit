@@ -222,7 +222,7 @@ export function stageState(group, phaseChip) {
   return { label: outcome.label, className: `outcome-${outcome.kind}` };
 }
 
-export function createJobPane({ root, onOpenArtifact = () => {}, onInspect = () => {}, onRetrospective = () => {}, onRename = () => {}, stopButton = () => null }) {
+export function createJobPane({ root, onOpenArtifact = () => {}, onInspect = () => {}, onRetrospective = () => {}, onRename = () => {}, onSetCommitTests = async () => {}, stopButton = () => null }) {
   const expanded = new Set();
   // Stage groups start folded; one the operator opened stays open across polls.
   const openStages = new Set();
@@ -245,6 +245,23 @@ export function createJobPane({ root, onOpenArtifact = () => {}, onInspect = () 
     rename.title = 'Change the title of this job';
     rename.addEventListener('click', () => onRename(detail));
     head.append(el('span', `sa-badge status-${detail.status}`, statusLabel(detail)));
+    const commitTests = head.appendChild(el('label', 'sa-check'));
+    const commitTestsBox = commitTests.appendChild(el('input'));
+    commitTestsBox.type = 'checkbox';
+    commitTestsBox.checked = detail.commitTests === true;
+    commitTestsBox.disabled = detail.commitTestsEditable !== true;
+    commitTests.append(el('span', null, 'Commit tests'));
+    commitTests.title = 'Whether workers may commit test files; saved tests are never committed when off';
+    commitTestsBox.addEventListener('change', async () => {
+      const value = commitTestsBox.checked;
+      commitTestsBox.disabled = true;
+      try {
+        await onSetCommitTests(detail.jobId, value);
+      } catch {
+        commitTestsBox.checked = !value;
+      }
+      commitTestsBox.disabled = detail.commitTestsEditable !== true;
+    });
     if (detail.mode != null) head.append(modeBadge(detail.mode));
     if (!FINISHED.has(detail.status)) {
       const stop = stopButton();

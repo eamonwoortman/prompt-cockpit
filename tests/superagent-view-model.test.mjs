@@ -778,3 +778,17 @@ test('notifications include your-turn and checkpoint entries with action-aware c
   ]);
   assert.equal(entries[0].kind, 'superagent');
 });
+
+test('jobDetail carries commitTests and whether it can be changed', () => {
+  const ledger = (extra = [], over = {}) => deriveJob(stamp([...provisionedEvents({ pipeline: MILESTONE_2_PIPELINE, artifactRoot: 'ledger', commitTests: false, ...over }), ...extra]));
+  const running = jobDetail(ledger(), notLive);
+  assert.deepEqual([running.commitTests, running.commitTestsEditable], [false, true]);
+  const on = jobDetail(ledger([{ type: 'job-settings-changed', commitTests: true }]), notLive);
+  assert.deepEqual([on.commitTests, on.commitTestsEditable], [true, true]);
+  const legacy = jobDetail(m2([], { commitTests: false }), notLive);
+  assert.deepEqual([legacy.commitTests, legacy.commitTestsEditable], [false, false]);
+  const done = jobDetail(ledger([{ type: 'job-stopped' }]), notLive);
+  assert.deepEqual([done.state, done.commitTestsEditable], ['stopped', false]);
+  const provisioning = jobDetail(deriveJob(stamp([jobCreated({ artifactRoot: 'ledger' })])), notLive);
+  assert.deepEqual([provisioning.state, provisioning.commitTestsEditable], ['provisioning', false]);
+});

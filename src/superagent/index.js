@@ -59,7 +59,7 @@ import { MERGE_STUCK_WHYS, PUSH_TIMEOUT_MS, manualMergeSteps, mergeOffer, mergeR
 import { findTemplateFile, isTemplateId, loadTemplates, refuseLinks, serializeTemplate, templateIdFromName, validateTemplate } from './job-templates.js';
 import { writeTextAtomic } from '../json-store.js';
 import { hasTemplate } from './prompts.js';
-import { RESULT_FILE, artifactPaths, attemptDir, ledgerArtifactRoot, parseTasks, primaryRepo } from './results.js';
+import { RESULT_FILE, artifactPaths, attemptDir, branchTestCommit, ledgerArtifactRoot, parseTasks, primaryRepo } from './results.js';
 import { allowedActions, buildRouterRequest } from './router.js';
 import { findCompanion } from './companion.js';
 import { createRunner } from './runner.js';
@@ -1785,6 +1785,30 @@ export function createSuperagent({
     });
   }
 
+  const COMMIT_TESTS_LOCKED = new Set(['provisioning', 'done', 'stopped', 'failed']);
+
+  // Turning it off needs a branch with no test commit: every later result in
+  // every scope would fail on it, including a reviewer who cannot rewrite one.
+  function setCommitTests(jobId, value) {
+    return withJob(jobId, async () => {
+      if (typeof value !== 'boolean') throw fail('ERR_INVALID_REQUEST', 'superagent: commitTests must be true or false');
+      const job = await requireJob(jobId);
+      if (job.artifactRoot !== 'ledger') throw fail('ERR_INVALID_REQUEST', `superagent: job ${jobId} keeps its artifacts committed, so its Commit tests rule cannot change`);
+      if (COMMIT_TESTS_LOCKED.has(job.state)) throw fail('ERR_INVALID_STATE', `superagent: job ${jobId} is ${job.state}, so its Commit tests rule cannot change`);
+      if ((job.commitTests === true) === value) return job;
+      if (!value) {
+        const found = await branchTestCommit(job, { git });
+        if (found.code === 'ERR_BRANCH_HAS_TESTS') {
+          throw fail(found.code, `superagent: cannot turn Commit tests off: ${found.repo} commit ${found.commit.slice(0, 7)} touches test file ${found.file}`);
+        }
+        if (found.code === 'ERR_BRANCH_CHECK_FAILED') {
+          throw fail(found.code, `superagent: cannot turn Commit tests off: ${found.repo}: ${found.error}`);
+        }
+      }
+      return appendConfirmed(jobId, { type: 'job-settings-changed', commitTests: value }, (j) => j.commitTests === value);
+    });
+  }
+
   function stopJob(jobId) {
     stopRequested.add(jobId);
     routing.get(jobId)?.controller.abort();
@@ -1868,5 +1892,5 @@ export function createSuperagent({
     return listOrphanWorktrees({ git, repos, knownBranches });
   }
 
-  return { start, stop, dispose, ownsSession: runner.ownsSession, isLiveChat: runner.isLiveChat, liveOf: runner.liveOf, liveTurn, companionFor, companionForSession, decideLive, replyLive, tick, drain, createJob, listWorkflows, settings, setUserFolders, promptHistory, listJobTemplates, createJobTemplate, updateJobTemplate, deleteJobTemplate, accept, giveFeedback, answerQuestion, answerCheckpoint, handOver, retryJob, renameJob, stopJob, listJobs, getJob, orphanWorktrees, usageForJob, transcriptFor, artifactStates, jobDir: store.jobDir };
+  return { start, stop, dispose, ownsSession: runner.ownsSession, isLiveChat: runner.isLiveChat, liveOf: runner.liveOf, liveTurn, companionFor, companionForSession, decideLive, replyLive, tick, drain, createJob, listWorkflows, settings, setUserFolders, promptHistory, listJobTemplates, createJobTemplate, updateJobTemplate, deleteJobTemplate, accept, giveFeedback, answerQuestion, answerCheckpoint, handOver, retryJob, renameJob, setCommitTests, stopJob, listJobs, getJob, orphanWorktrees, usageForJob, transcriptFor, artifactStates, jobDir: store.jobDir };
 }

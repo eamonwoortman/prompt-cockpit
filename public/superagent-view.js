@@ -955,6 +955,9 @@ export function initSuperagentView() {
     onInspect: (attempt) => inspect(attempt),
     onRetrospective: (selector) => retrospective(selector),
     onRename: (job) => openRename(job),
+    onSetCommitTests: async (jobId, value) => {
+      if (!(await act('settings', middleError, { commitTests: value }))) throw new Error('not changed');
+    },
     stopButton: () => stopButton(middleError),
   });
 
