@@ -95,6 +95,8 @@ export function createAccounting({
   const finals = new Set();
   // Attempt keys whose snapshot keys are all done (or taken over by a newer writer).
   const snapshotted = new Set();
+  // Attempt keys being invalidated: no snapshot of them is queued meanwhile.
+  const invalidating = new Set();
   const misses = new Map();
   // attempt key -> { found, at }, shared by the queue and usageForJob.
   const lookups = new Map();
@@ -239,7 +241,7 @@ export function createAccounting({
       const wrote = await writeSection(signal, job.jobId, 'snapshots', (snapshots) => Object.assign(snapshots, results));
       if (!wrote) return;
     }
-    if (settled) snapshotted.add(key);
+    if (settled && !signal.aborted) snapshotted.add(key);
   }
 
   const handlers = { usage: runUsage, snapshot: runSnapshot };
@@ -296,32 +298,44 @@ export function createAccounting({
         if (!attempt.outcome || gatedOut(attempt)) continue;
         const key = attemptKey(job.jobId, attempt.attemptId);
         if (!finals.has(key)) push('usage', key, job, attempt);
-        if (!snapshotted.has(key) && !isLive(attempt.sessionId) && ownKeys(writers, attempt).length > 0) push('snapshot', key, job, attempt);
+        if (!snapshotted.has(key) && !invalidating.has(key) && !isLive(attempt.sessionId) && ownKeys(writers, attempt).length > 0) push('snapshot', key, job, attempt);
       }
     }
     pump();
   }
 
   // An attempt whose outcome changed after its snapshot (a result accepted
-  // later) snapshots again on the next enqueue. A pending or running snapshot
-  // of it is dropped first, so its old view of the job cannot mark it done.
+  // later) snapshots again on the next enqueue. Until its progress entries are
+  // gone no snapshot of it is queued, a pending one is dropped and a running
+  // one aborted (waited for up to itemBudgetMs; an aborted item never marks
+  // its attempt snapshotted), so no old view of the job can mark it done.
   async function invalidateSnapshot(jobId, attemptId) {
     const key = attemptKey(jobId, attemptId);
     const itemKey = `snapshot:${key}`;
-    const at = pending.findIndex((item) => item.itemKey === itemKey);
-    if (at >= 0) {
-      pending.splice(at, 1);
-      queued.delete(itemKey);
+    invalidating.add(key);
+    try {
+      const at = pending.findIndex((item) => item.itemKey === itemKey);
+      if (at >= 0) {
+        pending.splice(at, 1);
+        queued.delete(itemKey);
+      }
+      if (current?.itemKey === itemKey) {
+        const running = current;
+        running.controller.abort();
+        let timer;
+        const budget = new Promise((resolve) => {
+          timer = setTimeoutImpl(resolve, itemBudgetMs);
+        });
+        await Promise.race([running.settled, budget]);
+        clearTimeoutImpl(timer);
+      }
+      await writeSection(new AbortController().signal, jobId, 'snapshots', (snapshots) => {
+        for (const [k, entry] of Object.entries(snapshots)) if (entry?.attemptId === attemptId) delete snapshots[k];
+      });
+      snapshotted.delete(key);
+    } finally {
+      invalidating.delete(key);
     }
-    if (current?.itemKey === itemKey) {
-      const running = current;
-      running.controller.abort();
-      await running.settled;
-    }
-    snapshotted.delete(key);
-    await writeSection(new AbortController().signal, jobId, 'snapshots', (snapshots) => {
-      for (const [k, entry] of Object.entries(snapshots)) if (entry?.attemptId === attemptId) delete snapshots[k];
-    });
   }
 
   // Resolves once the queue has nothing left to run.

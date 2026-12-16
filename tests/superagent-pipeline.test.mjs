@@ -2299,7 +2299,7 @@ test('accept-result refuses a changed result.json, a moved branch and a changed 
     },
     branch: async ({ job }) => {
       git(job.repos[0].worktree, 'commit', '-q', '--allow-empty', '-m', 'moved');
-      return /primary/;
+      return /the job branch moved in primary \(was [0-9a-f]{7}, now [0-9a-f]{7}\)/;
     },
     output: async ({ job, attempt }) => {
       const rel = Object.keys(attempt.override.payload.outputs)[0];
