@@ -134,9 +134,9 @@ export function deriveJob(events) {
     const phase = job.pipeline[index].phase;
     job.checkpoint = rule ? { phase, visit: job.visits[phase] ?? 1, feedback: rule.feedback } : null;
   };
-  const applyEnd = (a, e, at, tokens) => {
+  const applyEnd = (a, e, endedAt, tokens) => {
     Object.assign(a, {
-      endedAt: at,
+      endedAt,
       outcome: e.outcome,
       reason: e.reason ?? null,
       signature: e.signature ?? null,

@@ -1140,8 +1140,7 @@ test('attempt-overridden applies the recorded payload to a per-task attempt', ()
     started('x2', 'implement', { task: 't1', purpose: 'implement', n: 2 }), rejected('x2'), stuckAt('implement', 't1'),
   ];
   const log = ledgerLog(...base);
-  const events = [...allowed(log), overrideEv(log)];
-  const job = deriveJob(stamp(events.map((e) => (e.type === 'attempt-overridden' ? { ...e, forNeedsYouSeq: log.length } : e))));
+  const job = deriveJob(stamp([...allowed(log), overrideEv(log)]));
   const byId = Object.fromEntries(job.attempts.map((a) => [a.attemptId, a]));
   assert.deepEqual([byId.x2.outcome, byId.x2.overridden, byId.x2.commits, byId.x2.outputs], ['done', true, ['c1'], { 'spec.md': 'h1' }]);
   assert.deepEqual([byId.x2.tokens, byId.x2.endedAt], [{ input: 5 }, 5000]);
@@ -1179,9 +1178,8 @@ test('attempt-overridden is ignored when the attempt only has override.error', (
   assert.deepEqual(unchanged(deriveJob(stamp([...allowed(log), overrideEv(log)]))), REJECTED_STATE);
 });
 
-test('attempt-overridden is ignored when the job is not stuck', () => {
-  const log = ledgerLog(started('x2', 'spec'), rejected('x2'));
-  const events = [...allowed(log), { type: 'attempt-overridden', attemptId: 'x2', forNeedsYouSeq: null }];
-  const job = deriveJob(stamp(events));
-  assert.deepEqual([job.attempts[0].outcome, job.attempts[0].overridden, job.state], ['failed', false, 'running']);
+test('attempt-overridden is ignored when the job is needs-you but not stuck', () => {
+  const log = ledgerLog(started('x2', 'spec'), rejected('x2'), { type: 'needs-you', reason: 'question', detail: { phase: 'spec', task: null } });
+  const job = deriveJob(stamp([...allowed(log), overrideEv(log)]));
+  assert.deepEqual([job.attempts[0].outcome, job.attempts[0].overridden, job.state, job.reason], ['failed', false, 'needs-you', 'question']);
 });

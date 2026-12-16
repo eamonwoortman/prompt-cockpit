@@ -1707,6 +1707,12 @@ test('testOverrideOffer is null without a payload, without override, off the las
   assert.equal(sequencer.testOverrideOffer(offerJob(invalid('a1'), { stuck: { phase: 'spec', task: null, why: 'merge-conflict' } })), null);
 });
 
+test('testOverrideOffer is null for a needs-you that is not stuck', () => {
+  const job = deriveJob([...provisionedEvents({ pipeline: MILESTONE_2_PIPELINE, artifactRoot: 'ledger' }), ...invalid('a1'), { type: 'needs-you', reason: 'question', detail: { phase: 'spec', task: null, why: 'attempt-cap' } }].map((e, i) => ({ seq: i + 1, at: 1, ...e })));
+  assert.equal(job.reason, 'question');
+  assert.equal(sequencer.testOverrideOffer(job), null);
+});
+
 test('testOverrideRefusal returns the override error of the last attempt', () => {
   const job = offerJob(invalid('a1', { override: { error: 'the worker published blocked; use Retry' } }));
   assert.equal(sequencer.testOverrideRefusal(job), 'the worker published blocked; use Retry');
