@@ -1,7 +1,7 @@
 // Superagent attempt results: where an attempt publishes result.json, how it
 // is read, and whether it counts.
 //
-// Spec: docs/superpowers/specs/2026-11-03-superagent-design.md, "Worker
+// Spec: the Superagent design spec, "Worker
 // contract"; plan builder decision 14 (summary truncated, not rejected;
 // verdict/findings ignored outside review phases; required outputs must be
 // committed by a listed commit and unchanged since). Plan 3 decisions 5, 12,

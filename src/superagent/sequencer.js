@@ -1,19 +1,17 @@
 // Superagent sequencer: pure decisions over a derived JobState. No I/O, no
 // timers, no clock - the caller passes `now` and live-session counts in.
 //
-// Spec: docs/superpowers/specs/2026-11-03-superagent-design.md, Decision 2 and
+// Spec: the Superagent design spec, Decision 2 and
 // section "Retry, stall and repetition limits". The stall deadline
 // (limits.stallMinutes) is NOT enforced here: it needs the live registry row,
 // so the runner owns it.
 //
-// Plan 3 (docs/superpowers/plans/2026-11-04-superagent-p3-pipeline.md,
-// Decisions 3-8 and 10): review and per-task phases run through reviewLoop(),
+// Plan 3 (Decisions 3-8 and 10): review and per-task phases run through reviewLoop(),
 // which is evaluated BEFORE any launch guard and caps only failed attempts, so
 // reviewer 1 -> fix 1 -> reviewer 2 is never stopped by a count of done
 // attempts. Author phases and `test` keep Plan 2's consuming-attempt cap.
 //
-// Plan 4 (docs/superpowers/plans/2026-11-05-superagent-p4-router.md,
-// Decisions 3, 11 and 12): with ctx.routing, a retry of a router-eligible
+// Plan 4 (Decisions 3, 11 and 12): with ctx.routing, a retry of a router-eligible
 // failure first returns a `route` action, then applies the recorded
 // router-decided for that attempt. Cap, repeated-error and back-off are
 // evaluated before it; concurrency after it.
@@ -105,8 +103,7 @@ export function failureSignature(reason, firstLine = '') {
   return `${reason}|${line}`;
 }
 
-// Plan 5 (docs/superpowers/plans/2026-11-06-superagent-p5-brainstorm.md,
-// Decisions 8-10): an answered question resumes the scope that asked it, and a
+// Plan 5 (Decisions 8-10): an answered question resumes the scope that asked it, and a
 // scope's answered questions are capped at limits.questionsPerScope.
 const answerRecord = (job, attemptId) => (job.answers ?? []).find((a) => a.forAttemptId === attemptId) ?? null;
 

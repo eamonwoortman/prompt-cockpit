@@ -1,7 +1,7 @@
 // Superagent workflow files: loading, validation, prompt lookup and the
 // model merge.
 //
-// Spec: docs/superpowers/specs/2026-11-17-superagent-p7-workflows-design.md,
+// Spec: the Plan 7 workflows design spec,
 // "Workflow files" and "Default models per role".
 import fs from 'node:fs/promises';
 import path from 'node:path';

@@ -1,7 +1,7 @@
 // Superagent configuration: built-in defaults, global/per-project merge and
 // pipeline contract validation.
 //
-// Spec: docs/superpowers/specs/2026-11-03-superagent-design.md, sections
+// Spec: the Superagent design spec, sections
 // "Configuration" and "Phase contracts and validation"; Decision 13 (Claude is
 // the only provider in v1); Decision 17 (superagent never writes a project's
 // settings files - this module only touches its own config.json).

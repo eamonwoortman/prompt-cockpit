@@ -1,7 +1,7 @@
 // Superagent job store: one append-only events.jsonl per job, a pure
 // deriveJob() over it, and a state.json mirror for humans and tooling.
 //
-// Spec: docs/superpowers/specs/2026-11-03-superagent-design.md, section
+// Spec: the Superagent design spec, section
 // "Restart and recovery": "`events.jsonl` is the source of truth; `state.json`
 // is a derived cache". state.json is written after every append and never
 // read back - load() always rebuilds from events.jsonl.

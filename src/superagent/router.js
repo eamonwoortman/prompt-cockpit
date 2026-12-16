@@ -1,6 +1,6 @@
 // Superagent router: request builder (whole-request limit and deterministic
 // truncation), output validation, and the isolated single-turn SDK call
-// (createRouter). Spec: docs/superpowers/specs/2026-11-03-superagent-design.md,
+// (createRouter). Spec: the Superagent design spec,
 // "The router"; isolation options and auth route: spike S4b.
 import fs from 'node:fs/promises';
 import os from 'node:os';

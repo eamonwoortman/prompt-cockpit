@@ -1,7 +1,7 @@
 // Superagent runner: launches one attempt at a time per job as a registry
 // session, watches it, and records exactly one attempt-ended for it.
 //
-// Spec: docs/superpowers/specs/2026-11-03-superagent-design.md.
+// Spec: the Superagent design spec.
 // - Worker contract (completion detection): an attempt is finished when its
 //   turn has ended (row idle, nothing queued, a `result` seen since the last
 //   prompt) and result.json is read. A missing or rejected result gets one
@@ -27,7 +27,7 @@
 //   (reconcile).
 // - Context drift (spike S2): PreCompact is an observation point only. The hook
 //   logs a `precompact` event and lets compaction continue.
-// - Live chats (docs/superpowers/specs/2026-11-27-superagent-job-modes-design.md,
+// - Live chats (job modes design spec,
 //   "Live attempts"): launched live (liveChat) or promoted by live-request.json
 //   on a liveOnRequest phase. No nudge, no stall, and an invalid result goes
 //   back into the chat; once the chat is gone only a valid result finishes it,

@@ -1,6 +1,6 @@
 // Superagent git worktrees: one worktree and one new branch per repo per job.
 //
-// Spec: docs/superpowers/specs/2026-11-03-superagent-design.md, Decisions 10-12
+// Spec: the Superagent design spec, Decisions 10-12
 // (isolated worktree per job, ignored local ledger, local settings copy only
 // when the repo ignores that file). Never delete automatically: nothing in this
 // module pushes, removes a worktree, deletes a branch or prunes, except

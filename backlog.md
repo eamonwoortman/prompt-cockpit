@@ -73,7 +73,7 @@ Ordered by user-facing value if fixed (2026-08-25) - active pain points and near
 - [2026-09-02] [M] Grok has no `/ask` system-prompt append. Claude sessions get `ASK_SYSTEM_PROMPT_APPEND` (session.js) anchoring the cross-session delegation protocol as legitimate before any relay ever arrives; grok-session.js has no equivalent. Unconfirmed whether Grok's ACP even exposes a comparable system-prompt-append mechanism - check that first, then use it if it exists (2026-09-02 architectural review).
 
 - [2026-09-04] [M] Auto-pilot follow-ups, deliberately out of scope at ship
-  time (see `docs/superpowers/specs/2026-09-01-auto-pilot-design.md`):
+  time:
   (a) per-pilot spend caps alongside the global one - the cap is global because
   one number is enough for a single operator, but two pilots with very
   different budgets have no way to express that;
@@ -150,14 +150,14 @@ Ordered by user-facing value if fixed (2026-08-25) - active pain points and near
 
 ## Superagent - planned for later plans
 
-Plan 6 (the Superagent view) shipped without each of these; every one is a control or behaviour with no backend yet. Later plan names are those of the rev 3 "Suggested sequencing" (see `docs/superpowers/specs/2026-11-17-superagent-p6-view-design.md`, "Non-goals").
+Plan 6 (the Superagent view) shipped without each of these; every one is a control or behaviour with no backend yet. Later plan names are those of the rev 3 "Suggested sequencing".
 
 - [2026-11-17] [M] Pause / Resume (job-level). No pause state or API in the supervisor. Later plan: usage-cap pause/resume, budgets and ledger (step 5).
 - [2026-11-17] [M] Spend so far (per job, per router) and a budget override on the New job form. No usage ledger or budget check yet (`budgetCheck` defaults to allow). Later plan: step 5.
 - [2026-11-19] Spend display shipped (superagent view UX plan); the budget override and budget checks remain open.
 - [2026-11-17] [M] Answering a budget question ("extend budget"). `answerQuestion` refuses `detail.kind: 'budget'`, and the view shows such a question with Stop only. Later plan: step 5.
 - [2026-11-30] Give feedback on a ready-to-try job (triage worker, `fix`/`subplan`/`separate` routes, `src/superagent/feedback.js`) shipped, replacing the 2026-11-17 entry.
-- [2026-11-30] Job modes (Automatic / Semi-Automatic / Guided), live attempts, **Hand over** and Guided checkpoints shipped (`docs/superpowers/specs/2026-11-27-superagent-job-modes-design.md`), replacing the 2026-11-17 manual-mode entry. Left open:
+- [2026-11-30] Job modes (Automatic / Semi-Automatic / Guided), live attempts, **Hand over** and Guided checkpoints shipped, replacing the 2026-11-17 manual-mode entry. Left open:
   - [L] A Hand over button inside the Cockpit chat tab (`public/app.js`). Hand over lives only in the Superagent tab (a spec non-goal).
   - [M] A live attempt's spend is unlimited apart from `budgetCheck` at launch: it has no `maxTurns`, no stall limit and no concurrency slot, and can run for hours.
   - [L] Changing a running job's mode. The mode is fixed at creation (a spec non-goal).
@@ -180,7 +180,7 @@ Plan 6 (the Superagent view) shipped without each of these; every one is a contr
 - [2026-11-18] [M] Detect the user's own sessions in an in-place folder. Only the note under the checkbox warns today.
 - [2026-11-18] [M] Git calls in the superagent have no timeout. A hung `git status` on a very large in-place repo holds the folder reservation and the create request indefinitely.
 - [2026-11-19] [L] Keep superagent artifacts out of the project's commit history: only the fix should land on the job branch. Today workers must commit every output (`prompts/superagent/contract.md:30-34`, checked by `src/superagent/results.js`), so diagnosis, tasks, reviews, reports and test reports land under `docs/superpowers/jobs/{slug}/` (`workflows/troubleshooting.json:6-10`). Needs a new artifact location outside git history, a different validation than "committed by a listed commit", contract and built-in workflow changes, and a rethink of the reserved-namespace rule. Later plan: its own design (the 2026-11-19 view UX spec only makes the view survive deleted artifacts).
-- [2026-11-19] [M] Cost and token double counting outside the superagent view. One API response is written to the transcript, and streamed, as several lines repeating the same `usage` (e.g. 170 usage lines, 83 distinct `message.id`). `src/usage.js`'s accumulator (live stats panel, `session-registry.js` `applyAssistantUsage`) and `src/global-stats.js` (Settings > Stats) sum every line, so they report about 2x; `attempt-ended.tokens` matched the double-counted sum (14,938,282 recorded vs 7,276,245 deduplicated), so `limits.brainstormTokens` fills about twice as fast. Fix: count each `message.id` once. Found 2026-11-19 (see `docs/superpowers/specs/2026-11-19-superagent-view-ux-design.md`).
+- [2026-11-19] [M] Cost and token double counting outside the superagent view. One API response is written to the transcript, and streamed, as several lines repeating the same `usage` (e.g. 170 usage lines, 83 distinct `message.id`). `src/usage.js`'s accumulator (live stats panel, `session-registry.js` `applyAssistantUsage`) and `src/global-stats.js` (Settings > Stats) sum every line, so they report about 2x; `attempt-ended.tokens` matched the double-counted sum (14,938,282 recorded vs 7,276,245 deduplicated), so `limits.brainstormTokens` fills about twice as fast. Fix: count each `message.id` once. Found 2026-11-19.
 - [2026-11-19] [L] Prune retrospective snapshot folders (`~/.prompt-cockpit/superagent/retros/`). The 2026-11-19 view UX spec creates one per Retrospective click and never removes them.
 - [2026-11-19] [L] A Retrospective whose `sendInput` fails after the session was created closes the session but leaves its snapshot folder under `~/.prompt-cockpit/superagent/retros/` (a failure before the session removes it). Covered by the pruning entry above.
 - [2026-11-19] [M] No paid run of the Retrospective session and no real-transcript run of Inspect for a finished attempt: both are unit-tested with fakes or hand-checked with route mocks only (`tests/README.md`, "Superagent view UX, spend, inspect and retrospective").
