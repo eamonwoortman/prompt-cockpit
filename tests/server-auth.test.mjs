@@ -192,6 +192,20 @@ test('GET / serves the launcher page', async () => {
   assert.match(body, /Prompt Cockpit/);
 });
 
+test('the page CSP lets Cockpit frame loopback ports (the visual companion proxy) and nothing else', async () => {
+  const res = await fetch(`${ORIGIN}/`);
+  const directives = new Map(
+    res.headers
+      .get('content-security-policy')
+      .split(';')
+      .map((d) => d.trim().split(/\s+/))
+      .map(([name, ...values]) => [name, values])
+  );
+  assert.deepEqual(directives.get('frame-src'), ["'self'", 'http://127.0.0.1:*', 'http://localhost:*']);
+  assert.deepEqual(directives.get('frame-ancestors'), ["'none'"]);
+  assert.deepEqual(directives.get('default-src'), ["'self'"]);
+});
+
 test('GET /stream-join.js and /permissions.js serve the shared src modules', async () => {
   const join = await fetch(`${ORIGIN}/stream-join.js`);
   assert.equal(join.status, 200);

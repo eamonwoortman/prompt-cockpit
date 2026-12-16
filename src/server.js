@@ -113,16 +113,19 @@ function isSpoofedRequest(req) {
 }
 
 // This app has no inline scripts/styles and loads nothing cross-origin, so
-// the CSP can be strict. Doesn't replace the Origin/Host check above - a
-// compliant browser honors these; isSpoofedRequest is what actually stops
-// a request from reaching a handler.
+// the CSP can be strict. The one exception is frame-src: the visual companion
+// is framed from its own loopback proxy (src/superagent/companion.js), whose
+// port is ephemeral and only known after the page has loaded, hence the
+// wildcard port. Doesn't replace the Origin/Host check above - a compliant
+// browser honors these; isSpoofedRequest is what actually stops a request
+// from reaching a handler.
 function applySecurityHeaders(res) {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('X-Frame-Options', 'DENY');
   res.setHeader('Referrer-Policy', 'no-referrer');
   res.setHeader(
     'Content-Security-Policy',
-    `default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self' ws://127.0.0.1:${PORT} ws://localhost:${PORT}; frame-ancestors 'none'`
+    `default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self' ws://127.0.0.1:${PORT} ws://localhost:${PORT}; frame-src 'self' http://127.0.0.1:* http://localhost:*; frame-ancestors 'none'`
   );
   res.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
   res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');

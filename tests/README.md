@@ -885,3 +885,11 @@ Second merge of main (2026-12-11): main's hooks are now the auto-mode safety rec
 - `superagent-transcripts.test.mjs`: the `anthropic.` fallback case now uses `claude-fable-5-2`, since main's pricing lists `anthropic.claude-opus-5-5` itself.
 
 Not checked in a browser: the launcher toggle with two Claude accounts (quota labels, switching account reloads the home list), the Git-push modal next to the live-worker stepper, live-question cancellation, and reconnect.
+
+## Visual companion iframe CSP (2026-12-11)
+
+The companion iframe in the Superagent tab showed "This content is blocked": Cockpit's page CSP had no `frame-src`, so frames fell back to `default-src 'self'` and the companion's proxy (another loopback port) was refused. `server.js`'s CSP now carries `frame-src 'self' http://127.0.0.1:* http://localhost:*` (a wildcard port, since each proxy's port is ephemeral and opens after the page has loaded).
+
+- `server-auth.test.mjs`: `GET /` answers a CSP whose `frame-src` is exactly those three sources, with `frame-ancestors 'none'` and `default-src 'self'` unchanged.
+
+Not checked in a browser yet: the companion rendering inside the tab after the fix. Pre-existing and unrelated: 9 tests fail on HEAD's `server.js` exactly as with this change (`npm test`: 2429 tests, 2417 pass, 9 fail, 3 skipped): `server-auth.test.mjs` "attach-token refuses a hand-driven session that is not pilot-owned", `watch-only.test.mjs` "attach-token admits a supervisor-owned session and reports watchOnly", `superagent-routes.test.mjs` "POST /api/superagent/jobs passes fields through and defaults the title", `superagent-history.test.mjs` "entry shape: folders, workflow, mode, commitTests, renamed title", `superagent-prompts.test.mjs` "hand over, live start and live invalid texts", `superagent-view-model.test.mjs` "notifications include your-turn and checkpoint entries with action-aware copy" and "your turn appears only once the live attempt has a session", `superagent.test.mjs` "promptHistory is empty without jobs", `superagent-job-pane.test.mjs` "the Your turn card names the phase and why, opens the session and hands over once".
