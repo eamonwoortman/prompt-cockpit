@@ -1,4 +1,4 @@
-import { attemptCap, gatedOut, retriedAway, taskStatus, testOverrideOffer, testOverrideRefusal } from './sequencer.js';
+import { COMMIT_TESTS_LOCKED, attemptCap, gatedOut, retriedAway, taskStatus, testOverrideOffer, testOverrideRefusal } from './sequencer.js';
 import { PHASE_ATTEMPT_KINDS, TASK_ATTEMPT_KINDS, artifactPaths, reviewPaths } from './results.js';
 import { suggestBranch } from './branch-name.js';
 import { MERGE_STUCK_WHYS, mergeOffer } from './merge.js';
@@ -457,8 +457,6 @@ export function homeJob(job, { isLive = () => false } = {}) {
     attempts: (job.attempts ?? []).filter((a) => !gatedOut(a)).map((a) => ({ attemptId: a.attemptId, phase: a.phase, task: a.task ?? null, state: homeAttemptState(a, isLive) })),
   };
 }
-
-const COMMIT_TESTS_LOCKED = new Set(['provisioning', 'done', 'stopped', 'failed']);
 
 export function jobDetail(job, { isLive = () => false, usageFor = () => null, transcriptFor = () => null, artifactStates = null, liveTurn = null } = {}) {
   const summary = jobSummary(job);

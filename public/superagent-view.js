@@ -1768,7 +1768,7 @@ export function initSuperagentView() {
       row.append(stopButton(rightError));
       box.append(row);
       if (override) box.append(el('div', 'sa-note', 'Turns Commit tests on for this job and accepts the worker\'s last result without running it again. Later steps still run.'));
-      else if (needsYou.testOverrideRefused) box.append(el('div', 'sa-muted', needsYou.testOverrideRefused));
+      else if (needsYou.testOverrideRefused) box.append(el('div', 'sa-muted', `Can't accept this result without a rerun: ${needsYou.testOverrideRefused}`));
     }
     return box;
   }

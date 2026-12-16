@@ -27,6 +27,7 @@ import { MERGE_STUCK_WHYS } from './merge.js';
 export const CONSUMING_OUTCOMES = new Set(['done', 'failed', 'question']);
 // createJob's gate (index.js).
 export const RUNNABLE_KINDS = new Set(['author', 'brainstorm', 'review', 'per-task', 'human']);
+export const COMMIT_TESTS_LOCKED = new Set(['provisioning', 'done', 'stopped', 'failed']);
 export const ROUTER_ACTIONS = ['retry', 'retry-alternate', 'retry-handoff', 'escalate'];
 export const ROUTED_REASONS = new Set(['no-result', 'invalid-result', 'turn-cap', 'stalled', 'failed', 'blocked']);
 

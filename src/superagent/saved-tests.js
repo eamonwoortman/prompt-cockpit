@@ -15,7 +15,7 @@ async function filesUnder(dir) {
 
 async function touchedOnBranch(job, repo, git) {
   if (!repo.worktree || !repo.baseSha) throw new Error(`repo ${repo.id} has no worktree or base commit`);
-  const res = await git(['log', '--name-only', '-z', '--format=', `${repo.baseSha}..refs/heads/${currentBranch(job)}`], { cwd: repo.worktree });
+  const res = await git(['log', '--name-only', '-z', '--diff-merges=first-parent', '--format=', `${repo.baseSha}..refs/heads/${currentBranch(job)}`], { cwd: repo.worktree });
   if (res.code !== 0) throw new Error(`could not list the commits of the job branch in ${repo.id}`);
   return new Set(res.stdout.split('\0').map((f) => f.replace(/^\n+/, '')).filter(Boolean));
 }

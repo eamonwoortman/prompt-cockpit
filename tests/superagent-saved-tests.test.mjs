@@ -71,3 +71,19 @@ test('empty without saved tests, and for legacy jobs', async () => {
   assert.deepEqual(res, { list: [] });
   assert.equal(calls.length, 0);
 });
+
+test('a test path that only a merge commit brought onto the branch is not listed', async () => {
+  const { dir, job, save, commit, git } = await setup();
+  git('checkout', '-q', '-b', 'side');
+  await commit('side.txt');
+  git('checkout', '-q', 'superagent/x');
+  await commit('main.txt');
+  git('merge', '--no-ff', '--no-commit', 'side');
+  await fs.mkdir(path.join(dir, 'tests'), { recursive: true });
+  await fs.writeFile(path.join(dir, 'tests', 'merged.test.mjs'), 'm');
+  git('add', 'tests/merged.test.mjs');
+  git('commit', '-q', '-m', 'merge side');
+  await save('A', 'tests/merged.test.mjs');
+  const res = await savedTests(job, { git: defaultGit });
+  assert.deepEqual(res.list, []);
+});

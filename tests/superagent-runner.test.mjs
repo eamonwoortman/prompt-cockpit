@@ -2286,3 +2286,21 @@ test('the nudged first rejection records nothing', async () => {
     await runner.drain();
   } finally { registry._reset(); }
 });
+
+test('a launch after a task that saved a test carries savedTests on the card', async () => {
+  registry._reset();
+  try {
+    const g = await gitSetup({ tasks: [taskCreated('T1', { verify: 'npm test' })], artifactRoot: 'ledger' });
+    const rel = `${ledgerArtifactRoot(g.jobId)}/tasks/T1-tests/primary/tests/x.test.mjs`;
+    await g.write({ [rel]: 'saved' });
+    const cards = [];
+    const factory = sessionFactory(registry);
+    const reg = { ...factory.registry, sendInput: async (id, text) => { cards.push(text); return factory.registry.sendInput(id, text); } };
+    const runner = createRunner({ registry: reg, store: g.store, now: () => T0, idImpl: ids(), logImpl: quiet });
+    await runner.launch(g.job, launchAction());
+    const card = JSON.parse(cards[0].match(/```json\n([\s\S]*?)\n```/)[1]);
+    assert.deepEqual(card.savedTests, [{ repo: 'primary', path: 'tests/x.test.mjs', from: rel }]);
+    await runner.stopAttempt(g.jobId);
+    await runner.drain();
+  } finally { registry._reset(); }
+});

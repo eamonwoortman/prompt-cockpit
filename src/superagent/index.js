@@ -64,7 +64,7 @@ import { RESULT_FILE, artifactPaths, attemptDir, branchHeads, branchTestCommit, 
 import { allowedActions, buildRouterRequest } from './router.js';
 import { findCompanion } from './companion.js';
 import { createRunner } from './runner.js';
-import { RUNNABLE_KINDS, attemptsFor, buildFixTask, gatedOut, nextAction, testOverrideOffer } from './sequencer.js';
+import { COMMIT_TESTS_LOCKED, RUNNABLE_KINDS, attemptsFor, buildFixTask, gatedOut, nextAction, testOverrideOffer } from './sequencer.js';
 import { legacyPipeline } from './store.js';
 import { planAttachments, writeAttachments } from './attachments.js';
 import { createTranscriptIndex } from './transcripts.js';
@@ -1786,7 +1786,6 @@ export function createSuperagent({
     });
   }
 
-  const COMMIT_TESTS_LOCKED = new Set(['provisioning', 'done', 'stopped', 'failed']);
 
   // Turning it off needs a branch with no test commit: every later result in
   // every scope would fail on it, including a reviewer who cannot rewrite one.
