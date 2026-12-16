@@ -38,7 +38,7 @@ const BAD_REQUEST = new Set([
 function statusFor(err) {
   if (err?.code === 'ERR_SUPERAGENT_UNAVAILABLE') return err.status;
   if (err?.code === 'ERR_UNKNOWN_JOB' || err?.code === 'ERR_UNKNOWN_ATTEMPT' || err?.code === 'ERR_UNKNOWN_SELECTION' || err?.code === 'ERR_ARTIFACT_MISSING' || err?.code === 'ERR_TRANSCRIPT_MISSING' || err?.code === 'ERR_UNKNOWN_TEMPLATE') return 404;
-  if (err?.code === 'ERR_INVALID_STATE' || err?.code === 'ERR_FOLDER_IN_USE' || err?.code === 'ERR_TRANSCRIPT_AMBIGUOUS' || err?.code === 'ERR_NAME_TAKEN' || err?.code === 'ERR_TEMPLATE_EXISTS' || err?.code === 'ERR_MERGE_CONFLICT' || err?.code === 'ERR_MERGE_FAILED' || err?.code === 'ERR_REQUEST_GONE' || err?.code === 'ERR_BRANCH_HAS_TESTS' || err?.code === 'ERR_BRANCH_CHECK_FAILED') return 409;
+  if (err?.code === 'ERR_INVALID_STATE' || err?.code === 'ERR_FOLDER_IN_USE' || err?.code === 'ERR_TRANSCRIPT_AMBIGUOUS' || err?.code === 'ERR_NAME_TAKEN' || err?.code === 'ERR_TEMPLATE_EXISTS' || err?.code === 'ERR_MERGE_CONFLICT' || err?.code === 'ERR_MERGE_FAILED' || err?.code === 'ERR_REQUEST_GONE' || err?.code === 'ERR_BRANCH_HAS_TESTS' || err?.code === 'ERR_BRANCH_CHECK_FAILED' || err?.code === 'ERR_RESULT_CHANGED') return 409;
   if (err?.code === 'ERR_ARTIFACT_GONE') return 410;
   if (BAD_REQUEST.has(err?.code)) return 400;
   return 500;
@@ -476,6 +476,19 @@ export function registerSuperagentRoutes(router, { host, registry, readArtifactI
     try {
       const { alreadyRequested } = await host.admit((supervisor) => supervisor.handOver(id, attemptId));
       return respondJson(res, 200, { alreadyRequested });
+    } catch (err) {
+      return respondError(res, err);
+    }
+  });
+
+  // Accepts a result rejected only for test files, as the runner judged it then.
+  router.post('/api/superagent/jobs/:id/attempts/:attemptId/accept-result', async (req, res, url, { id, attemptId }) => {
+    try {
+      const body = await readJsonBody(req);
+      if (!Number.isInteger(body?.needsYouSeq)) {
+        return respondJson(res, 400, { error: 'needsYouSeq is required: the stuck entry this was accepted from', code: 'ERR_INVALID_REQUEST' });
+      }
+      return respondJson(res, 200, jobSummary(await host.admit((supervisor) => supervisor.acceptRejectedResult(id, { needsYouSeq: body.needsYouSeq, attemptId }))));
     } catch (err) {
       return respondError(res, err);
     }

@@ -249,7 +249,7 @@ export function createAccounting({
     const settled = Promise.resolve()
       .then(() => handlers[item.kind](item, controller.signal))
       .then(() => OK, (err) => ({ err }));
-    current = { controller, settled };
+    current = { controller, settled, itemKey: item.itemKey };
     let timer;
     const budget = new Promise((resolve) => {
       timer = setTimeoutImpl(() => resolve(TIMED_OUT), itemBudgetMs);
@@ -300,6 +300,28 @@ export function createAccounting({
       }
     }
     pump();
+  }
+
+  // An attempt whose outcome changed after its snapshot (a result accepted
+  // later) snapshots again on the next enqueue. A pending or running snapshot
+  // of it is dropped first, so its old view of the job cannot mark it done.
+  async function invalidateSnapshot(jobId, attemptId) {
+    const key = attemptKey(jobId, attemptId);
+    const itemKey = `snapshot:${key}`;
+    const at = pending.findIndex((item) => item.itemKey === itemKey);
+    if (at >= 0) {
+      pending.splice(at, 1);
+      queued.delete(itemKey);
+    }
+    if (current?.itemKey === itemKey) {
+      const running = current;
+      running.controller.abort();
+      await running.settled;
+    }
+    snapshotted.delete(key);
+    await writeSection(new AbortController().signal, jobId, 'snapshots', (snapshots) => {
+      for (const [k, entry] of Object.entries(snapshots)) if (entry?.attemptId === attemptId) delete snapshots[k];
+    });
   }
 
   // Resolves once the queue has nothing left to run.
@@ -383,5 +405,5 @@ export function createAccounting({
     return transcripts.find(job, attempt);
   }
 
-  return { enqueue, idle, snapshotsSettled, start, stop, usageForJob, transcriptFor };
+  return { enqueue, idle, invalidateSnapshot, snapshotsSettled, start, stop, usageForJob, transcriptFor };
 }

@@ -530,3 +530,35 @@ test('snapshots round artifacts', async () => {
   assert.equal(h.snapshot('feedback:1:triage'), 'the brief');
   assert.deepEqual([h.progress()['feedback:1:triage'].attemptId, h.progress()['feedback:1:triage'].state], ['tri1', 'done']);
 });
+
+test('invalidateSnapshot makes an attempt snapshot again', async () => {
+  let calls = 0;
+  const snapshotImpl = async (...args) => {
+    calls += 1;
+    return snapshotArtifact(...args);
+  };
+  const h = await snapshotSetup({ snapshotImpl });
+  const failed = h.derive([started('s1', 'spec'), ended('s1', 'failed', 'invalid-result')]);
+  await h.write('spec', 'v1', failed);
+  const attempts = { s1: { state: 'final', unknown: 'missing', scannedAt: 1 } };
+  await fs.mkdir(path.dirname(h.usageFile()), { recursive: true });
+  await fs.writeFile(h.usageFile(), JSON.stringify({ format: 1, attempts }));
+  await h.run([failed]);
+  assert.equal(calls, 1);
+  assert.deepEqual([h.progress().spec.attemptId, h.progress().spec.state], ['s1', 'done']);
+  assert.equal(h.acc.snapshotsSettled(failed), true);
+
+  await h.acc.invalidateSnapshot('j1', 's1');
+  assert.equal(h.progress().spec, undefined, 'its progress entry is dropped');
+  assert.deepEqual(h.doc().attempts, attempts, 'usage entries untouched');
+
+  const accepted = h.derive([started('s1', 'spec'), ended('s1')]);
+  await h.write('spec', 'v2', accepted);
+  h.acc.enqueue([accepted]);
+  assert.equal(h.acc.snapshotsSettled(accepted), false, 'waits for the second snapshot');
+  await h.acc.idle();
+  assert.equal(calls, 2);
+  assert.equal(h.snapshot('spec'), 'v2');
+  assert.equal(h.acc.snapshotsSettled(accepted), true);
+  assert.deepEqual(h.doc().attempts, attempts);
+});

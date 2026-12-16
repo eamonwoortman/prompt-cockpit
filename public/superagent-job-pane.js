@@ -419,6 +419,7 @@ export function createJobPane({ root, onOpenArtifact = () => {}, onInspect = () 
     const line = item.appendChild(el('div', 'sa-attempt-line'));
     const outcome = outcomeOf(a);
     line.append(el('span', `sa-badge outcome-${outcome.kind}`, outcome.label));
+    if (a.overridden) line.append(el('span', 'sa-badge', 'accepted by you'));
     // A gated attempt never launched and takes no attempt number.
     if (!a.pausedBeforeLaunch) line.append(el('span', 'sa-attempt-n', `#${a.n}/${a.cap ?? '?'}`));
     line.append(el('span', 'sa-attempt-role', a.role ?? 'worker'));

@@ -792,3 +792,30 @@ test('jobDetail carries commitTests and whether it can be changed', () => {
   const provisioning = jobDetail(deriveJob(stamp([jobCreated({ artifactRoot: 'ledger' })])), notLive);
   assert.deepEqual([provisioning.state, provisioning.commitTestsEditable], ['provisioning', false]);
 });
+
+test('needsYou carries the test-file override offer or its refusal, and an overridden attempt is marked', () => {
+  const payload = { summary: 'Did it.', artifacts: [], commits: [], outputs: {}, question: null, verdict: null, findings: null, verified: null, questions: null, answers: null, escalated: null, outcome: 'done', reason: null, signature: null };
+  const rejected = (override) => ({ type: 'attempt-ended', attemptId: 'a1', outcome: 'failed', reason: 'invalid-result', detail: 'commit includes test files: tests/a.test.mjs', override });
+  const stuckAt = { phase: 'spec', task: null, why: 'attempt-cap' };
+  const ledger = { artifactRoot: 'ledger', commitTests: false };
+  const offered = m2([start('a1', 'spec'), rejected({ payload, resultHash: 'h', heads: { primary: 'tip' } }), needsYou('stuck', stuckAt)], ledger);
+  const view = jobDetail(offered, notLive);
+  assert.deepEqual(view.needsYou.testOverride, { attemptId: 'a1', error: 'commit includes test files: tests/a.test.mjs' });
+  assert.equal(view.needsYou.testOverrideRefused, null);
+  assert.equal(view.attempts[0].overridden, false);
+
+  const refused = jobDetail(m2([start('a1', 'spec'), rejected({ error: 'the worker published blocked; use Retry' }), needsYou('stuck', stuckAt)], ledger), notLive);
+  assert.equal(refused.needsYou.testOverride, null);
+  assert.equal(refused.needsYou.testOverrideRefused, 'the worker published blocked; use Retry');
+
+  const plain = jobDetail(m2([start('a1', 'spec'), { type: 'attempt-ended', attemptId: 'a1', outcome: 'failed', reason: 'failed' }, needsYou('stuck', stuckAt)], ledger), notLive);
+  assert.deepEqual([plain.needsYou.testOverride, plain.needsYou.testOverrideRefused], [null, null]);
+
+  const accepted = m2([
+    start('a1', 'spec'), rejected({ payload, resultHash: 'h', heads: { primary: 'tip' } }), needsYou('stuck', stuckAt),
+    { type: 'job-settings-changed', commitTests: true }, { type: 'attempt-overridden', attemptId: 'a1', forNeedsYouSeq: offered.needsYouSeq },
+  ], ledger);
+  const after = jobDetail(accepted, notLive);
+  assert.equal(after.needsYou, null);
+  assert.deepEqual([after.attempts[0].outcome, after.attempts[0].overridden], ['done', true]);
+});

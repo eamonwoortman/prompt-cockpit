@@ -1,6 +1,7 @@
 // Superagent supervisor: createSuperagent owns one heartbeat that reviews and
 // advances every running job, plus job creation, accept, giveFeedback,
-// answerQuestion, answerCheckpoint, handOver, retryJob, renameJob and stop.
+// answerQuestion, answerCheckpoint, handOver, retryJob, acceptRejectedResult,
+// renameJob, setCommitTests and stop.
 //
 // Modelled on createAutopilot (src/autopilot.js): everything injected, one
 // timer, a tick that never overlaps itself, an idempotent start/stop and a
@@ -9,7 +10,7 @@
 // src/server.js.
 //
 // Per-job serialisation: tick's job step, createJob's provisioning, stopJob,
-// accept, giveFeedback, answerQuestion, answerCheckpoint, handOver, retryJob and renameJob all run on one promise chain per job (withJob),
+// accept, giveFeedback, answerQuestion, answerCheckpoint, handOver, retryJob, acceptRejectedResult, renameJob and setCommitTests all run on one promise chain per job (withJob),
 // so a stop can never interleave with a launch. stopJob marks the job in
 // stopRequested synchronously, before it queues, so a tick step already
 // waiting on a budget check sees the stop on its recheck and launches nothing.
@@ -59,11 +60,11 @@ import { MERGE_STUCK_WHYS, PUSH_TIMEOUT_MS, manualMergeSteps, mergeOffer, mergeR
 import { findTemplateFile, isTemplateId, loadTemplates, refuseLinks, serializeTemplate, templateIdFromName, validateTemplate } from './job-templates.js';
 import { writeTextAtomic } from '../json-store.js';
 import { hasTemplate } from './prompts.js';
-import { RESULT_FILE, artifactPaths, attemptDir, branchTestCommit, ledgerArtifactRoot, parseTasks, primaryRepo } from './results.js';
+import { RESULT_FILE, artifactPaths, attemptDir, branchHeads, branchTestCommit, ledgerArtifactRoot, parseTasks, primaryRepo, readResult } from './results.js';
 import { allowedActions, buildRouterRequest } from './router.js';
 import { findCompanion } from './companion.js';
 import { createRunner } from './runner.js';
-import { RUNNABLE_KINDS, attemptsFor, buildFixTask, gatedOut, nextAction } from './sequencer.js';
+import { RUNNABLE_KINDS, attemptsFor, buildFixTask, gatedOut, nextAction, testOverrideOffer } from './sequencer.js';
 import { legacyPipeline } from './store.js';
 import { planAttachments, writeAttachments } from './attachments.js';
 import { createTranscriptIndex } from './transcripts.js';
@@ -1809,6 +1810,63 @@ export function createSuperagent({
     });
   }
 
+  // What changed since the runner judged the rejected result, or null: the
+  // result.json bytes, a repo's branch tip, or a required output's bytes.
+  async function overrideChange(job, attempt) {
+    const { resultHash, heads, payload } = attempt.override;
+    let read;
+    try {
+      read = attempt.dir ? await readResult(attempt.dir) : { state: 'missing' };
+    } catch (err) {
+      return `could not read ${RESULT_FILE}: ${messageOf(err)}`;
+    }
+    if (read.state === 'missing') return `${RESULT_FILE} is gone`;
+    if (read.hash !== resultHash) return `${RESULT_FILE} changed since it was rejected`;
+    const tips = await branchHeads(job, { git });
+    if (!tips.ok) return tips.error;
+    for (const repo of job.repos) {
+      const was = heads?.[repo.id];
+      if (tips.heads[repo.id] !== was) return `the job branch moved in ${repo.id} (was ${was ? was.slice(0, 7) : 'unrecorded'}, now ${tips.heads[repo.id].slice(0, 7)})`;
+    }
+    const primary = primaryRepo(job);
+    for (const [rel, hash] of Object.entries(payload.outputs ?? {})) {
+      let bytes;
+      try {
+        bytes = await readFile(path.join(primary.worktree, ...rel.split('/')));
+      } catch {
+        return `output ${rel} is missing`;
+      }
+      if (createHash('sha256').update(bytes).digest('hex') !== hash) return `output ${rel} changed since it was rejected`;
+    }
+    return null;
+  }
+
+  // A result rejected only for committed test files is accepted as the runner
+  // judged it under commitTests: true, once nothing that verdict read has
+  // changed. Nothing is launched and the router is not asked.
+  function acceptRejectedResult(jobId, { needsYouSeq, attemptId } = {}) {
+    return withJob(jobId, async () => {
+      const job = await requireJob(jobId);
+      requireSeen(job, needsYouSeq, { required: true });
+      const offer = testOverrideOffer(job);
+      if (!offer || offer.attemptId !== attemptId) {
+        throw fail('ERR_INVALID_STATE', `superagent: job ${jobId} has no result of attempt ${attemptId} rejected only for test files`);
+      }
+      const gate = await inPlaceGate(job);
+      if (!gate.ok) throw fail('ERR_FOLDER_CHANGED', `superagent: ${gate.folder}: ${gate.text}`);
+      const changed = await overrideChange(job, job.attempts.find((a) => a.attemptId === attemptId));
+      if (changed) throw fail('ERR_RESULT_CHANGED', `superagent: the result of attempt ${attemptId} cannot be accepted: ${changed}`);
+      if (job.commitTests !== true) {
+        await appendConfirmed(jobId, { type: 'job-settings-changed', commitTests: true }, (j) => j.commitTests === true);
+      }
+      const overridden = (j) => j.attempts.some((a) => a.attemptId === attemptId && a.overridden);
+      const accepted = await appendConfirmed(jobId, { type: 'attempt-overridden', attemptId, forNeedsYouSeq: job.needsYouSeq }, overridden);
+      await accounting.invalidateSnapshot(jobId, attemptId).catch((err) => log(`could not reset the artifact snapshots of attempt ${attemptId} of job ${jobId}`, err));
+      accounting.enqueue([accepted]);
+      return accepted;
+    });
+  }
+
   function stopJob(jobId) {
     stopRequested.add(jobId);
     routing.get(jobId)?.controller.abort();
@@ -1892,5 +1950,5 @@ export function createSuperagent({
     return listOrphanWorktrees({ git, repos, knownBranches });
   }
 
-  return { start, stop, dispose, ownsSession: runner.ownsSession, isLiveChat: runner.isLiveChat, liveOf: runner.liveOf, liveTurn, companionFor, companionForSession, decideLive, replyLive, tick, drain, createJob, listWorkflows, settings, setUserFolders, promptHistory, listJobTemplates, createJobTemplate, updateJobTemplate, deleteJobTemplate, accept, giveFeedback, answerQuestion, answerCheckpoint, handOver, retryJob, renameJob, setCommitTests, stopJob, listJobs, getJob, orphanWorktrees, usageForJob, transcriptFor, artifactStates, jobDir: store.jobDir };
+  return { start, stop, dispose, ownsSession: runner.ownsSession, isLiveChat: runner.isLiveChat, liveOf: runner.liveOf, liveTurn, companionFor, companionForSession, decideLive, replyLive, tick, drain, createJob, listWorkflows, settings, setUserFolders, promptHistory, listJobTemplates, createJobTemplate, updateJobTemplate, deleteJobTemplate, accept, giveFeedback, answerQuestion, answerCheckpoint, handOver, retryJob, acceptRejectedResult, renameJob, setCommitTests, stopJob, listJobs, getJob, orphanWorktrees, usageForJob, transcriptFor, artifactStates, jobDir: store.jobDir };
 }

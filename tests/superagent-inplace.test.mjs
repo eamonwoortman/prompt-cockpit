@@ -939,3 +939,29 @@ test('accept renames by name, not the current branch', async () => {
     await h.sa.stop();
   } finally { registry._reset(); }
 });
+
+test('accept-result refuses a changed in-place folder', async () => {
+  try {
+    const h = await harness();
+    const own = currentBranch(h.repo);
+    const job = await create(h, { inPlace: [h.repo] });
+    const payload = { summary: 'Did it.', artifacts: [], commits: [], outputs: {}, question: null, verdict: null, findings: null, verified: null, questions: null, answers: null, escalated: null, outcome: 'done', reason: null, signature: null };
+    await h.store.append(job.jobId, { type: 'attempt-started', attemptId: 'a1', phase: 'spec', task: null, role: 'spec-writer', model: 'm', n: 1, purpose: 'author', dir: null });
+    await h.store.append(job.jobId, {
+      type: 'attempt-ended', attemptId: 'a1', outcome: 'failed', reason: 'invalid-result', detail: 'commit includes test files: tests/a.test.mjs',
+      override: { payload, resultHash: 'f'.repeat(64), heads: { primary: gitIn(h.repo, 'rev-parse', 'HEAD') } },
+    });
+    await h.store.append(job.jobId, { type: 'needs-you', reason: 'stuck', detail: { phase: 'spec', task: null, why: 'attempt-cap' } });
+    const stuck = h.store.get(job.jobId);
+    gitIn(h.repo, 'switch', '-q', own);
+    const count = h.events(job.jobId).length;
+    await assert.rejects(h.sa.acceptRejectedResult(job.jobId, { needsYouSeq: stuck.needsYouSeq, attemptId: 'a1' }), (err) => {
+      assert.equal(err.code, 'ERR_FOLDER_CHANGED');
+      assert.match(err.message, new RegExp(`this folder is on ${own}`));
+      return true;
+    });
+    assert.equal(h.events(job.jobId).length, count, 'nothing appended');
+    assert.equal(h.store.get(job.jobId).commitTests, false);
+    await h.sa.stop();
+  } finally { registry._reset(); }
+});

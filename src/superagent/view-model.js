@@ -1,4 +1,4 @@
-import { attemptCap, gatedOut, retriedAway, taskStatus } from './sequencer.js';
+import { attemptCap, gatedOut, retriedAway, taskStatus, testOverrideOffer, testOverrideRefusal } from './sequencer.js';
 import { PHASE_ATTEMPT_KINDS, TASK_ATTEMPT_KINDS, artifactPaths, reviewPaths } from './results.js';
 import { suggestBranch } from './branch-name.js';
 import { MERGE_STUCK_WHYS, mergeOffer } from './merge.js';
@@ -324,6 +324,8 @@ function needsYouView(job) {
     answerable: job.reason === 'question' && d?.kind !== 'budget',
     retryable: job.reason === 'stuck',
     acceptable: job.reason === 'stuck' && MERGE_STUCK_WHYS.has(d?.why),
+    testOverride: testOverrideOffer(job),
+    testOverrideRefused: testOverrideRefusal(job),
     ...(checkpoint ? { checkpoint: { phase: d?.phase ?? null, stage: checkpointStage(job), visit: d?.visit ?? null, feedback: d?.feedback !== false, artifacts: d?.artifacts ?? [] }, actions: { continue: true, feedback: d?.feedback !== false } } : {}),
   };
 }
@@ -498,6 +500,7 @@ export function jobDetail(job, { isLive = () => false, usageFor = () => null, tr
       outcome: a.outcome ?? null,
       pausedBeforeLaunch: gatedOut(a),
       retried: retriedAway(a),
+      overridden: a.overridden === true,
       liveChat: a.liveChat === true,
       live: a.outcome == null && a.sessionId != null && isLive(a.sessionId) === true,
       sessionId: a.sessionId ?? null,
