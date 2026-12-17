@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { acpUpdateToMessages, turnResultMessage, pickPermissionOption, grokPermissionAction, joinStreamText, coalesceAssistantMessages, createFenceTracker } from '../src/grok-messages.js';
+import { acpUpdateToMessages, turnResultMessage, pickPermissionOption, grokPermissionAction, usageFromUpdate, joinStreamText, coalesceAssistantMessages, createFenceTracker } from '../src/grok-messages.js';
 
 test('agent_message_chunk becomes an assistant text message', () => {
   const msgs = acpUpdateToMessages({
@@ -77,12 +77,13 @@ test('pickPermissionOption does not fall back to a permissive first option', () 
   assert.equal(pickPermissionOption(options, false), null);
 });
 
-test('grokPermissionAction: acceptEdits only auto-allows edit; plan denies writes', () => {
+test('grokPermissionAction: acceptEdits only auto-allows edit; plan denies writes; dontAsk auto-allows', () => {
   assert.equal(grokPermissionAction('acceptEdits', { kind: 'edit' }), 'allow');
   assert.equal(grokPermissionAction('acceptEdits', { kind: 'execute' }), 'ask');
   assert.equal(grokPermissionAction('plan', { kind: 'read' }), 'allow');
   assert.equal(grokPermissionAction('plan', { kind: 'edit' }), 'deny');
   assert.equal(grokPermissionAction('bypassPermissions', { kind: 'execute' }), 'allow');
+  assert.equal(grokPermissionAction('dontAsk', { kind: 'execute' }), 'allow');
   assert.equal(grokPermissionAction('default', { kind: 'edit' }), 'ask');
 });
 
@@ -241,4 +242,33 @@ test('usage and usage_update do not become cost-bearing messages', () => {
   const usage = { input_tokens: 10, output_tokens: 4 };
   assert.deepEqual(acpUpdateToMessages({ sessionUpdate: 'usage', usage }, 's'), []);
   assert.deepEqual(acpUpdateToMessages({ sessionUpdate: 'usage_update', usage }, 's'), []);
+});
+
+test('usageFromUpdate coerces string numbers and rejects NaN without poisoning totals', () => {
+  assert.deepEqual(usageFromUpdate({
+    usage: {
+      inputTokens: '100',
+      outputTokens: '25',
+      cachedReadTokens: 'bad',
+      cacheCreationTokens: '10',
+      costUsdTicks: '5000',
+    },
+  }), {
+    input_tokens: 100,
+    output_tokens: 25,
+    cache_read_input_tokens: 0,
+    cache_creation_input_tokens: 10,
+    cost_usd_ticks: 5000,
+    cost_usd: undefined,
+  });
+
+  assert.equal(usageFromUpdate({ usage: { inputTokens: 'NaN', outputTokens: Infinity } }), null);
+  assert.deepEqual(usageFromUpdate({ usage: { inputTokens: 'NaN', outputTokens: 7 } }), {
+    input_tokens: 0,
+    output_tokens: 7,
+    cache_read_input_tokens: 0,
+    cache_creation_input_tokens: 0,
+    cost_usd_ticks: undefined,
+    cost_usd: undefined,
+  });
 });

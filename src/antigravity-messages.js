@@ -91,16 +91,27 @@ export function contextUsageFromAgyUpdate(update) {
   };
 }
 
+function finiteOrZero(raw) {
+  if (raw == null) return 0;
+  const n = Number(raw);
+  return Number.isFinite(n) ? n : 0;
+}
+
 export function usageFromAgyResult(result) {
   const u = result?.usage;
   if (!u || typeof u !== 'object') return null;
-  const input = Number(u.inputTokens ?? u.input_tokens ?? 0);
-  const output = Number(u.outputTokens ?? u.output_tokens ?? 0);
-  const cacheRead = Number(u.cachedReadTokens ?? u.cache_read_input_tokens ?? 0);
-  const cacheWrite = Number(u.cachedWriteTokens ?? u.cache_creation_input_tokens ?? 0);
-  const thought = Number(u.thoughtTokens ?? u.reasoning_output_tokens ?? 0);
-  const total = Number(u.totalTokens ?? u.total_tokens ?? (input + output + cacheRead + cacheWrite));
-  if (!Number.isFinite(input) && !Number.isFinite(output)) return null;
+  const rawInput = u.inputTokens ?? u.input_tokens;
+  const rawOutput = u.outputTokens ?? u.output_tokens;
+  if (rawInput == null && rawOutput == null) return null;
+  const input = rawInput == null ? 0 : Number(rawInput);
+  const output = rawOutput == null ? 0 : Number(rawOutput);
+  if (!Number.isFinite(input) || !Number.isFinite(output)) return null;
+  const cacheRead = finiteOrZero(u.cachedReadTokens ?? u.cache_read_input_tokens);
+  const cacheWrite = finiteOrZero(u.cachedWriteTokens ?? u.cache_creation_input_tokens);
+  const thought = finiteOrZero(u.thoughtTokens ?? u.reasoning_output_tokens);
+  const rawTotal = u.totalTokens ?? u.total_tokens;
+  const parsedTotal = rawTotal == null ? NaN : Number(rawTotal);
+  const total = Number.isFinite(parsedTotal) ? parsedTotal : (input + output + cacheRead + cacheWrite);
   return {
     input_tokens: input,
     output_tokens: output,

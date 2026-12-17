@@ -7,7 +7,7 @@ import { grokSessionsRoot } from './grok-launcher.js';
 import { acpUpdateToMessages, coalesceAssistantMessages, usageFromUpdate } from './grok-messages.js';
 import { isSafeSessionId } from './safe-id.js';
 
-const MAX_LINES = 5000;
+const MAX_LINES = 50_000;
 
 function entryTimestampMs(entry) {
   const meta = entry?.params?._meta?.agentTimestampMs ?? entry?.params?.update?._meta?.agentTimestampMs;
@@ -84,23 +84,28 @@ export async function fetchGrokSessionHistory(sessionId, cwd, sessionsDir = grok
   const updatesPath = path.join(sessionDir, 'updates.jsonl');
   if (!existsSync(updatesPath)) return [];
 
+  const fallbackModel = modelFromSummary(path.join(sessionDir, 'summary.json'));
   const messages = [];
   const rl = createInterface({ input: createReadStream(updatesPath, { encoding: 'utf8' }) });
   let lines = 0;
-  for await (const line of rl) {
-    lines += 1;
-    if (lines > MAX_LINES) break;
-    let entry;
-    try {
-      entry = JSON.parse(line);
-    } catch {
-      continue;
+  try {
+    for await (const line of rl) {
+      lines += 1;
+      if (lines > MAX_LINES) break;
+      let entry;
+      try {
+        entry = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      const update = entry.params && entry.params.update;
+      if (!update) continue;
+      const model = modelFromTurn(update, entry.params?._meta?.modelId || fallbackModel);
+      messages.push(...acpUpdateToMessages(update, sessionId, { model }));
     }
-    const update = entry.params && entry.params.update;
-    if (!update) continue;
-    messages.push(...acpUpdateToMessages(update, sessionId));
+  } finally {
+    rl.close();
   }
-  rl.close();
   return coalesceAssistantMessages(messages);
 }
 

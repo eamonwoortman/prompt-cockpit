@@ -104,3 +104,37 @@ test('findSessionDir rejects a session id that is not a single path segment', as
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test('fetchGrokSessionHistory passes model metadata and reads beyond 5000 lines', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'grok-hist-long-'));
+  const cwd = 'D:\\proj';
+  const id = 'sess-long';
+  const dir = path.join(root, encodeURIComponent(cwd), id);
+  await mkdir(dir, { recursive: true });
+  await writeFile(path.join(dir, 'summary.json'), JSON.stringify({ info: { id, cwd }, current_model_id: 'grok-4.6' }));
+
+  const lines = [];
+  for (let i = 0; i < 6000; i += 1) {
+    lines.push(JSON.stringify({ params: { update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'a' } } } }));
+  }
+  lines.push(JSON.stringify({
+    params: {
+      update: {
+        sessionUpdate: 'turn_completed',
+        usage: { inputTokens: 12, outputTokens: 3, modelUsage: { 'grok-4.6-build': { inputTokens: 12 } } },
+      },
+    },
+  }));
+  await writeFile(path.join(dir, 'updates.jsonl'), lines.join('\n') + '\n');
+
+  try {
+    const messages = await fetchGrokSessionHistory(id, cwd, root);
+    assert.equal(messages.length, 2);
+    assert.equal(messages[0].message.model, 'grok-4.6');
+    assert.equal(messages[0].message.content[0].text.length, 6000);
+    assert.equal(messages[1].message.model, 'grok-4.6-build');
+    assert.equal(messages[1].message.usage.input_tokens, 12);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});

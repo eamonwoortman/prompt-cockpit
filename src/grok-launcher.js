@@ -1,11 +1,11 @@
 // Resume-list discovery from ~/.grok/sessions/<encoded-cwd>/<session-id>/.
 // Same job as session-launcher.js, different on-disk layout.
-import { existsSync, readFileSync, statSync } from 'node:fs';
-import { readdir } from 'node:fs/promises';
+import { open, readFile, readdir, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import path from 'node:path';
 
 const MAX_LISTED = 30;
+const FIRST_LABEL_BYTES = 16000;
 
 export function grokSessionsRoot() {
   return path.join(process.env.GROK_HOME || path.join(homedir(), '.grok'), 'sessions');
@@ -35,10 +35,9 @@ export async function listAllGrokSessionFiles(sessionsDir = grokSessionsRoot()) 
       if (!entry.isDirectory()) continue;
       const sessionDir = path.join(groupDir, entry.name);
       const filePath = path.join(sessionDir, 'updates.jsonl');
-      if (!existsSync(filePath)) continue;
       let mtimeMs;
       try {
-        mtimeMs = statSync(filePath).mtimeMs;
+        mtimeMs = (await stat(filePath)).mtimeMs;
       } catch {
         continue;
       }
@@ -75,10 +74,9 @@ export async function listGrokSessions(sessionsDir = grokSessionsRoot()) {
       if (!entry.isDirectory()) continue;
       const sessionDir = path.join(groupDir, entry.name);
       const summaryPath = path.join(sessionDir, 'summary.json');
-      if (!existsSync(summaryPath)) continue;
       let mtimeMs;
       try {
-        mtimeMs = statSync(summaryPath).mtimeMs;
+        mtimeMs = (await stat(summaryPath)).mtimeMs;
       } catch {
         continue;
       }
@@ -87,17 +85,17 @@ export async function listGrokSessions(sessionsDir = grokSessionsRoot()) {
   }
 
   found.sort((a, b) => b.mtimeMs - a.mtimeMs);
-  return found.slice(0, MAX_LISTED).map(describeSession);
+  return Promise.all(found.slice(0, MAX_LISTED).map(describeSession));
 }
 
-function describeSession({ sessionDir, groupDirName, sessionId, summaryPath, mtimeMs }) {
-  const summary = readJson(summaryPath) || {};
+async function describeSession({ sessionDir, groupDirName, sessionId, summaryPath, mtimeMs }) {
+  const summary = (await readJson(summaryPath)) || {};
   const info = summary.info || {};
-  const cwd = info.cwd || readCwdFile(sessionDir) || decodeGroupName(groupDirName);
+  const cwd = info.cwd || (await readCwdFile(sessionDir)) || decodeGroupName(groupDirName);
   const titled = summary.generated_title || summary.session_summary;
   const label = (typeof titled === 'string' && titled.trim())
     ? titled.trim().slice(0, 120)
-    : firstUserLabel(sessionDir);
+    : await firstUserLabel(sessionDir);
   const updated = Date.parse(summary.last_active_at || summary.updated_at || '') || mtimeMs;
   return {
     sessionId: info.id || sessionId,
@@ -110,30 +108,40 @@ function describeSession({ sessionDir, groupDirName, sessionId, summaryPath, mti
   };
 }
 
-function readJson(filePath) {
+async function readJson(filePath) {
   try {
-    return JSON.parse(readFileSync(filePath, 'utf8'));
+    return JSON.parse(await readFile(filePath, 'utf8'));
   } catch {
     return null;
   }
 }
 
-function readCwdFile(sessionDir) {
+async function readCwdFile(sessionDir) {
   const groupCwd = path.join(path.dirname(sessionDir), '.cwd');
   try {
-    const text = readFileSync(groupCwd, 'utf8').trim();
+    const text = (await readFile(groupCwd, 'utf8')).trim();
     return text || null;
   } catch {
     return null;
   }
 }
 
-function firstUserLabel(sessionDir) {
+async function readHead(filePath, maxBytes) {
+  const fh = await open(filePath, 'r');
+  try {
+    const buf = Buffer.allocUnsafe(maxBytes);
+    const { bytesRead } = await fh.read(buf, 0, maxBytes, 0);
+    return buf.toString('utf8', 0, bytesRead);
+  } finally {
+    await fh.close();
+  }
+}
+
+async function firstUserLabel(sessionDir) {
   const updatesPath = path.join(sessionDir, 'updates.jsonl');
-  if (!existsSync(updatesPath)) return null;
   let text;
   try {
-    text = readFileSync(updatesPath, 'utf8').slice(0, 16000);
+    text = await readHead(updatesPath, FIRST_LABEL_BYTES);
   } catch {
     return null;
   }

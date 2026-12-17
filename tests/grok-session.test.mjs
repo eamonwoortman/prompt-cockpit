@@ -706,3 +706,289 @@ test('Grok echoes a prompt only when it is about to be sent', async () => {
   for (let i = 0; i < 5; i += 1) await flush();
   assert.deepEqual(echoed().map((m) => [m.turnIndex, m.message.content]), [[1, 'early']]);
 });
+
+test('rewindGrokSession rejects immediately when proc errors or exits', async () => {
+  for (const trigger of [
+    (proc) => proc.emit('error', new Error('spawn grok ENOENT')),
+    (proc) => proc.emit('exit', 1),
+  ]) {
+    const proc = new EventEmitter();
+    let rejectPending;
+    const client = {
+      request: () => new Promise((_, reject) => { rejectPending = reject; }),
+      rejectAll: (err) => rejectPending?.(err),
+    };
+    const pending = rewindGrokSession({
+      cwd: 'D:\\tmp',
+      sessionId: 'child-1',
+      promptIndex: 1,
+      connectImpl: () => ({ client, proc, getStderr: () => 'crashed' }),
+    });
+    await flush();
+    trigger(proc);
+    await assert.rejects(pending, /ENOENT|grok agent exited 1: crashed/);
+  }
+});
+
+test('startup proc error never double-fires onError; startup failure kills proc', async () => {
+  // 1. proc error during startup initialize: fail() runs once, catch sees closed===true
+  const proc1 = new EventEmitter();
+  let killed1 = false;
+  proc1.kill = () => { killed1 = true; };
+  let rejectInit;
+  const states1 = [];
+  const errors1 = [];
+  startGrokSession({
+    cwd: 'D:\\tmp',
+    onMessage: () => {},
+    onStateChange: (s) => states1.push(s),
+    onError: (e) => errors1.push(e),
+    connectImpl: () => ({
+      proc: proc1,
+      getStderr: () => '',
+      client: {
+        request: () => new Promise((_, reject) => { rejectInit = reject; }),
+        notify: () => {},
+        onRequest: () => {},
+        onNotification: () => {},
+        rejectAll: (err) => rejectInit?.(err),
+      },
+    }),
+  });
+  await flush();
+  proc1.emit('error', new Error('spawn grok ENOENT'));
+  await flush();
+  await flush();
+  assert.equal(errors1.length, 1);
+  assert.equal(states1.filter((s) => s === 'error').length, 1);
+  assert.equal(killed1, true);
+
+  // 2. initialize rejects on RPC error -> startup catch kills proc
+  const proc2 = new EventEmitter();
+  let killed2 = false;
+  proc2.kill = () => { killed2 = true; };
+  const errors2 = [];
+  startGrokSession({
+    cwd: 'D:\\tmp',
+    onMessage: () => {},
+    onStateChange: () => {},
+    onError: (e) => errors2.push(e),
+    connectImpl: () => ({
+      proc: proc2,
+      getStderr: () => '',
+      client: {
+        request: async () => { throw new Error('auth failed'); },
+        notify: () => {},
+        onRequest: () => {},
+        onNotification: () => {},
+        rejectAll: () => {},
+      },
+    }),
+  });
+  await flush();
+  await flush();
+  assert.equal(errors2.length, 1);
+  assert.equal(killed2, true);
+});
+
+test('close() during startup rejects ready, kills proc, and never emits error after closed', async () => {
+  const proc = new EventEmitter();
+  let killed = false;
+  proc.kill = () => { killed = true; };
+  let rejectInit;
+  const states = [];
+  const errors = [];
+  const session = startGrokSession({
+    cwd: 'D:\\tmp',
+    onMessage: () => {},
+    onStateChange: (s) => states.push(s),
+    onError: (e) => errors.push(e),
+    connectImpl: () => ({
+      proc,
+      getStderr: () => '',
+      client: {
+        request: () => new Promise((_, reject) => { rejectInit = reject; }),
+        notify: () => {},
+        onRequest: () => {},
+        onNotification: () => {},
+        rejectAll: (err) => rejectInit?.(err),
+      },
+    }),
+  });
+  const setModelPromise = session.query.setModel('grok-4.6');
+  const setEffortPromise = session.query.setEffort('low');
+  await flush();
+  session.close();
+  await assert.rejects(setModelPromise, /session closed/);
+  await assert.rejects(setEffortPromise, /session closed/);
+  await flush();
+  await flush();
+  assert.equal(killed, true);
+  assert.deepEqual(errors, []);
+  assert.equal(states.includes('error'), false);
+  assert.equal(states.at(-1), 'closed');
+});
+
+test('setModel and setEffort throw session closed if called after close()', async () => {
+  const { session } = startFake();
+  await flush();
+  await flush();
+  session.close();
+  await assert.rejects(session.query.setModel('grok-4.6'), /session closed/);
+  await assert.rejects(session.query.setEffort('low'), /session closed/);
+});
+
+test('runPrompt failure marks session closed, kills proc, and does not double-fire on exit', async () => {
+  const proc = new EventEmitter();
+  let killed = false;
+  proc.kill = () => {
+    killed = true;
+    proc.emit('exit', 1);
+  };
+  const states = [];
+  const errors = [];
+  const session = startGrokSession({
+    cwd: 'D:\\tmp',
+    onMessage: () => {},
+    onStateChange: (s) => states.push(s),
+    onError: (e) => errors.push(e),
+    connectImpl: () => ({
+      proc,
+      getStderr: () => '',
+      client: {
+        request: async (method) => {
+          if (method === 'session/new') return { sessionId: 's1' };
+          if (method === 'session/prompt') throw new Error('session/prompt timed out');
+          return {};
+        },
+        notify: () => {},
+        onRequest: () => {},
+        onNotification: () => {},
+        rejectAll: () => {},
+      },
+    }),
+  });
+  await flush();
+  await flush();
+  session.pushInput('boom');
+  await flush();
+  await flush();
+  assert.equal(killed, true);
+  assert.equal(errors.length, 1);
+  assert.match(String(errors[0]), /timed out/);
+  assert.equal(states.filter((s) => s === 'error').length, 1);
+  assert.equal(session.pushInput('after fatal'), null);
+});
+
+test('interrupt cancels pending approvals, clears queue, and fires onApprovalResolved + onQueueChange', async () => {
+  const hangPrompt = {};
+  const queueUpdates = [];
+  const resolvedApprovals = [];
+  const { session, fake } = startFake({
+    onQueueChange: (q) => queueUpdates.push(q),
+    onApprovalResolved: (id) => resolvedApprovals.push(id),
+  }, { hangPrompt });
+  await flush();
+  await flush();
+
+  const q1 = session.pushInput('first');
+  const q2 = session.pushInput('second');
+  await flush();
+  await flush();
+  assert.deepEqual(queueUpdates.at(-1), [{ id: q2, text: 'second' }]);
+  assert.ok(q1);
+
+  const permPromise = fake.permissionHandler.fn({
+    toolCall: { toolCallId: 'req-1', toolName: 'read_file' },
+    options: [{ optionId: 'allow-once', kind: 'allow_once' }],
+  });
+  await flush();
+
+  await session.interrupt();
+  assert.deepEqual(await permPromise, { outcome: { outcome: 'cancelled' } });
+  assert.deepEqual(resolvedApprovals, ['req-1']);
+  assert.deepEqual(queueUpdates.at(-1), []);
+  hangPrompt.resolve({ stopReason: 'cancelled' });
+  await flush();
+});
+
+async function waitFor(predicate, limit = 50) {
+  for (let i = 0; i < limit; i += 1) {
+    if (predicate()) return;
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  throw new Error('condition not met');
+}
+
+test('approval handling cancels immediately without onApprovalRequest, deduplicates requestId, and supports toolCall.name', async () => {
+  // 1. Missing onApprovalRequest resolves immediately as cancelled
+  const noHandler = startFake({ onApprovalRequest: undefined });
+  await flush();
+  await flush();
+  assert.deepEqual(
+    await noHandler.fake.permissionHandler.fn({
+      toolCall: { toolCallId: 'c1', toolName: 'read_file' },
+      options: [{ optionId: 'allow-once', kind: 'allow_once' }],
+    }),
+    { outcome: { outcome: 'cancelled' } },
+  );
+
+  // 2. Duplicate requestId cancels prior pending approval and calls onApprovalResolved
+  const resolved = [];
+  const { session, approvals, fake } = startFake({
+    onApprovalResolved: (id) => resolved.push(id),
+  });
+  await flush();
+  await flush();
+  const firstPerm = fake.permissionHandler.fn({
+    toolCall: { toolCallId: 'dup-1', name: 'run_terminal_command' },
+    options: [{ optionId: 'allow-once', kind: 'allow_once' }],
+  });
+  await waitFor(() => approvals.length === 1);
+  assert.equal(approvals[0].toolName, 'run_terminal_command');
+  const secondPerm = fake.permissionHandler.fn({
+    toolCall: { toolCallId: 'dup-1', name: 'powershell' },
+    options: [{ optionId: 'allow-once', kind: 'allow_once' }],
+  });
+  await waitFor(() => approvals.length === 2);
+  assert.deepEqual(await firstPerm, { outcome: { outcome: 'cancelled' } });
+  assert.deepEqual(resolved, ['dup-1']);
+  assert.equal(approvals[1].toolName, 'powershell');
+  assert.equal(session.resolveApproval('dup-1', { behavior: 'allow' }), true);
+  assert.deepEqual(await secondPerm, { outcome: { outcome: 'selected', optionId: 'allow-once' } });
+  assert.deepEqual(resolved, ['dup-1', 'dup-1']);
+});
+
+test('turn_completed extracts modelUsage and _meta.modelId onto the assistant usage message', async () => {
+  const { messages, fake } = startFake();
+  await flush();
+  await flush();
+  fake.notificationHandler.fn('_x.ai/session_notification', {
+    sessionUpdate: 'turn_completed',
+    usage: {
+      inputTokens: 100,
+      outputTokens: 10,
+      modelUsage: { 'grok-4.6-build': { inputTokens: 100 } },
+    },
+  });
+  const firstBill = messages.at(-1);
+  assert.equal(firstBill.message.model, 'grok-4.6-build');
+
+  // Reset billedThisTurn via a prompt result with _meta.modelId
+  const { session, messages: m2 } = startFake({}, {
+    promptResult: {
+      stopReason: 'end_turn',
+      _meta: {
+        modelId: 'grok-4.6-fast',
+        usage: { inputTokens: 50, outputTokens: 5 },
+      },
+    },
+  });
+  await flush();
+  await flush();
+  session.pushInput('hi');
+  await flush();
+  await flush();
+  const billed = m2.find((m) => m.type === 'assistant' && m.message?.usage);
+  assert.equal(billed.message.model, 'grok-4.6-fast');
+});

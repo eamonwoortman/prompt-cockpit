@@ -66,14 +66,15 @@ export function resolveGrokBin({
   return win ? 'grok.exe' : 'grok';
 }
 
-export function resolveGrokSpawn(resolveBin = resolveGrokBin) {
+export function resolveGrokSpawn(resolveBin = resolveGrokBin, { platform = process.platform } = {}) {
   const command = resolveBin();
   const unwrapped = unwrapWindowsShim(command);
-  if (unwrapped) return unwrapped;
-  return { command, prefixArgs: [] };
+  if (unwrapped) return { ...unwrapped, shell: false };
+  const isWinBatch = platform === 'win32' && /\.(cmd|bat)$/i.test(command);
+  return { command, prefixArgs: [], shell: isWinBatch };
 }
 
-export function spawnGrokAgent({ cwd, model, effort, spawnImpl = spawn } = {}) {
+export function spawnGrokAgent({ cwd, model, effort, spawnImpl = spawn, resolveBin, platform = process.platform } = {}) {
   if (model && !isSafeGrokArg(model)) throw new Error(`invalid model: ${model}`);
   if (effort && !isSafeGrokArg(effort)) throw new Error(`invalid effort: ${effort}`);
   const args = ['agent'];
@@ -81,6 +82,6 @@ export function spawnGrokAgent({ cwd, model, effort, spawnImpl = spawn } = {}) {
   if (effort) args.push('--effort', effort);
   args.push('stdio');
 
-  const { command, prefixArgs } = resolveGrokSpawn();
-  return spawnAcpProcess({ command, args: [...prefixArgs, ...args], cwd, spawnImpl });
+  const { command, prefixArgs, shell } = resolveGrokSpawn(resolveBin, { platform });
+  return spawnAcpProcess({ command, args: [...prefixArgs, ...args], cwd, spawnImpl, shell });
 }

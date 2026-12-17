@@ -81,6 +81,7 @@ export function createAcpClient({ writeLine, subscribeLine }) {
     } catch {
       return;
     }
+    if (!msg || typeof msg !== 'object') return;
     if (msg.id != null && msg.method == null && (Object.prototype.hasOwnProperty.call(msg, 'result') || msg.error)) {
       const waiter = pending.get(msg.id);
       if (!waiter) return;
@@ -104,11 +105,15 @@ export function createAcpClient({ writeLine, subscribeLine }) {
             });
           })
           .catch((err) => {
-            writeLine(JSON.stringify({
-              jsonrpc: '2.0',
-              id: msg.id,
-              error: { code: -32000, message: String((err && err.message) || err) },
-            }));
+            try {
+              writeLine(JSON.stringify({
+                jsonrpc: '2.0',
+                id: msg.id,
+                error: { code: -32000, message: String((err && err.message) || err) },
+              }));
+            } catch {
+              // stdin may already be closed
+            }
           });
         return;
       }
@@ -134,7 +139,17 @@ export function createAcpClient({ writeLine, subscribeLine }) {
           reject: (err) => { clearTimeout(timer); reject(err); },
         });
       });
-      writeLine(JSON.stringify(payload));
+      try {
+        if (writeLine(JSON.stringify(payload)) === false) {
+          throw new Error(`${method} failed: ACP stdin is not writable`);
+        }
+      } catch (err) {
+        const waiter = pending.get(id);
+        if (waiter) {
+          pending.delete(id);
+          waiter.reject(err instanceof Error ? err : new Error(String(err)));
+        }
+      }
       return promise;
     },
     notify(method, params) {
@@ -153,13 +168,13 @@ export function createAcpClient({ writeLine, subscribeLine }) {
   };
 }
 
-export function spawnAcpProcess({ command, args, cwd, env = process.env, spawnImpl = spawn }) {
+export function spawnAcpProcess({ command, args, cwd, env = process.env, spawnImpl = spawn, shell = false }) {
   const proc = spawnImpl(command, args, {
     cwd,
     env,
     stdio: ['pipe', 'pipe', 'pipe'],
     windowsHide: true,
-    shell: false,
+    shell,
   });
 
   // Without these, Node's default 'error' handling kills the whole cockpit
@@ -177,10 +192,15 @@ export function spawnAcpProcess({ command, args, cwd, env = process.env, spawnIm
 
   const client = createAcpClient({
     writeLine(line) {
+      if (!proc.stdin || proc.stdin.destroyed || proc.stdin.writable === false || proc.stdin.writableEnded) {
+        return false;
+      }
       try {
-        if (proc.stdin && !proc.stdin.destroyed) proc.stdin.write(`${line}\n`);
+        proc.stdin.write(`${line}\n`);
+        return true;
       } catch {
         // EPIPE after the agent dies
+        return false;
       }
     },
     subscribeLine(handler) {

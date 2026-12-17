@@ -1,13 +1,21 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import path from 'node:path';
 import { tmpdir } from 'node:os';
+import { createAcpClient } from '../src/acp-client.js';
 import {
   resolveAntigravityBin,
+  resolveAntigravitySpawn,
+  spawnAntigravityAgent,
   unwrapWindowsShim,
   isSafeAntigravityArg,
   assertSafeAntigravityArgs,
 } from '../src/antigravity-acp.js';
+import {
+  listAntigravitySessions,
+  fetchAntigravitySessionHistory,
+} from '../src/antigravity-history.js';
 import { parseAntigravityModels } from '../src/antigravity-models.js';
 import { agyUsageToPanel } from '../src/antigravity-rate-limits.js';
 import {
@@ -62,6 +70,39 @@ test('unwrapWindowsShim prefers sibling agy.exe over cmd shim', () => {
   );
 });
 
+test('resolveAntigravitySpawn and spawnAntigravityAgent fall back to shell:true on win32 when .cmd/.bat cannot be unwrapped', () => {
+  const shim = 'C:\\Users\\Test\\AppData\\Local\\agy\\bin\\agy.cmd';
+  const resolved = resolveAntigravitySpawn(() => shim, {
+    platform: 'win32',
+    unwrapShim: () => null,
+  });
+  assert.deepEqual(resolved, { command: shim, prefixArgs: [], shell: true });
+
+  const posixResolved = resolveAntigravitySpawn(() => '/usr/local/bin/agy.cmd', {
+    platform: 'linux',
+    unwrapShim: () => null,
+  });
+  assert.deepEqual(posixResolved, { command: '/usr/local/bin/agy.cmd', prefixArgs: [], shell: false });
+
+  let captured;
+  const fakeProc = new EventEmitter();
+  fakeProc.stdin = Object.assign(new EventEmitter(), { destroyed: false, write: () => {} });
+  fakeProc.stdout = null;
+  fakeProc.stderr = null;
+  spawnAntigravityAgent({
+    cwd: 'C:\\proj',
+    platform: 'win32',
+    resolveBin: () => shim,
+    spawnImpl: (cmd, args, opts) => {
+      captured = { cmd, args, opts };
+      return fakeProc;
+    },
+  });
+  assert.equal(captured.cmd, shim);
+  assert.deepEqual(captured.args, ['acp']);
+  assert.equal(captured.opts.shell, true);
+});
+
 test('isSafeAntigravityArg / assertSafeAntigravityArgs reject cmd metacharacters', () => {
   assert.equal(isSafeAntigravityArg('gemini-4-neon'), true);
   assert.equal(isSafeAntigravityArg('gemini-4-neon&calc'), false);
@@ -100,6 +141,25 @@ test('parseAntigravityModels groups effort variants into base models with suppor
       description: '',
       resolvedModel: 'gemini-pro-orchestrator',
       supportedEfforts: null,
+    },
+  ]);
+});
+
+test('parseAntigravityModels handles base model line preceding effort-suffixed variants', () => {
+  const stdout = [
+    'gemini-4-neon\tGemini 4 Neon',
+    'gemini-4-neon-high\tGemini 4 Neon (High)',
+    'gemini-4-neon-low\tGemini 4 Neon (Low)',
+  ].join('\n');
+
+  const models = parseAntigravityModels(stdout);
+  assert.deepEqual(models, [
+    {
+      value: 'gemini-4-neon',
+      displayName: 'Gemini 4 Neon',
+      description: '',
+      resolvedModel: 'gemini-4-neon',
+      supportedEfforts: ['low', 'high'],
     },
   ]);
 });
@@ -190,6 +250,169 @@ test('agyUpdateToMessages normalizes tool_call, replay tool_call, usageFromAgyRe
     isAutoCompactEnabled: false,
     autoCompactThreshold: null,
   });
+});
+
+test('usageFromAgyResult returns null when input/output missing or non-finite and sanitizes cache fields', () => {
+  assert.equal(usageFromAgyResult(null), null);
+  assert.equal(usageFromAgyResult({ usage: {} }), null);
+  assert.equal(usageFromAgyResult({ usage: { cachedReadTokens: 10 } }), null);
+  assert.equal(usageFromAgyResult({ usage: { inputTokens: 'bad', outputTokens: 20 } }), null);
+  assert.equal(usageFromAgyResult({ usage: { inputTokens: 10, outputTokens: Number.POSITIVE_INFINITY } }), null);
+
+  assert.deepEqual(
+    usageFromAgyResult({
+      usage: {
+        inputTokens: 100,
+        cachedReadTokens: 'oops',
+        cachedWriteTokens: undefined,
+        thoughtTokens: Number.NaN,
+        totalTokens: 'bad',
+      },
+    }),
+    {
+      input_tokens: 100,
+      output_tokens: 0,
+      cache_read_input_tokens: 0,
+      cache_creation_input_tokens: 0,
+      reasoning_output_tokens: 0,
+      total_tokens: 100,
+    },
+  );
+});
+
+function mockHistoryConnection(handlers = {}) {
+  const proc = new EventEmitter();
+  let lineHandler = null;
+  const client = createAcpClient({
+    writeLine: (line) => {
+      const msg = JSON.parse(line);
+      if (msg.method && msg.id != null) {
+        Promise.resolve().then(async () => {
+          const fn = handlers[msg.method];
+          if (!fn) return;
+          try {
+            const result = await fn(msg.params, { emitNotification });
+            lineHandler(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result }));
+          } catch (err) {
+            lineHandler(JSON.stringify({
+              jsonrpc: '2.0',
+              id: msg.id,
+              error: { code: -32000, message: err.message || String(err) },
+            }));
+          }
+        });
+      }
+    },
+    subscribeLine: (h) => { lineHandler = h; },
+  });
+  function emitNotification(method, params) {
+    lineHandler(JSON.stringify({ jsonrpc: '2.0', method, params }));
+  }
+  return { proc, client };
+}
+
+test('listAntigravitySessions returns mtimeMs + provider and fails fast on proc error/exit', async () => {
+  const sessions = await listAntigravitySessions({
+    connectImpl: () => mockHistoryConnection({
+      initialize: () => ({ protocolVersion: 1 }),
+      'session/list': () => ({
+        sessions: [
+          { sessionId: 's-old', cwd: '/repo/a', title: 'Old', updatedAt: '2026-01-01T00:00:00Z' },
+          { sessionId: 's-new', cwd: '/repo/b', title: 'New', updatedAt: '2026-02-01T00:00:00Z' },
+        ],
+      }),
+    }),
+    killImpl: () => {},
+  });
+
+  assert.deepEqual(sessions, [
+    {
+      sessionId: 's-new',
+      cwd: '/repo/b',
+      label: 'New',
+      mtimeMs: Date.parse('2026-02-01T00:00:00Z'),
+      provider: 'antigravity',
+    },
+    {
+      sessionId: 's-old',
+      cwd: '/repo/a',
+      label: 'Old',
+      mtimeMs: Date.parse('2026-01-01T00:00:00Z'),
+      provider: 'antigravity',
+    },
+  ]);
+
+  const startedAt = Date.now();
+  const crashed = await listAntigravitySessions({
+    timeoutMs: 5000,
+    connectImpl: () => {
+      const conn = mockHistoryConnection();
+      setImmediate(() => conn.proc.emit('error', new Error('ENOENT')));
+      return conn;
+    },
+    killImpl: () => {},
+  });
+  assert.deepEqual(crashed, []);
+  assert.ok(Date.now() - startedAt < 500);
+});
+
+test('fetchAntigravitySessionHistory coalesces assistant chunks and propagates fetch/process errors', async () => {
+  const messages = await fetchAntigravitySessionHistory('s1', '/repo', {
+    connectImpl: () => mockHistoryConnection({
+      initialize: () => ({ protocolVersion: 1 }),
+      'session/load': (_params, { emitNotification }) => {
+        emitNotification('session/update', {
+          sessionUpdate: 'agent_thought_chunk',
+          content: { type: 'text', text: 'Plan: ' },
+        });
+        emitNotification('session/update', {
+          sessionUpdate: 'agent_thought_chunk',
+          content: { type: 'text', text: 'step 1' },
+        });
+        emitNotification('session/update', {
+          sessionUpdate: 'agent_message_chunk',
+          content: { type: 'text', text: 'Hello ' },
+        });
+        emitNotification('session/update', {
+          sessionUpdate: 'agent_message_chunk',
+          content: { type: 'text', text: 'world' },
+        });
+        return { sessionId: 's1', models: { currentModelId: 'gemini-4-neon' } };
+      },
+      'session/close': () => ({}),
+    }),
+    killImpl: () => {},
+  });
+
+  assert.equal(messages.length, 2);
+  assert.deepEqual(messages[0].message.content, [{ type: 'thinking', thinking: 'Plan: step 1' }]);
+  assert.deepEqual(messages[1].message.content, [{ type: 'text', text: 'Hello world' }]);
+
+  await assert.rejects(
+    () => fetchAntigravitySessionHistory('missing', '/repo', {
+      connectImpl: () => mockHistoryConnection({
+        initialize: () => ({ protocolVersion: 1 }),
+        'session/load': () => { throw new Error('session not found'); },
+      }),
+      killImpl: () => {},
+    }),
+    /session not found/,
+  );
+
+  const startedAt = Date.now();
+  await assert.rejects(
+    () => fetchAntigravitySessionHistory('s1', '/repo', {
+      timeoutMs: 5000,
+      connectImpl: () => {
+        const conn = mockHistoryConnection();
+        setImmediate(() => conn.proc.emit('exit', 1));
+        return conn;
+      },
+      killImpl: () => {},
+    }),
+    /exited 1/,
+  );
+  assert.ok(Date.now() - startedAt < 500);
 });
 
 test('costForUsage prices Antigravity Gemini 4 and Claude effort-suffixed models', () => {

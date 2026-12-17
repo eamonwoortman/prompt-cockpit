@@ -1,7 +1,8 @@
 import { test, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import { accountUsageCache } from '../src/account-usage-cache.js';
-import { fetchGrokRateLimits, grokBillingToPanel } from '../src/grok-rate-limits.js';
+import { fetchGrokRateLimits, grokBillingToPanel, readGrokAccountLimits } from '../src/grok-rate-limits.js';
 
 const WEEKLY_END = '2026-11-28T23:08:31.604947+00:00';
 
@@ -102,4 +103,28 @@ test('a live Grok session supplies the weekly window and a later launcher read r
     connectImpl: () => { throw new Error('must reuse live cache'); },
   });
   assert.equal(fromLauncher, updated);
+});
+
+test('readGrokAccountLimits fails immediately on proc error or exit instead of waiting for timeout', async () => {
+  for (const trigger of [
+    (proc) => proc.emit('error', new Error('spawn grok ENOENT')),
+    (proc) => proc.emit('exit', 1),
+  ]) {
+    const proc = new EventEmitter();
+    let rejectPending;
+    const client = {
+      request: () => new Promise((_, reject) => { rejectPending = reject; }),
+      rejectAll: (err) => rejectPending?.(err),
+    };
+    let killed = false;
+    const pending = readGrokAccountLimits({
+      timeoutMs: 60_000,
+      connectImpl: () => ({ client, proc, getStderr: () => 'boom' }),
+      killImpl: () => { killed = true; },
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+    trigger(proc);
+    await assert.rejects(pending, /ENOENT|grok agent exited 1: boom/);
+    assert.equal(killed, true);
+  }
 });

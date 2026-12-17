@@ -131,6 +131,13 @@ export function startAntigravitySession({
     if (e) currentEffort = e;
   }
 
+  function cancelPendingApprovals() {
+    for (const [id, entry] of pendingApprovals) {
+      pendingApprovals.delete(id);
+      entry.resolve({ outcome: { outcome: 'cancelled' } });
+    }
+  }
+
   onStateChange('starting');
 
   (async () => {
@@ -141,7 +148,10 @@ export function startAntigravitySession({
       function fail(err) {
         if (closed) return;
         closed = true;
+        rejectReady(err);
+        cancelPendingApprovals();
         client.rejectAll(err);
+        killAntigravityProcess(proc);
         onStateChange('error');
         onError(err);
       }
@@ -197,6 +207,10 @@ export function startAntigravitySession({
         clientCapabilities: {},
         clientInfo: CLIENT_INFO,
       });
+      if (closed) {
+        rejectReady(new Error('session closed'));
+        return;
+      }
 
       const supportsHttpMcp = Boolean(
         initResult?.agentCapabilities?.mcpCapabilities?.http
@@ -249,6 +263,10 @@ export function startAntigravitySession({
         currentMode = permissionMode;
       }
 
+      if (closed) {
+        rejectReady(new Error('session closed'));
+        return;
+      }
       onMessage({
         type: 'system',
         subtype: 'init',
@@ -261,24 +279,44 @@ export function startAntigravitySession({
       onStateChange(pending.length > 0 || promptInFlight ? 'running' : 'idle');
       resolveReady();
     } catch (err) {
-      closed = true;
       rejectReady(err);
+      if (closed) return;
+      closed = true;
+      cancelPendingApprovals();
+      connection?.client?.rejectAll(err);
+      if (connection?.proc) killAntigravityProcess(connection.proc);
       onStateChange('error');
       onError(err);
     }
   })();
+
+  function enqueueApproval(requestId, options, payload) {
+    if (closed || !onApprovalRequest) return Promise.resolve({ outcome: { outcome: 'cancelled' } });
+    const prev = pendingApprovals.get(requestId);
+    if (prev) {
+      pendingApprovals.delete(requestId);
+      prev.resolve({ outcome: { outcome: 'cancelled' } });
+    }
+    return new Promise((resolve) => {
+      pendingApprovals.set(requestId, { resolve, options });
+      onApprovalRequest({ requestId, ...payload });
+    });
+  }
 
   async function handlePermission(params) {
     const toolCall = params.toolCall || {};
     const options = params.options || [];
     const command = shellCommandFromToolInput(toolCall.rawInput || toolCall.args)
       || shellCommandFromToolInput(toolCall);
+    const toolCwd = (typeof toolCall.rawInput?.cwd === 'string' && toolCall.rawInput.cwd)
+      || (typeof toolCall.args?.cwd === 'string' && toolCall.args.cwd)
+      || cwd;
     const commandTool = toolCall.kind === 'execute'
       || /^(bash|shell|exec|command|terminal|run_command)$/i.test(toolCall.name || toolCall.toolName || '')
       || Boolean(command);
 
     if (commandTool && command) {
-      const rootDenial = await rootFolderGuard(command, toolCall.rawInput?.cwd || cwd);
+      const rootDenial = await rootFolderGuard(command, toolCwd);
       if (rootDenial) {
         onMessage({ ...guardDeniedMessage(sessionId, rootDenial), decision_reason: rootDenial });
         const optionId = pickPermissionOption(options, false);
@@ -300,8 +338,7 @@ export function startAntigravitySession({
     if (commandTool && command) {
       let guardResult;
       try {
-        const commandCwd = typeof toolCall.rawInput?.cwd === 'string' ? toolCall.rawInput.cwd : cwd;
-        guardResult = await evaluateGitGuardCommand(command, commandCwd);
+        guardResult = await evaluateGitGuardCommand(command, toolCwd);
       } catch (err) {
         guardResult = { blocked: true, reason: `Cockpit could not read its git guard settings: ${err.message || err}` };
       }
@@ -312,20 +349,15 @@ export function startAntigravitySession({
       }
     }
 
-    const confirmation = commandTool && command ? await commandConfirmation(command, toolCall.rawInput?.cwd || cwd) : null;
+    const confirmation = commandTool && command ? await commandConfirmation(command, toolCwd) : null;
     if (confirmation) {
-      if (!onApprovalRequest) return { outcome: { outcome: 'cancelled' } };
       const { denial: _refusal, ...prompt } = confirmation;
-      return new Promise((resolve) => {
-        approvalSeq += 1;
-        const requestId = toolCall.toolCallId || `git-push-${approvalSeq}`;
-        pendingApprovals.set(requestId, { resolve, options });
-        onApprovalRequest({
-          requestId,
-          approvalKind: 'git-push',
-          ...prompt,
-          input: { command, cwd: toolCall.rawInput?.cwd || cwd },
-        });
+      approvalSeq += 1;
+      const requestId = toolCall.toolCallId || `git-push-${approvalSeq}`;
+      return enqueueApproval(requestId, options, {
+        approvalKind: 'git-push',
+        ...prompt,
+        input: { command, cwd: toolCwd },
       });
     }
 
@@ -335,17 +367,13 @@ export function startAntigravitySession({
       return { outcome: optionId ? { outcome: 'selected', optionId } : { outcome: 'cancelled' } };
     }
 
-    return new Promise((resolve) => {
-      approvalSeq += 1;
-      const requestId = toolCall.toolCallId || `perm-${approvalSeq}`;
-      pendingApprovals.set(requestId, { resolve, options });
-      onApprovalRequest?.({
-        requestId,
-        toolName: toolCall.name || toolCall.toolName || toolCall.title || 'tool',
-        input: toolCall.rawInput || toolCall.args || toolCall,
-        title: toolCall.title,
-        displayName: toolCall.name || toolCall.toolName || toolCall.title,
-      });
+    approvalSeq += 1;
+    const requestId = toolCall.toolCallId || `perm-${approvalSeq}`;
+    return enqueueApproval(requestId, options, {
+      toolName: toolCall.name || toolCall.toolName || toolCall.title || 'tool',
+      input: toolCall.rawInput || toolCall.args || toolCall,
+      title: toolCall.title,
+      displayName: toolCall.name || toolCall.toolName || toolCall.title,
     });
   }
 
@@ -482,7 +510,7 @@ export function startAntigravitySession({
     if (idx < 0) return false;
     const [item] = pending.splice(idx, 1);
     pending.unshift(item);
-    resultEpoch.promote(id);
+    resultEpoch.reorderTail(pending.map((item) => item.queueId));
     emitQueueChange();
     return true;
   }
@@ -491,7 +519,7 @@ export function startAntigravitySession({
     const entry = pendingApprovals.get(requestId);
     if (!entry) return false;
     pendingApprovals.delete(requestId);
-    const allow = Boolean(decision && decision.allow);
+    const allow = Boolean(decision && (decision.behavior === 'allow' || decision.allow === true));
     const optionId = pickPermissionOption(entry.options, allow);
     entry.resolve({
       outcome: optionId ? { outcome: 'selected', optionId } : { outcome: 'cancelled' },
@@ -501,6 +529,7 @@ export function startAntigravitySession({
 
   async function setMode(nextMode) {
     await ready;
+    if (closed || !connection) throw new Error('session closed');
     const res = await connection.client.request('session/set_config_option', {
       sessionId,
       configId: 'mode',
@@ -513,6 +542,7 @@ export function startAntigravitySession({
 
   async function setModel(nextModel) {
     await ready;
+    if (closed || !connection) throw new Error('session closed');
     const res = await connection.client.request('session/set_config_option', {
       sessionId,
       configId: 'model',
@@ -525,6 +555,7 @@ export function startAntigravitySession({
 
   async function setEffort(nextEffort) {
     await ready;
+    if (closed || !connection) throw new Error('session closed');
     if (!nextEffort) return currentEffort;
     const res = await connection.client.request('session/set_config_option', {
       sessionId,
@@ -543,10 +574,7 @@ export function startAntigravitySession({
       pending.length = 0;
       emitQueueChange();
     }
-    for (const [id, entry] of pendingApprovals) {
-      pendingApprovals.delete(id);
-      entry.resolve({ outcome: { outcome: 'cancelled' } });
-    }
+    cancelPendingApprovals();
     if (connection && sessionId) {
       connection.client.notify('session/cancel', { sessionId });
     }
@@ -556,10 +584,8 @@ export function startAntigravitySession({
   function close() {
     if (closed) return;
     closed = true;
-    for (const [id, entry] of pendingApprovals) {
-      pendingApprovals.delete(id);
-      entry.resolve({ outcome: { outcome: 'cancelled' } });
-    }
+    rejectReady(new Error('session closed'));
+    cancelPendingApprovals();
     if (connection) {
       if (sessionId) {
         connection.client.request('session/close', { sessionId }, { timeoutMs: 1500 }).catch(() => {});
@@ -593,8 +619,10 @@ export function startAntigravitySession({
       setEffort,
       supportedModels: async () => configModelsToCatalog(configOptions),
       supportedCommands: () => extensions.supportedCommands(),
+      supportedAgents: async () => [],
       mcpServerStatus: () => extensions.mcpServerStatus(),
       toggleMcpServer: (name, enabled) => extensions.toggleMcpServer(name, enabled),
+      reconnectMcpServer: unsupported('reconnectMcpServer'),
       listPlugins: () => extensions.listPlugins(),
       setPluginEnabled: (key, enabled) => extensions.setPluginEnabled(key, enabled),
       reloadPlugins: () => extensions.reloadPlugins(),

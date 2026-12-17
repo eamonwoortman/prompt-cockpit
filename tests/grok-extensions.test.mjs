@@ -160,3 +160,27 @@ test('runGrokCommand returns stdout and rejects a non-zero exit', async () => {
     /invalid grok argument/,
   );
 });
+
+test('toggleMcpServer and setPluginEnabled reject flag-like or unsafe names', async () => {
+  const calls = [];
+  const ext = createGrokExtensions({
+    cwd: 'D:\\proj',
+    runGrok: async (args) => {
+      calls.push(args);
+      return '';
+    },
+  });
+
+  await assert.rejects(() => ext.toggleMcpServer('', true), /MCP server name required/);
+  await assert.rejects(() => ext.toggleMcpServer('--help', true), /invalid MCP server name/);
+  await assert.rejects(() => ext.toggleMcpServer('-x', false), /invalid MCP server name/);
+  await assert.rejects(() => ext.toggleMcpServer('ffind & calc', true), /invalid MCP server name/);
+
+  await assert.rejects(() => ext.setPluginEnabled('', true), /plugin name required/);
+  await assert.rejects(() => ext.setPluginEnabled('--evil', true), /invalid plugin name/);
+  await assert.rejects(() => ext.setPluginEnabled('--evil@user', false), /invalid plugin name/);
+  await assert.rejects(() => ext.setPluginEnabled('-x@user', true), /invalid plugin name/);
+  await assert.rejects(() => ext.setPluginEnabled('foo&calc@user', true), /invalid plugin name/);
+
+  assert.deepEqual(calls, []);
+});

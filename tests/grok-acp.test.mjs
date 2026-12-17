@@ -1,17 +1,20 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import {
   createAcpClient,
   resolveGrokBin,
+  resolveGrokSpawn,
   unwrapWindowsShim,
   killGrokProcess,
   spawnGrokAgent,
   isSafeGrokArg,
   assertSafeGrokArgs,
 } from '../src/grok-acp.js';
+import { spawnAcpProcess } from '../src/acp-client.js';
 
 function fakeTransport() {
   const written = [];
@@ -265,4 +268,72 @@ test('notifications reach onNotification and unknown methods return -32601', asy
   await new Promise((resolve) => setImmediate(resolve));
   const reply = JSON.parse(written.at(-1));
   assert.equal(reply.error.code, -32601);
+});
+
+test('createAcpClient ignores non-object JSON stdout lines without crashing', async () => {
+  const { client, written, incoming } = fakeTransport();
+  for (const primitive of [null, 123, true, false, 'hello']) {
+    assert.doesNotThrow(() => incoming(primitive));
+  }
+
+  const pending = client.request('initialize', { protocolVersion: 1 });
+  const sent = JSON.parse(written[0]);
+  incoming({ jsonrpc: '2.0', id: sent.id, result: { ok: true } });
+  assert.deepEqual(await pending, { ok: true });
+});
+
+test('spawnAcpProcess rejects request immediately when stdin is destroyed or not writable', async () => {
+  for (const stdinState of [
+    { destroyed: true, writable: false },
+    { destroyed: false, writable: false },
+    { destroyed: false, writable: true, writableEnded: true },
+  ]) {
+    const proc = Object.assign(new EventEmitter(), {
+      stdin: Object.assign(new EventEmitter(), stdinState, { write() {} }),
+      stdout: null,
+      stderr: null,
+    });
+    const { client } = spawnAcpProcess({
+      command: 'grok',
+      args: ['agent', 'stdio'],
+      spawnImpl: () => proc,
+    });
+    await assert.rejects(
+      client.request('initialize', { protocolVersion: 1 }, { timeoutMs: 60_000 }),
+      /not writable/,
+    );
+  }
+});
+
+test('resolveGrokSpawn and spawnGrokAgent set shell:true only for un-unwrapped .cmd/.bat on win32', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'grok-cmd-shell-'));
+  try {
+    const cmd = path.join(dir, 'grok.cmd');
+    await writeFile(cmd, '@echo off\n');
+
+    assert.deepEqual(resolveGrokSpawn(() => cmd, { platform: 'win32' }), {
+      command: cmd,
+      prefixArgs: [],
+      shell: true,
+    });
+    assert.deepEqual(resolveGrokSpawn(() => cmd, { platform: 'linux' }), {
+      command: cmd,
+      prefixArgs: [],
+      shell: false,
+    });
+
+    const seen = [];
+    const fakeProc = { on() {}, stdin: { on() {} }, stderr: { on() {} } };
+    spawnGrokAgent({
+      platform: 'win32',
+      resolveBin: () => cmd,
+      spawnImpl: (command, args, opts) => {
+        seen.push({ command, args, opts });
+        return fakeProc;
+      },
+    });
+    assert.equal(seen[0].opts.shell, true);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });

@@ -61,21 +61,26 @@ export function unwrapWindowsShim(command, options = {}) {
   return unwrapShimBase(command, { ...options, siblingExeNames: ['agy.exe'] });
 }
 
-export function resolveAntigravitySpawn(resolveBin = resolveAntigravityBin) {
+export function resolveAntigravitySpawn(resolveBin = resolveAntigravityBin, {
+  platform = process.platform,
+  unwrapShim = unwrapWindowsShim,
+} = {}) {
   const command = resolveBin();
-  const unwrapped = unwrapWindowsShim(command);
-  if (unwrapped) return unwrapped;
-  return { command, prefixArgs: [] };
+  const unwrapped = unwrapShim(command);
+  if (unwrapped) return { ...unwrapped, shell: false };
+  const shell = platform === 'win32' && /\.(cmd|bat)$/i.test(command);
+  return { command, prefixArgs: [], shell };
 }
 
 export const killAntigravityProcess = killProcessTree;
 
-export function spawnAntigravityAgent({ cwd, spawnImpl = spawn, resolveBin } = {}) {
-  const { command, prefixArgs } = resolveAntigravitySpawn(resolveBin);
+export function spawnAntigravityAgent({ cwd, spawnImpl = spawn, resolveBin, platform = process.platform } = {}) {
+  const { command, prefixArgs, shell } = resolveAntigravitySpawn(resolveBin, { platform });
   return spawnAcpProcess({
     command,
     args: [...prefixArgs, 'acp'],
     cwd,
     spawnImpl,
+    shell,
   });
 }
