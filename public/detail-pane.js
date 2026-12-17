@@ -51,6 +51,7 @@ export function initDetailPane({ panel, headerLabel, followLiveBtn, tabButtons, 
   // Changes tab: 'session' folds this session's own tool calls; the rest read
   // `git diff` (unstaged / staged / against HEAD) through loadDiff(mode).
   let changesSource = 'session';
+  const collapsedChangeDirs = new Set(); // folder keys the user collapsed in the Changes tree
   let changesFile = null; // path of the file drilled into, or null for the table
   let gitDiff = null; // { mode, files, error } once loaded, null while loading
   let gitDiffGen = 0; // bumped per fetch so a slow stale response can't paint over a newer one
@@ -477,15 +478,74 @@ export function initDetailPane({ panel, headerLabel, followLiveBtn, tabButtons, 
       if (cls) td.className = cls;
       return td;
     };
+    // Build a folder trie. Separators may be / or \ (mixed hosts), and the
+    // drive/root segment is just the first folder.
+    const root = { dirs: new Map(), files: [] };
     for (const row of rows) {
-      const tr = tbody.insertRow();
-      const file = cell(tr, row.path, 'changes-file');
-      file.title = row.path;
-      if (showEdits) cell(tr, String(row.edits));
-      cell(tr, row.counted ? `+${row.added}` : '-', 'changes-add');
-      cell(tr, row.counted ? `-${row.removed}` : '-', 'changes-del');
-      tr.addEventListener('click', row.onClick);
+      const parts = row.path.split(/[\\/]+/).filter(Boolean);
+      const name = parts.pop() ?? row.path;
+      let node = root;
+      let key = '';
+      for (const part of parts) {
+        key += `${part}/`;
+        if (!node.dirs.has(part)) node.dirs.set(part, { name: part, key, dirs: new Map(), files: [] });
+        node = node.dirs.get(part);
+      }
+      node.files.push({ row, name });
     }
+    const totals = (node) => {
+      let edits = 0; let added = 0; let removed = 0; let counted = false;
+      for (const { row } of node.files) {
+        edits += row.edits ?? 0; added += row.added; removed += row.removed;
+        counted ||= !!row.counted;
+      }
+      for (const dir of node.dirs.values()) {
+        const t = totals(dir);
+        edits += t.edits; added += t.added; removed += t.removed; counted ||= t.counted;
+      }
+      node.sum = { edits, added, removed, counted };
+      return node.sum;
+    };
+    totals(root);
+    const indentFor = (td, depth) => { td.style.paddingLeft = `${8 + depth * 16}px`; };
+    const emit = (node, depth) => {
+      // Compact single-child folder chains ("a/b/c") into one row.
+      const dirs = [...node.dirs.values()].sort((a, b) => a.name.localeCompare(b.name));
+      for (let dir of dirs) {
+        let label = dir.name;
+        while (dir.dirs.size === 1 && !dir.files.length) {
+          dir = dir.dirs.values().next().value;
+          label += `/${dir.name}`;
+        }
+        const open = !collapsedChangeDirs.has(dir.key);
+        const tr = tbody.insertRow();
+        tr.className = 'changes-dir';
+        const td = cell(tr, `${open ? '▾' : '▸'} ${label}`, 'changes-file');
+        td.title = label;
+        indentFor(td, depth);
+        const s = dir.sum;
+        if (showEdits) cell(tr, String(s.edits));
+        cell(tr, s.counted ? `+${s.added}` : '', 'changes-add');
+        cell(tr, s.counted ? `-${s.removed}` : '', 'changes-del');
+        tr.addEventListener('click', () => {
+          if (collapsedChangeDirs.has(dir.key)) collapsedChangeDirs.delete(dir.key);
+          else collapsedChangeDirs.add(dir.key);
+          render();
+        });
+        if (open) emit(dir, depth + 1);
+      }
+      for (const { row, name } of [...node.files].sort((a, b) => a.name.localeCompare(b.name))) {
+        const tr = tbody.insertRow();
+        const file = cell(tr, name, 'changes-file changes-leaf');
+        file.title = row.path;
+        indentFor(file, depth);
+        if (showEdits) cell(tr, String(row.edits));
+        cell(tr, row.counted ? `+${row.added}` : '-', 'changes-add');
+        cell(tr, row.counted ? `-${row.removed}` : '-', 'changes-del');
+        tr.addEventListener('click', row.onClick);
+      }
+    };
+    emit(root, 0);
     const total = table.createTFoot().insertRow();
     cell(total, `${rows.length} file${rows.length === 1 ? '' : 's'}`);
     if (showEdits) cell(total, String(rows.reduce((n, r) => n + r.edits, 0)));

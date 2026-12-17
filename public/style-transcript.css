@@ -129,7 +129,9 @@
   .changes-table th { color: var(--warn); font-weight: 700; text-align: right; padding: 4px 8px 6px; border-bottom: 3px solid var(--border); }
   .changes-table td { text-align: right; padding: 5px 8px; border-bottom: 1px solid var(--border); }
   .changes-table th:first-child, .changes-table td:first-child { text-align: left; }
-  .changes-table td.changes-file { color: var(--ok); max-width: 0; width: 100%; overflow: hidden; text-overflow: ellipsis; direction: rtl; }
+  .changes-table td.changes-file { color: var(--ok); max-width: 0; width: 100%; overflow: hidden; text-overflow: ellipsis; }
+  .changes-table tr.changes-dir td.changes-file { color: var(--text); font-weight: 600; }
+  .changes-table tr.changes-dir td { opacity: 0.9; }
   .changes-table tbody tr { cursor: pointer; }
   .changes-table tbody tr:hover td { background: var(--panel); }
   .changes-table .changes-add { color: var(--ok); }
