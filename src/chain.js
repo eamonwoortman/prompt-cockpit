@@ -71,6 +71,12 @@ export async function chainSession(row, target, deps = {}) {
     provider: targetId,
     subscription: subscription || undefined,
     permissionMode: mode,
+    maxThinkingTokens: row.maxThinkingTokens,
+    thinkingDisplay: row.thinkingDisplay,
+    autoContinue: row.autoContinue,
+    rateLimitAction: row.rateLimitAction,
+    chainList: Array.isArray(row.chainList) ? row.chainList.map((t) => ({ ...t })) : row.chainList,
+    chainOptions: row.chainOptions,
     hideBuiltinPeerTools: row.hideBuiltinPeerTools,
     // The temp folder holding the transcript, readable without a prompt.
     additionalDirectories: readDir ? [readDir] : undefined,
@@ -83,7 +89,14 @@ export async function chainSession(row, target, deps = {}) {
     },
   });
   try {
-    await seed(created);
+    await seed(created, {
+      maxThinkingTokens: row.maxThinkingTokens,
+      thinkingDisplay: row.thinkingDisplay,
+      autoContinue: row.autoContinue,
+      rateLimitAction: row.rateLimitAction,
+      chainList: row.chainList,
+      chainOptions: row.chainOptions,
+    });
     // Apply the mode through the live provider control path too: launch-time
     // options alone do not confirm that the initialized session accepted it.
     // Wait for the provider's init first: Claude reports its own mode there
@@ -102,15 +115,15 @@ export async function chainSession(row, target, deps = {}) {
 }
 
 // Resolves once the row has left 'starting' (the provider's init arrived).
-// An unknown row or a slow init just resolves; a dead row rejects.
+// A slow init resolves at timeout; a missing or dead row rejects.
 export async function awaitInit(id, { timeoutMs = 10_000, pollMs = 50 } = {}) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     const live = registry.get(id);
-    if (!live || live.state !== 'starting') {
-      if (live && (live.state === 'error' || live.state === 'closed')) throw new Error('the new session failed to start');
-      return;
+    if (!live || live.state === 'error' || live.state === 'closed') {
+      throw new Error('the new session failed to start');
     }
+    if (live.state !== 'starting') return;
     // eslint-disable-next-line no-await-in-loop
     await new Promise((resolve) => setTimeout(resolve, pollMs));
   }
@@ -124,10 +137,19 @@ export async function confirmStart(id, { timeoutMs = 20_000, pollMs = 100 } = {}
   while (Date.now() < deadline) {
     const live = registry.get(id);
     if (!live || live.state === 'error' || live.state === 'closed') throw new Error('the new session failed to start');
-    if (live.state === 'running') return;
+    if (live.state === 'running') {
+      // Wait one brief tick so an immediate async spawn/auth failure is caught before returning.
+      // eslint-disable-next-line no-await-in-loop
+      await new Promise((resolve) => setTimeout(resolve, pollMs));
+      const after = registry.get(id);
+      if (!after || after.state === 'error' || after.state === 'closed') throw new Error('the new session failed to start');
+      return;
+    }
     // eslint-disable-next-line no-await-in-loop
     await new Promise((resolve) => setTimeout(resolve, pollMs));
   }
+  const live = registry.get(id);
+  if (!live || live.state === 'error' || live.state === 'closed') throw new Error('the new session failed to start');
 }
 
 // What server.js hands the registry.

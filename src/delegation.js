@@ -65,7 +65,9 @@ export function createDelegation({ sessions, pushTurn, broadcast, broadcastSumma
   // the reply to attach to (see relayDelegationResult). Same-cwd lookup
   // first, then falls back to any session in the same handshake-trust group.
   function resolveTarget(origin, targetName) {
-    return findByName(origin.cwd, targetName) || findTrustedByName(targetName);
+    const local = findByName(origin.cwd, targetName);
+    if (local && isSessionTrusted(local)) return local;
+    return findTrustedByName(targetName) || local;
   }
 
   // Follows the "is blocked waiting on" edges (row.awaitingOn, set while an
@@ -173,7 +175,7 @@ export function createDelegation({ sessions, pushTurn, broadcast, broadcastSumma
     const finalText = finalAnswerText(tag, message) || fullText;
     const wrapped = buildDelegatedHeader('result', targetRow.name || 'session', finalText, tag.task);
     const queueId = pushTurn(origin, wrapped); // not tagged - this is a plain turn for origin, not itself a delegation
-    if (fullText !== finalText) {
+    if (queueId !== null && fullText !== finalText) {
       const marker = {
         type: 'cockpit:delegate-full-trace',
         queueId,

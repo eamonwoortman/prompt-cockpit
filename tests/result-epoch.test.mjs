@@ -44,15 +44,26 @@ test('consume by identity does not let a never-arriving abandoned turn steal the
   assert.equal(late.stale, true);
 });
 
-test('stamp uses abandoned-in-flight meta so leftover assistant text keeps the old epoch', () => {
+test('stamp uses abandoned-in-flight meta so late FIFO messages do not leak into a new turn', () => {
   const t = createResultEpochTracker();
   t.push('a');
   t.forceIdle();
-  t.push('b');
-  const msg = { type: 'assistant' };
-  t.stamp(msg);
-  assert.equal(msg._cockpitEpoch, 0);
-  assert.equal(msg._cockpitQueueId, 'a');
+
+  const idleMsg = { type: 'assistant' };
+  t.stamp(idleMsg);
+  assert.equal(idleMsg._cockpitEpoch, 0);
+  assert.equal(idleMsg._cockpitQueueId, 'a');
+
+  const b = t.push('b');
+  const lateMsg = { type: 'assistant' };
+  t.stamp(lateMsg);
+  assert.equal(lateMsg._cockpitEpoch, 0);
+  assert.equal(lateMsg._cockpitQueueId, 'a');
+
+  const explicitMsg = { type: 'assistant' };
+  t.stamp(explicitMsg, b);
+  assert.equal(explicitMsg._cockpitEpoch, 1);
+  assert.equal(explicitMsg._cockpitQueueId, 'b');
 });
 
 // forceIdle abandons the whole remaining pending list. Grok's runPrompt
@@ -178,9 +189,29 @@ test('frontPending is the in-flight turn, never an abandoned one', () => {
   const t = createResultEpochTracker();
   t.push('a');
   t.forceIdle();
+  assert.equal(t.frontPending(), null, 'an abandoned turn must not look like an active live turn');
+  assert.equal(t.currentMeta().queueId, 'a', 'while idle, stamping falls back to the abandoned meta');
+
   t.push('b');
   assert.equal(t.frontPending().queueId, 'b', 'leftover narration from `a` must not append into `b`\'s tag');
-  assert.equal(t.currentMeta().queueId, 'a', 'stamping still uses the abandoned in-flight meta');
+  assert.equal(t.currentMeta().queueId, 'a', 'stamping still attributes late FIFO messages to the abandoned turn until consumed');
+});
+
+test('clearAbandoned drops stuck abandoned turns so subsequent live turns stamp cleanly', () => {
+  const t = createResultEpochTracker();
+  t.push('stuck');
+  t.forceIdle();
+  t.clearAbandoned();
+
+  const b = t.push('b');
+  const msgB = { type: 'assistant' };
+  t.stamp(msgB);
+  assert.equal(msgB._cockpitEpoch, 1);
+  assert.equal(msgB._cockpitQueueId, 'b');
+  assert.equal(t.consume(b).stale, false);
+
+  assert.equal(t.frontPending(), null);
+  assert.equal(t.currentMeta(), null);
 });
 
 test('snapshot.pendingCountHistory records only real pending.length transitions, oldest first', () => {

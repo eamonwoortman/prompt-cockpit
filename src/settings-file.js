@@ -4,8 +4,11 @@
 // independently, so concurrent writes don't clobber each other and other
 // keys already in the file always round-trip untouched.
 import { randomBytes } from 'node:crypto';
-import { readFile, writeFile, mkdir, rename, unlink } from 'node:fs/promises';
+import { readFile, writeFile, mkdir, rename, copyFile, unlink } from 'node:fs/promises';
 import path from 'node:path';
+
+const WIN32_RETRY_CODES = new Set(['EPERM', 'EACCES', 'EBUSY']);
+const WIN32_RENAME_DELAYS_MS = [15, 40, 100];
 
 export function settingsPath(cwd) {
   return path.join(cwd, '.claude', 'settings.local.json');
@@ -16,22 +19,62 @@ export async function readSettingsFile(cwd) {
   return settings;
 }
 
+export async function readJsonSettingsChecked(filePath) {
+  let raw;
+  try {
+    raw = await readFile(filePath, 'utf-8');
+  } catch (err) {
+    if (err?.code === 'ENOENT') return { settings: {}, corrupt: false };
+    throw err;
+  }
+  try {
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { settings: {}, corrupt: true };
+    }
+    return { settings: parsed, corrupt: false };
+  } catch {
+    return { settings: {}, corrupt: true };
+  }
+}
+
 // Like readSettingsFile, but distinguishes "missing" (fine to treat as {})
 // from "corrupt" (must not silently overwrite with {} and destroy content
 // recoverable by hand). Internal: only updateSettingsFile needs that
 // distinction.
 async function readSettingsFileChecked(cwd) {
-  let raw;
+  return readJsonSettingsChecked(settingsPath(cwd));
+}
+
+export async function replaceFileAtomic(tmp, dest, {
+  platform = process.platform,
+  renameImpl = rename,
+  copyFileImpl = copyFile,
+  unlinkImpl = unlink,
+  sleepImpl = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+} = {}) {
   try {
-    raw = await readFile(settingsPath(cwd), 'utf-8');
-  } catch {
-    return { settings: {}, corrupt: false }; // missing file - not an error
+    await renameImpl(tmp, dest);
+    return;
+  } catch (err) {
+    if (platform !== 'win32' || !WIN32_RETRY_CODES.has(err?.code)) throw err;
   }
-  try {
-    return { settings: JSON.parse(raw), corrupt: false };
-  } catch {
-    return { settings: {}, corrupt: true };
+
+  for (const delayMs of WIN32_RENAME_DELAYS_MS) {
+    await sleepImpl(delayMs);
+    try {
+      await renameImpl(tmp, dest);
+      return;
+    } catch (err) {
+      if (!WIN32_RETRY_CODES.has(err?.code)) throw err;
+    }
   }
+
+  // Last resort on Windows when antivirus/indexer/reader locks keep blocking
+  // rename over dest: overwrite dest in place rather than unlinking it first,
+  // so dest is never deleted if replacement fails or during a concurrent read.
+  await copyFileImpl(tmp, dest);
+  try { await unlinkImpl(tmp); } catch { /* dest already holds the new contents */ }
 }
 
 async function writeSettingsFile(cwd, settings) {
@@ -41,23 +84,16 @@ async function writeSettingsFile(cwd, settings) {
   const payload = JSON.stringify(settings, null, 2) + '\n';
   try {
     await writeFile(tmp, payload, 'utf-8');
-    try {
-      await rename(tmp, dest);
-    } catch (err) {
-      // Windows cannot rename over an existing file. Replace dest then
-      // retry - a crash in that window leaves dest gone but tmp intact,
-      // which is recoverable, unlike a half-written dest.
-      if (process.platform === 'win32') {
-        await unlink(dest);
-        await rename(tmp, dest);
-      } else {
-        throw err;
-      }
-    }
+    await replaceFileAtomic(tmp, dest);
   } catch (err) {
     try { await unlink(tmp); } catch { /* tmp may not exist */ }
     throw err;
   }
+}
+
+export function writeQueueKey(targetPath, platform = process.platform) {
+  const resolved = path.resolve(targetPath);
+  return platform === 'win32' ? resolved.toLowerCase() : resolved;
 }
 
 // One in-flight read-modify-write chain per resolved cwd, so writes
@@ -71,7 +107,7 @@ const writeQueues = new Map();
 // while holding this cwd's queue slot, so no other updateSettingsFile
 // call for the same cwd can interleave a read in between.
 export async function updateSettingsFile(cwd, mutator) {
-  const key = path.resolve(cwd);
+  const key = writeQueueKey(cwd);
   const prev = writeQueues.get(key) || Promise.resolve();
   const run = prev.catch(() => {}).then(async () => {
     const { settings, corrupt } = await readSettingsFileChecked(cwd);

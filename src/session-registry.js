@@ -13,6 +13,7 @@ import { getProvider, parseProvider } from './provider-registry.js';
 import { createDelegation } from './delegation.js';
 import { accountUsageCache } from './account-usage-cache.js';
 import { nextTargets, ownTarget, normalizeChainOptions, looksLikeRateLimit, isRateLimitFailure, quotaCountdownMs } from './chain-policy.js';
+import { normalizeChainList } from './chain.js';
 import { describeSessionError } from './session-error.js';
 import { appendChainLog } from './chain-log.js';
 import * as presence from './presence.js';
@@ -96,8 +97,10 @@ export function createSession({ cwd, resume, name, model, permissionMode, histor
     // brand-new attach draw from the same source instead of two separate
     // buffers that could drift apart.
     eventLog: createEventLog(),
+    historyInitialTotal: history ? history.length : (resume ? null : 0),
     historyTotal: history ? history.length : 0,
     historyShownCount, // fixed at creation - distinct from the event log, which keeps growing with live traffic
+    earlierHistoryInFlight: null,
     // Unresolved approval requests in arrival order - a single field would
     // drop the earlier banner (and strand that tool call) whenever two
     // gated tools wait at once. A reconnecting client replays the whole list.
@@ -191,7 +194,8 @@ export function createSession({ cwd, resume, name, model, permissionMode, histor
   row.terminalOutput = createTerminalOutput();
   sessions.set(id, row);
 
-  row.handle = startSessionImpl({ additionalDirectories,
+  try {
+    row.handle = startSessionImpl({ additionalDirectories,
     hideBuiltinPeerTools: row.hideBuiltinPeerTools,
     cwd,
     subscription: row.subscription,
@@ -227,8 +231,13 @@ export function createSession({ cwd, resume, name, model, permissionMode, histor
     onMcpAuthRequest: () => broadcastMcpAuth(id),
     onMcpAuthResolved: () => broadcastMcpAuth(id),
   });
+  } catch (err) {
+    cleanupClosedRow(row);
+    sessions.delete(id);
+    throw err;
+  }
 
-  if (providerDescriptor.accountLimitsKey) {
+  if (sessions.get(id) === row && providerDescriptor.accountLimitsKey) {
     const query = row.handle?.query;
     const read = providerDescriptor.supportsLiveAccountLimits?.(query)
       ? () => providerDescriptor.readAccountLimits(query) : undefined;
@@ -334,23 +343,27 @@ function pushTurn(row, text, tag = null) {
   return queueId;
 }
 
+function cleanupClosedRow(row) {
+  clearAutoContinueTimer(row);
+  clearChainWatch(row);
+  clearUsageBroadcastTimer(row);
+  row.unsubscribeAccountLimits?.();
+  // session.js's close() only interrupts the current turn; its `result`
+  // still arrives asynchronously, but sessions.delete(id) runs
+  // synchronously, so handleMessage would find nothing and skip the
+  // tag-claim/relay - stranding a delegation origin forever if not failed
+  // explicitly here first.
+  delegation.failPendingDelegations(row, 'the target session was closed before it replied');
+  row.terminalOutput?.close();
+}
+
 // Ends a session's live query() and drops its row. Nothing currently calls
 // this automatically (see server.js's DELETE route comment) - sessions
 // otherwise accumulate for the cockpit process's entire lifetime.
 export function closeSession(id) {
   const row = sessions.get(id);
   if (!row) return false;
-  clearAutoContinueTimer(row);
-  clearChainWatch(row);
-  clearUsageBroadcastTimer(row);
-  row.unsubscribeAccountLimits?.();
-  // session.js's close() only interrupts the current turn; its `result`
-  // still arrives asynchronously, but sessions.delete(id) below runs
-  // synchronously, so handleMessage would find nothing and skip the
-  // tag-claim/relay - stranding a delegation origin forever if not failed
-  // explicitly here first.
-  delegation.failPendingDelegations(row, 'the target session was closed before it replied');
-  row.terminalOutput?.close();
+  cleanupClosedRow(row);
   row.handle.close();
   sessions.delete(id);
   return true;
@@ -555,8 +568,23 @@ export async function interruptTurn(id) {
   await queryPassthrough(id, async (row) => {
     const queued = row.handle.listQueue();
     dropped = recoverableTexts(row, queued);
-    await row.handle.interrupt();
-    for (const { id: queueId } of queued) failDroppedTurn(row, queueId);
+    const epochBefore = row.handle.turns?.epoch;
+    const pendingBefore = row.handle.turns?.pendingQueueIds?.() ?? [];
+    try {
+      await row.handle.interrupt();
+    } finally {
+      for (const { id: queueId } of queued) failDroppedTurn(row, queueId);
+      // Grok/Antigravity call resultEpoch.forceIdle() inside interrupt(),
+      // bumping epoch and moving the in-flight turn to `abandoned`. Its late
+      // result (if any) arrives with `_cockpitStale = true`, so fail any
+      // orphaned in-flight delegation tag here rather than stranding the origin.
+      if (row.handle.turns && epochBefore !== undefined && row.handle.turns.epoch !== epochBefore) {
+        for (const queueId of pendingBefore) {
+          const tag = row.handle.turns.claimTag?.(queueId);
+          if (tag) delegation.relayDelegationResult(row, tag, { ok: false, errorText: 'the delegated task was interrupted before it replied' });
+        }
+      }
+    }
   });
   return dropped;
 }
@@ -673,6 +701,7 @@ export async function chainSession(idOrRow, target, { trigger = 'manual' } = {})
   const row = typeof idOrRow === 'string' ? sessions.get(idOrRow) : idOrRow;
   if (!row) throw new Error(`unknown session: ${idOrRow}`);
   if (!chainRunner) throw new Error('chaining is not available');
+  if (row.chainedTo) throw new Error('this session has already been chained');
   const to = target || chainCandidates(row)[0];
   if (!to) throw new Error('no further account in the chain list');
   if (isHiddenTarget(to)) throw new Error('that account is hidden in Settings > Server > Accounts');
@@ -690,7 +719,7 @@ export async function chainSession(idOrRow, target, { trigger = 'manual' } = {})
     return result;
   } finally {
     row.chaining = false;
-    broadcastSummary(row.id);
+    broadcastRow(row, { type: 'cockpit:state', session: toSummary(row) });
   }
 }
 
@@ -702,9 +731,7 @@ function logChain(row, entry) {
 // session that died on its limit), which broadcast(id) cannot.
 function broadcastRow(row, payload) {
   const data = JSON.stringify(payload);
-  for (const ws of row.clients) {
-    if (ws.readyState === ws.OPEN) ws.send(data);
-  }
+  for (const ws of row.clients) sendRaw(ws, data);
 }
 
 // Automatic hop: walk the remaining accounts in list order and take the
@@ -722,6 +749,7 @@ async function autoChain(idOrRow) {
       try {
         // eslint-disable-next-line no-await-in-loop -- strictly one attempt at a time, in list order
         if (!(await getProvider(candidate.provider).isAvailable())) throw new Error(`${candidate.provider} is not available on this machine`);
+        if (row.chaining || row.chainedTo) break;
         // eslint-disable-next-line no-await-in-loop
         const result = await chainSession(row, candidate, { trigger: 'auto' });
         broadcastRow(row, { type: 'cockpit:chained', session: { id: result.id, token: result.token }, auto: true });
@@ -731,11 +759,12 @@ async function autoChain(idOrRow) {
         logChain(row, { event: 'chain-failed', to: candidate, detail: String(err.message || err) });
       }
     }
+    if (row.chaining || row.chainedTo) return;
     row.chainError = candidates.length
       ? `No account in the chain list could take over: ${String(lastError?.message || lastError)}`
       : 'The chain list is used up: no further account to chain to.';
     logChain(row, { event: 'chain-stopped', detail: row.chainError });
-    if (sessions.get(row.id) === row) broadcastSummary(row.id);
+    broadcastRow(row, { type: 'cockpit:state', session: toSummary(row) });
   } finally {
     row.autoChaining = false;
   }
@@ -795,7 +824,7 @@ export async function setChainPolicy(id, { rateLimitAction, chainList, chainOpti
   const row = sessions.get(id);
   if (!row) throw new Error(`unknown session: ${id}`);
   row.rateLimitAction = rateLimitAction;
-  row.chainList = Array.isArray(chainList) ? chainList : [];
+  row.chainList = chainList == null ? [] : normalizeChainList(chainList);
   row.chainOptions = normalizeChainOptions(chainOptions || row.chainOptions);
   row.chainError = null; // a new choice supersedes the last attempt's failure
   if (rateLimitAction !== 'chain') clearChainWatch(row);
@@ -841,14 +870,29 @@ export async function loadEarlierHistory(id, fetchHistoryImpl) {
   if (!row) throw new Error(`unknown session: ${id}`);
   if (!row.providerSessionId) throw new Error('session has no provider session id yet');
 
-  const fetchHistory = fetchHistoryImpl || getProvider(row.provider).fetchHistory;
-  const full = await fetchHistory(row.providerSessionId, row.cwd, { subscription: row.subscription });
-  const earlier = full.slice(0, Math.max(0, full.length - row.historyShownCount));
-  row.historyTotal = full.length;
-  row.historyShownCount = full.length;
-  broadcastSummary(id); // hasEarlierHistory flips to false for every connected tab, not just the requester
+  const run = async () => {
+    const fetchHistory = fetchHistoryImpl || getProvider(row.provider).fetchHistory;
+    const full = await fetchHistory(row.providerSessionId, row.cwd, { subscription: row.subscription });
+    // Live turns appended after resume extend `full` at the tail; slice against
+    // the initial on-disk total when known so already-rendered messages are not resent.
+    const baseline = row.historyInitialTotal != null ? Math.min(full.length, row.historyInitialTotal) : full.length;
+    const earlier = full.slice(0, Math.max(0, baseline - row.historyShownCount));
+    if (row.historyInitialTotal == null) row.historyInitialTotal = baseline;
+    row.historyTotal = baseline;
+    row.historyShownCount = baseline;
+    broadcastSummary(id); // hasEarlierHistory flips to false for every connected tab, not just the requester
+    return earlier;
+  };
 
-  return earlier;
+  const prev = row.earlierHistoryInFlight || Promise.resolve();
+  const next = prev.then(run, run);
+  const settled = next.catch(() => {});
+  row.earlierHistoryInFlight = settled;
+  try {
+    return await next;
+  } finally {
+    if (row.earlierHistoryInFlight === settled) row.earlierHistoryInFlight = null;
+  }
 }
 
 // Fork the conversation at `userMessageId` into a new, independent cockpit
@@ -903,7 +947,12 @@ export async function toggleMcpServer(id, name, enabled) {
 }
 
 export async function reconnectMcpServer(id, name) {
-  return queryPassthrough(id, (row) => row.handle.query.reconnectMcpServer(name));
+  return queryPassthrough(id, (row) => {
+    if (typeof row.handle.query?.reconnectMcpServer !== 'function') {
+      throw new Error('reconnectMcpServer is not supported by this provider');
+    }
+    return row.handle.query.reconnectMcpServer(name);
+  });
 }
 
 export async function mcpOauthLogin(id, name) {
@@ -947,8 +996,7 @@ function setState(id, state) {
   // cleanup and delete - reaping here first would leave handleError's row
   // lookup empty and silently skip that cleanup.
   if (state === 'closed') {
-    row.unsubscribeAccountLimits?.();
-    row.terminalOutput?.close();
+    cleanupClosedRow(row);
     sessions.delete(id);
   }
 }
@@ -1066,11 +1114,16 @@ function handleMessage(id, message) {
     // Which turn just finished is decided by the turn tracker, never
     // position: every provider stamps `_cockpitQueueId` onto its result,
     // so an interleaved human turn or a late force-idled result stays
-    // harmless. `_cockpitStale` means the tag was already failed at
-    // force-idle time, so there's nothing to claim.
-    if (message._cockpitStale !== true) {
-      const tag = row.handle.turns?.claimTag(message._cockpitQueueId);
-      if (tag) delegation.relayDelegationResult(row, tag, { ok: true, message });
+    // harmless. `_cockpitStale` normally means the tag was already failed at
+    // force-idle/interrupt time, so claimTag returns null; if a stale tag
+    // somehow still lingered, fail it cleanly rather than stranding its origin.
+    const tag = row.handle.turns?.claimTag(message._cockpitQueueId);
+    if (tag) {
+      if (message._cockpitStale === true) {
+        delegation.relayDelegationResult(row, tag, { ok: false, errorText: 'the delegated task was interrupted before it replied' });
+      } else {
+        delegation.relayDelegationResult(row, tag, { ok: true, message });
+      }
     }
     refreshContextUsage(id); // a real round trip to the CLI - once per finished turn, not per message
     refreshRateLimits(id);
@@ -1387,7 +1440,7 @@ function scheduleAutoContinue(id) {
       row.autoContinueTimer = setTimeout(async () => {
         row.autoContinueTimer = null;
         await refreshRateLimits(id);
-        if (sessions.get(id) === row && row.autoContinue && row.rateLimitHit && !row.autoContinueTimer) scheduleAutoContinue(id);
+        if (sessions.get(id) === row && row.state !== 'closed' && row.autoContinue && row.rateLimitHit && !row.autoContinueTimer) scheduleAutoContinue(id);
       }, 60_000);
     }
     return;
@@ -1396,12 +1449,17 @@ function scheduleAutoContinue(id) {
   row.autoContinueTimer = setTimeout(() => {
     row.autoContinueTimer = null;
     // Re-check rather than trusting the closure: the checkbox may have been
-    // turned off, or the limit may already have cleared, in the time this
-    // timer sat waiting.
+    // turned off, the session may have closed, or the limit may already have
+    // cleared in the time this timer sat waiting.
+    if (sessions.get(row.id) !== row || row.state === 'closed') return;
     if (!row.autoContinue || !row.rateLimitHit) return;
     row.rateLimitHit = null;
     row.chainOffer = false;
-    pushTurn(row, 'Continue'); // Must go through pushTurn, not handle.pushInput directly - see its comment
+    try {
+      pushTurn(row, 'Continue'); // Must go through pushTurn, not handle.pushInput directly - see its comment
+    } catch (err) {
+      console.error(`[cockpit] auto-continue pushTurn failed for ${id}:`, err);
+    }
     broadcastSummary(id);
   }, delay);
 }
@@ -1557,15 +1615,22 @@ function broadcastSummary(id) {
   broadcast(id, { type: 'cockpit:state', session: toSummary(row) });
 }
 
-function broadcast(id, payload) {
-  const row = sessions.get(id);
-  if (!row) return;
-  const data = JSON.stringify(payload);
-  for (const ws of row.clients) {
-    if (ws.readyState === ws.OPEN) ws.send(data);
+function sendRaw(ws, data) {
+  if (ws.readyState !== ws.OPEN) return;
+  try {
+    ws.send(data);
+  } catch {
+    // broken or closing socket — never abort sibling deliveries or throw out of callbacks
   }
 }
 
+function broadcast(id, payload) {
+  const row = sessions.get(id);
+  if (!row) return;
+  broadcastRow(row, payload);
+}
+
 function send(ws, payload) {
-  if (ws.readyState === ws.OPEN) ws.send(JSON.stringify(payload));
+  if (ws.readyState !== ws.OPEN) return;
+  sendRaw(ws, JSON.stringify(payload));
 }

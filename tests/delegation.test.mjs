@@ -716,3 +716,126 @@ test('hideBuiltinPeerTools reaches the provider start call and survives a sessio
   registry.createSession({ cwd: '/tmp/proj', name: 'B', startSessionImpl: plain });
   assert.equal(plain.lastOpts.hideBuiltinPeerTools, false);
 });
+
+test('interruptTurn fails queued delegation tags even if handle.interrupt() throws', async () => {
+  registry._reset();
+  const aImpl = fakeStartSession();
+  const a = registry.createSession({ cwd: '/tmp/proj', name: 'A', startSessionImpl: aImpl });
+  const bImpl = fakeStartSession();
+  const b = registry.createSession({ cwd: '/tmp/proj', name: 'B', startSessionImpl: bImpl });
+
+  registry.delegateTask(a.id, 'B', 'queued task');
+  const [queueId] = pendingTurnIds(b);
+  bImpl.queue = [{ id: queueId, text: 'queued task' }];
+  b.handle.interrupt = async () => { throw new Error('RPC timeout'); };
+
+  await assert.rejects(() => registry.interruptTurn(b.id), /RPC timeout/);
+  assert.equal(frontDelegationTag(b), null);
+  assert.match(aImpl.lastInput, /ERROR: the delegated task was removed from the queue before it ran/);
+});
+
+test('interruptTurn on a Grok/Antigravity handle that bumps epoch fails the orphaned in-flight delegation tag and ignores the stale result', async () => {
+  registry._reset();
+  const aImpl = fakeStartSession();
+  const a = registry.createSession({ cwd: '/tmp/proj', name: 'A', startSessionImpl: aImpl });
+  const cImpl = fakeStartSession();
+  const c = registry.createSession({ cwd: '/tmp/proj', name: 'C', startSessionImpl: cImpl });
+  const bImpl = fakeStartSession();
+  const b = registry.createSession({ cwd: '/tmp/proj', name: 'B', provider: 'grok', startSessionImpl: bImpl });
+
+  registry.delegateTask(a.id, 'B', 'in-flight task');
+  bImpl.queue = []; // already running, not in local queue
+  b.handle.interrupt = async () => {
+    b.handle.turns.forceIdle();
+    bImpl.emitState('idle');
+  };
+
+  await registry.interruptTurn(b.id);
+  assert.equal(pendingTurnCount(b), 0);
+  assert.equal(frontDelegationTag(b), null);
+  assert.match(aImpl.lastInput, /ERROR: the delegated task was interrupted before it replied/);
+
+  // New delegation pushed after interrupt must not be affected by A's late stale result.
+  const aInputsBefore = aImpl.allInputs.length;
+  registry.delegateTask(c.id, 'B', 'fresh task from C');
+  bImpl.emitMessage({ type: 'assistant', message: { content: [{ type: 'text', text: 'stale reply' }] } });
+  bImpl.emitMessage({ type: 'result' });
+  assert.equal(aImpl.allInputs.length, aInputsBefore, 'A must not receive a duplicate relay');
+  assert.equal(cImpl.lastInput, undefined, 'C must not receive A\'s stale result');
+
+  bImpl.emitMessage({ type: 'assistant', message: { content: [{ type: 'text', text: 'reply to C' }] } });
+  bImpl.emitMessage({ type: 'result' });
+  assert.match(cImpl.lastInput, /reply to C/);
+});
+
+test('handleMessage fails a lingering stale delegation tag instead of stranding its origin', () => {
+  registry._reset();
+  const aImpl = fakeStartSession();
+  const a = registry.createSession({ cwd: '/tmp/proj', name: 'A', startSessionImpl: aImpl });
+  const bImpl = fakeStartSession();
+  const b = registry.createSession({ cwd: '/tmp/proj', name: 'B', startSessionImpl: bImpl });
+
+  registry.delegateTask(a.id, 'B', 'task from A');
+  // Simulate a handle-level forceIdle() that bypassed registry.forceIdle() / interruptTurn().
+  b.handle.turns.forceIdle();
+
+  bImpl.emitMessage({ type: 'result' });
+  assert.match(aImpl.lastInput, /ERROR: the delegated task was interrupted before it replied/);
+});
+
+test('Claude-style interruptTurn (no epoch bump) keeps the in-flight delegation tag until its result arrives', async () => {
+  registry._reset();
+  const aImpl = fakeStartSession();
+  const a = registry.createSession({ cwd: '/tmp/proj', name: 'A', startSessionImpl: aImpl });
+  const bImpl = fakeStartSession();
+  const b = registry.createSession({ cwd: '/tmp/proj', name: 'B', provider: 'claude', startSessionImpl: bImpl });
+
+  registry.delegateTask(a.id, 'B', 'in-flight claude task');
+  bImpl.queue = [];
+
+  await registry.interruptTurn(b.id);
+  assert.equal(aImpl.lastInput, undefined, 'Claude in-flight turn still emits a live result');
+  assert.equal(pendingTurnCount(b), 1);
+
+  bImpl.emitMessage({ type: 'assistant', message: { content: [{ type: 'text', text: 'partial work' }] } });
+  bImpl.emitMessage({ type: 'result' });
+  assert.match(aImpl.lastInput, /partial work/);
+});
+
+
+test('untrusted local namesake does not shadow a trusted cross-project session', () => {
+  registry._reset();
+  const origin = registry.createSession({ cwd: '/tmp/proj', name: 'Origin', startSessionImpl: fakeStartSession() });
+  const localUntrusted = registry.createSession({ cwd: '/tmp/proj', name: 'Helper', startSessionImpl: fakeStartSession() });
+  registry.setSessionHandshake(localUntrusted.id, 'wrong-secret');
+  const remoteImpl = fakeStartSession();
+  const remoteTrusted = registry.createSession({ cwd: '/tmp/other', name: 'Helper', startSessionImpl: remoteImpl });
+
+  const result = registry.delegateTask(origin.id, 'Helper', 'cross-project ask');
+  assert.equal(result.targetId, remoteTrusted.id);
+  assert.match(remoteImpl.lastInput, /cross-project ask/);
+});
+
+test('dropped reply turn does not emit cockpit:delegate-full-trace with queueId null', () => {
+  registry._reset();
+  const originImpl = fakeStartSession();
+  const origin = registry.createSession({ cwd: '/tmp/proj', name: 'Origin', startSessionImpl: originImpl });
+  const targetImpl = fakeStartSession();
+  registry.createSession({ cwd: '/tmp/proj', name: 'Target', startSessionImpl: targetImpl });
+  const ws = fakeWs();
+  registry.attachClient(origin.id, ws);
+  ws.sent = [];
+
+  registry.delegateTask(origin.id, 'Target', 'do multi-step work');
+  originImpl.closed = true; // pushTurn(origin, wrapped) will return null on reply
+
+  targetImpl.emitMessage({ type: 'assistant', message: { content: [{ type: 'text', text: 'Step 1 narration' }] } });
+  targetImpl.emitMessage({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 't1', name: 'Bash', input: { command: 'ls' } }] } });
+  targetImpl.emitMessage({ type: 'assistant', message: { content: [{ type: 'text', text: 'Final answer' }] } });
+  targetImpl.emitMessage({ type: 'result' });
+
+  const traceWs = ws.sent.find((m) => m.type === 'sdk:message' && m.message.type === 'cockpit:delegate-full-trace');
+  assert.equal(traceWs, undefined, 'must not broadcast full-trace marker when reply pushTurn returned null');
+  const traceLog = origin.eventLog.entries.find((e) => e.message?.type === 'cockpit:delegate-full-trace');
+  assert.equal(traceLog, undefined, 'must not append full-trace marker to eventLog when reply pushTurn returned null');
+});

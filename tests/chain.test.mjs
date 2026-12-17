@@ -8,10 +8,17 @@ import os from 'node:os';
 import path from 'node:path';
 import * as registry from '../src/session-registry.js';
 import * as presence from '../src/presence.js';
-import { chainSession, normalizeChainTarget, normalizeChainList, RATE_LIMIT_ACTIONS } from '../src/chain.js';
+import { chainSession, awaitInit, confirmStart, normalizeChainTarget, normalizeChainList, RATE_LIMIT_ACTIONS } from '../src/chain.js';
 import { readChainLog } from '../src/chain-log.js';
+import { setSessionDefaults } from '../src/session-defaults.js';
 import { fakeStartSession, fakeWs } from './test-helpers.mjs';
+import { useTestSubscriptionSettings } from './helpers/subscription-settings.mjs';
 import { startCodexSession } from '../src/codex-session.js';
+
+useTestSubscriptionSettings([
+  { id: 'second', label: 'Second', configDir: '~/.claude-second' },
+  { id: 'third', label: 'Third', configDir: '~/.claude-third' },
+]);
 
 const rejected = { type: 'rate_limit_event', rate_limit_info: { status: 'rejected', resetsAt: Math.floor(Date.now() / 1000) + 3600 } };
 const own = { provider: 'claude', subscription: 'default' };
@@ -269,6 +276,7 @@ test('chainSession starts the target in the same folder with defaults, the folde
     fetchHistory: async (sid, cwd) => { assert.equal(sid, 'sid'); assert.equal(cwd, '/proj'); return [{ type: 'user', message: { content: 'do the thing' } }]; },
     createSession: (opts) => { created.push(opts); return { id: 'new', token: 'tok' }; },
     seedSessionDefaults: async () => {},
+    awaitInit: async () => {},
     setPermissionMode: async () => {},
     sendInput: async (id, text) => { sent.push({ id, text }); },
     confirmStart: async () => {},
@@ -297,6 +305,7 @@ test('chainSession falls back to the inline recap when the transcript cannot be 
     writeTranscript: async () => { throw new Error('disk full'); },
     createSession: (opts) => { dirs = opts.additionalDirectories; return { id: 'n', token: 't' }; },
     seedSessionDefaults: async () => {},
+    awaitInit: async () => {},
     setPermissionMode: async () => {},
     sendInput: async (id, text) => { sent.push(text); },
     confirmStart: async () => {},
@@ -312,6 +321,7 @@ test('permission mode "inherit" copies the source session\'s mode', async () => 
     fetchHistory: async () => [],
     createSession: (opts) => { mode = opts.permissionMode; return { id: 'n', token: 't' }; },
     seedSessionDefaults: async () => {},
+    awaitInit: async () => {},
     setPermissionMode: async () => {},
     sendInput: async () => {},
     confirmStart: async () => {},
@@ -327,6 +337,7 @@ test('a source in auto mode hands auto on, whatever the folder setting says', as
     fetchHistory: async () => [],
     createSession: (opts) => { mode = opts.permissionMode; return { id: 'n', token: 't' }; },
     seedSessionDefaults: async () => {},
+    awaitInit: async () => {},
     setPermissionMode: async (id, value) => { assert.equal(id, 'n'); order.push(value); },
     sendInput: async () => { order.push('send'); },
     confirmStart: async () => {},
@@ -417,6 +428,7 @@ test('chainSession closes the new session and throws when it fails to start afte
     fetchHistory: async () => [],
     createSession: () => ({ id: 'n', token: 't' }),
     seedSessionDefaults: async () => {},
+    awaitInit: async () => {},
     setPermissionMode: async () => {},
     sendInput: async () => {},
     confirmStart: async () => { throw new Error('the new session failed to start'); },
@@ -466,5 +478,148 @@ test('a chain list with only hidden accounts left stops instead of chaining', as
     assert.match(row.chainError, /used up/);
   } finally {
     registry.setHiddenTargetCheck(() => false);
+  }
+});
+
+test('chainSession rejects if row.chainedTo is already set', async () => {
+  const { row } = await chainRow();
+  registry.setChainRunner(async () => ({ id: 'n1', token: 't', mode: 'default' }));
+  await registry.chainSession(row.id, B);
+  await assert.rejects(() => registry.chainSession(row.id, C), /already been chained/);
+});
+
+test('autoChain aborts without overwriting chainError if a manual chain lands while isAvailable awaits', async () => {
+  away();
+  const prevGrokBin = process.env.GROK_BIN;
+  process.env.GROK_BIN = '/nonexistent-grok-bin-for-test';
+  try {
+    const { row, impl } = await chainRow({ chainList: [own, { provider: 'grok' }, B] });
+    let runnerCalls = 0;
+    let releaseManual;
+    registry.setChainRunner(() => {
+      runnerCalls += 1;
+      return new Promise((resolve) => {
+        releaseManual = () => resolve({ id: `manual-${runnerCalls}`, token: 't', mode: 'default' });
+      });
+    });
+    impl.emitMessage(rejected); // triggers autoChain -> awaits grok.isAvailable()
+    const manual = registry.chainSession(row.id, B); // manual chain in flight while isAvailable awaits
+    await new Promise((resolve) => setTimeout(resolve, 30)); // let grok.isAvailable() settle while row.chaining is true
+    releaseManual();
+    await manual;
+    await tick();
+    assert.equal(runnerCalls, 1);
+    assert.deepEqual(row.chainedTo, { id: 'manual-1' });
+    assert.equal(row.chainError, null);
+  } finally {
+    if (prevGrokBin === undefined) delete process.env.GROK_BIN;
+    else process.env.GROK_BIN = prevGrokBin;
+  }
+});
+
+test('failed autoChain broadcasts cockpit:state with chainError even after handleError removes row from sessions', async () => {
+  away();
+  registry._reset();
+  const impl = fakeStartSession();
+  const cwd = await tmpCwd();
+  const row = registry.createSession({ cwd, provider: 'grok', startSessionImpl: impl, rateLimitAction: 'chain', chainList: [B] });
+  const ws = fakeWs();
+  registry.attachClient(row.id, ws, 0);
+  ws.sent = [];
+  registry.setChainRunner(async () => { throw new Error('target down'); });
+
+  impl.emitError(new Error('429 rate limit exceeded'));
+  await tick();
+
+  assert.equal(registry.get(row.id), undefined);
+  const stateMsg = ws.sent.find((m) => m.type === 'cockpit:state' && /target down/.test(m.session?.chainError || ''));
+  assert.ok(stateMsg, 'connected tabs must still receive cockpit:state with chainError after handleError deletes the row');
+});
+
+test('setChainPolicy normalizes chainList so { provider: "claude" } cannot self-chain infinitely', async () => {
+  away();
+  const { row, impl } = await chainRow({ rateLimitAction: 'none', chainList: [] });
+  let ran = 0;
+  registry.setChainRunner(async () => { ran += 1; return { id: 'n', token: 't', mode: 'default' }; });
+  await registry.setChainPolicy(row.id, { rateLimitAction: 'chain', chainList: [{ provider: 'claude' }] });
+  assert.deepEqual(row.chainList, [{ provider: 'claude', subscription: 'default' }]);
+  assert.equal(registry.toSummary(row).chainNext, null);
+
+  impl.emitMessage(rejected);
+  await tick();
+  assert.equal(ran, 0);
+  assert.match(row.chainError, /used up/);
+});
+
+test('awaitInit rejects if the session disappears from the registry during startup', async () => {
+  registry._reset();
+  await assert.rejects(() => awaitInit('missing-session-id', { timeoutMs: 200, pollMs: 5 }), /failed to start/);
+});
+
+test('confirmStart rejects promptly when missing/errored and catches immediate post-running failure', async () => {
+  registry._reset();
+  const t0 = Date.now();
+  await assert.rejects(() => confirmStart('missing-session-id', { timeoutMs: 20_000, pollMs: 10 }), /failed to start/);
+  assert.ok(Date.now() - t0 < 500, 'confirmStart must not spin for 20s when row is missing');
+
+  const impl = fakeStartSession();
+  const row = registry.createSession({ cwd: await tmpCwd(), startSessionImpl: impl });
+  impl.emitState('running');
+  setTimeout(() => impl.emitError(new Error('auth failed')), 5);
+  await assert.rejects(() => confirmStart(row.id, { timeoutMs: 20_000, pollMs: 20 }), /failed to start/);
+
+  const healthyImpl = fakeStartSession();
+  const healthy = registry.createSession({ cwd: await tmpCwd(), startSessionImpl: healthyImpl });
+  healthyImpl.emitState('running');
+  await confirmStart(healthy.id, { timeoutMs: 20_000, pollMs: 10 });
+});
+
+test('chainSession carries source live settings instead of overwriting them with disk defaults', async () => {
+  registry._reset();
+  const cwd = await tmpCwd();
+  await setSessionDefaults(cwd, {
+    maxThinkingTokens: 4000,
+    thinkingDisplay: 'omitted',
+    autoContinue: true,
+    rateLimitAction: 'ask',
+    chainList: [C],
+    chainOptions: { awayMinutes: 5, permissionMode: 'default' },
+  });
+  const srcImpl = fakeStartSession();
+  const row = registry.createSession({
+    cwd,
+    provider: 'claude',
+    subscription: 'default',
+    maxThinkingTokens: 12000,
+    thinkingDisplay: 'summarized',
+    autoContinue: false,
+    rateLimitAction: 'chain',
+    chainList: [own, B, C],
+    chainOptions: { awayMinutes: 42, permissionMode: 'default' },
+    startSessionImpl: srcImpl,
+  });
+  srcImpl.emitMessage({ type: 'system', subtype: 'init', session_id: 'src-sid' });
+
+  let created;
+  try {
+    await chainSession(row, B, {
+      fetchHistory: async () => [],
+      createSession: (opts) => {
+        const impl = fakeStartSession();
+        created = registry.createSession({ ...opts, startSessionImpl: impl });
+        impl.emitState('idle');
+        setTimeout(() => impl.emitState('running'), 5);
+        return created;
+      },
+    });
+    assert.equal(created.maxThinkingTokens, 12000);
+    assert.equal(created.thinkingDisplay, 'summarized');
+    assert.equal(created.autoContinue, false);
+    assert.equal(created.rateLimitAction, 'chain');
+    assert.deepEqual(created.chainList, [own, B, C]);
+    assert.equal(created.chainOptions.awayMinutes, 42);
+  } finally {
+    if (created) registry.closeSession(created.id);
+    registry.closeSession(row.id);
   }
 });

@@ -3,8 +3,9 @@
 // provider-specific project directory.
 import { randomBytes } from 'node:crypto';
 import { homedir } from 'node:os';
-import { readFile, writeFile, mkdir, rename, unlink } from 'node:fs/promises';
+import { writeFile, mkdir, unlink } from 'node:fs/promises';
 import path from 'node:path';
+import { readJsonSettingsChecked, replaceFileAtomic, writeQueueKey } from './settings-file.js';
 
 export function serverSettingsPath() {
   const configured = process.env.COCKPIT_SETTINGS_FILE;
@@ -12,18 +13,7 @@ export function serverSettingsPath() {
 }
 
 async function readSettingsChecked() {
-  let raw;
-  try {
-    raw = await readFile(serverSettingsPath(), 'utf8');
-  } catch (err) {
-    if (err?.code === 'ENOENT') return { settings: {}, corrupt: false };
-    throw err;
-  }
-  try {
-    return { settings: JSON.parse(raw), corrupt: false };
-  } catch {
-    return { settings: {}, corrupt: true };
-  }
+  return readJsonSettingsChecked(serverSettingsPath());
 }
 
 export async function readServerSettings() {
@@ -38,16 +28,7 @@ async function writeSettings(settings) {
   const tmp = `${dest}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
   try {
     await writeFile(tmp, `${JSON.stringify(settings, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
-    try {
-      await rename(tmp, dest);
-    } catch (err) {
-      if (process.platform === 'win32') {
-        await unlink(dest);
-        await rename(tmp, dest);
-      } else {
-        throw err;
-      }
-    }
+    await replaceFileAtomic(tmp, dest);
   } catch (err) {
     try { await unlink(tmp); } catch { /* the temporary file may not exist */ }
     throw err;
@@ -57,7 +38,7 @@ async function writeSettings(settings) {
 const writeQueues = new Map();
 
 export async function updateServerSettings(mutator) {
-  const key = path.resolve(serverSettingsPath());
+  const key = writeQueueKey(serverSettingsPath());
   const previous = writeQueues.get(key) || Promise.resolve();
   const run = previous.catch(() => {}).then(async () => {
     const { settings, corrupt } = await readSettingsChecked();
