@@ -146,19 +146,27 @@ export function createUpdateChecker({ now = Date.now, probes = PROBES, deps = {}
   const cache = new Map(); // tool -> { at, result }
   const inFlight = new Map(); // tool -> Promise
   let silencedUntil = null; // tool -> ms timestamp, loaded lazily from the store
+  let loadPromise = null;
 
   async function silenced() {
-    if (!silencedUntil) {
-      silencedUntil = new Map();
-      try {
-        for (const [tool, until] of Object.entries(await store.load())) {
-          if (Number.isFinite(until)) silencedUntil.set(tool, until);
+    if (silencedUntil) return silencedUntil;
+    if (!loadPromise) {
+      loadPromise = (async () => {
+        const map = new Map();
+        try {
+          for (const [tool, until] of Object.entries((await store.load()) || {})) {
+            if (Number.isFinite(until)) map.set(tool, until);
+          }
+        } catch {
+          // unreadable store: behave as if nothing was silenced
         }
-      } catch {
-        // unreadable store: behave as if nothing was silenced
-      }
+        silencedUntil = map;
+        return map;
+      })().finally(() => {
+        loadPromise = null;
+      });
     }
-    return silencedUntil;
+    return loadPromise;
   }
 
   async function silenceFor(tool, ms) {

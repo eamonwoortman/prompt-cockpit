@@ -147,3 +147,28 @@ test('updateReport leaves out a CLI that is not installed', async () => {
   };
   assert.deepEqual(await updateReport({ probes }), ['SDK: up to date (1.0.0)']);
 });
+
+test('concurrent check() calls share the initial store.load() and honor persisted snooze', async () => {
+  let loadCalls = 0;
+  let releaseLoad;
+  const clock = { t: 1_000_000 };
+  const store = {
+    load: () => {
+      loadCalls += 1;
+      return new Promise((resolve) => {
+        releaseLoad = () => resolve({ codex: clock.t + 60_000 });
+      });
+    },
+    save: async () => {},
+  };
+  const { checker, calls } = makeChecker(() => OUTDATED, store);
+  const first = checker.check('codex');
+  const second = checker.check('codex');
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(loadCalls, 1);
+  releaseLoad();
+  const [r1, r2] = await Promise.all([first, second]);
+  assert.equal(r1, null);
+  assert.equal(r2, null);
+  assert.equal(calls(), 0, 'persisted snooze must block both concurrent checks without probing');
+});

@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import { mkdtemp, mkdir, writeFile, rm, symlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { aggregateGlobalStats, claudeProjectsDirs, computeGlobalStats, getCachedStats } from '../src/global-stats.js';
+import { aggregateGlobalStats, claudeProjectsDirs, computeGlobalStats, getCachedStats, STATS_RANGES } from '../src/global-stats.js';
+import { registerSystemRoutes } from '../src/routes/system.js';
 
 function assistantLine(ts, model, usage) {
   return JSON.stringify({ type: 'assistant', timestamp: ts, message: { model, usage } });
@@ -497,7 +498,7 @@ test('computeGlobalStats counts a symlinked projects dir once and credits each s
       await writeFile(path.join(proj, `${i}${i}${i}${i}${i}${i}${i}${i}-1111-1111-1111-111111111111.jsonl`),
         owner + assistantLine('2026-08-20T12:00:00.000Z', 'claude-sonnet-5', { input_tokens: 10, output_tokens: 5 }) + '\n');
     }
-    const dirs = claudeProjectsDirs(
+    const dirs = await claudeProjectsDirs(
       [{ id: 'default', configDir: main }, { id: 'work', configDir: work }],
       { env: {}, home },
     );
@@ -511,4 +512,69 @@ test('computeGlobalStats counts a symlinked projects dir once and credits each s
   } finally {
     await rm(root, { recursive: true, force: true });
   }
+});
+
+test('aggregateGlobalStats keeps perProvider tokens and cost_usd_ticks when row.model is null', () => {
+  const ts = Date.parse('2026-09-06T18:00:00Z');
+  const scans = [
+    {
+      firstTs: ts,
+      lastTs: ts,
+      provider: 'grok',
+      rows: [{ ts, model: null, usage: { input_tokens: 50, output_tokens: 8, cost_usd_ticks: 53_492_200 } }],
+    },
+    {
+      firstTs: ts,
+      lastTs: ts,
+      provider: 'antigravity',
+      rows: [{ ts, model: null, usage: { input_tokens: 12, output_tokens: 4 } }],
+    },
+  ];
+  const stats = aggregateGlobalStats(scans, { range: 'all', now: Date.parse('2026-09-07T12:00:00Z') });
+  assert.equal(stats.perProvider.grok.inputTokens, 50);
+  assert.equal(stats.perProvider.grok.outputTokens, 8);
+  assert.equal(stats.perProvider.grok.costUsd, 53_492_200 / 10_000_000_000);
+  assert.equal(stats.totalCostUsd, 53_492_200 / 10_000_000_000);
+  assert.equal(stats.perProvider.antigravity.inputTokens, 12);
+  assert.equal(stats.perProvider.antigravity.outputTokens, 4);
+  assert.deepEqual(stats.perModel, []);
+  assert.deepEqual(stats.unpricedModels, []);
+});
+
+test('aggregateGlobalStats normalizes unknown ranges and getCachedStats caps cache size', async () => {
+  const now = Date.parse('2026-08-20T12:00:00Z');
+  const scans = [
+    { firstTs: now - 40 * 86400000, lastTs: now - 40 * 86400000, rows: [{ ts: now - 40 * 86400000, model: 'm', usage: { input_tokens: 10, output_tokens: 2 } }] },
+  ];
+  assert.deepEqual(STATS_RANGES, ['7d', '30d', 'all']);
+  const unknownRangeStats = aggregateGlobalStats(scans, { range: 'toString', now });
+  assert.equal(unknownRangeStats.sessions, 1);
+
+  const cache = new Map();
+  const inFlight = new Map();
+  await getCachedStats(cache, inFlight, 'k1', 15000, async () => 'v1', 1000, 2);
+  await getCachedStats(cache, inFlight, 'k2', 15000, async () => 'v2', 1000, 2);
+  await getCachedStats(cache, inFlight, 'k3', 15000, async () => 'v3', 1000, 2);
+  assert.equal(cache.size, 2);
+  assert.equal(cache.has('k1'), false);
+  assert.equal(cache.get('k2').result, 'v2');
+  assert.equal(cache.get('k3').result, 'v3');
+});
+
+test('/api/stats rejects invalid range with 400', async () => {
+  let handler;
+  const router = {
+    get(pattern, fn) { if (pattern === '/api/stats') handler = fn; },
+    post() {},
+  };
+  registerSystemRoutes(router);
+  let status;
+  let body;
+  const res = {
+    writeHead(code) { status = code; },
+    end(payload) { body = JSON.parse(payload); },
+  };
+  await handler({}, res, new URL('http://localhost/api/stats?range=bogus'));
+  assert.equal(status, 400);
+  assert.match(body.error, /range must be one of/);
 });

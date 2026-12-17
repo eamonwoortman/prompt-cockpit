@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
+import { mkdtemp, mkdir, writeFile, rm, utimes } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { hasVisibleTarget, isHiddenTarget, markHidden, readHiddenAccounts, setHiddenAccounts } from '../src/hidden-accounts.js';
@@ -95,4 +95,41 @@ test('chain menu options flag hidden providers and accounts', () => {
   const catalog = { list: () => marked.map((detail) => ({ ...detail, label: detail.id })) };
   assert.deepEqual(buildTargetOptions(catalog).map((o) => [o.value, Boolean(o.hidden)]),
     [['claude::default', false], ['claude::mpg', true], ['grok::', true]]);
+});
+
+test('isHiddenTarget caches by mtime/size and reflects setHiddenAccounts, external edits, and deletions', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'cockpit-hidden-cache-'));
+  const previous = process.env.COCKPIT_SETTINGS_FILE;
+  const settingsPath = path.join(root, 'settings.json');
+  process.env.COCKPIT_SETTINGS_FILE = settingsPath;
+  try {
+    await writeFile(settingsPath, JSON.stringify({ hiddenAccounts: ['grok'] }));
+    const fixedTime = new Date('2026-01-01T00:00:00.000Z');
+    await utimes(settingsPath, fixedTime, fixedTime);
+    assert.equal(isHiddenTarget({ provider: 'grok' }), true);
+
+    // Same byte length and same mtime hits the in-memory cache without re-reading disk.
+    await writeFile(settingsPath, JSON.stringify({ hiddenAccounts: ['bard'] }));
+    await utimes(settingsPath, fixedTime, fixedTime);
+    assert.equal(isHiddenTarget({ provider: 'grok' }), true);
+
+    // Updating mtime invalidates the cache and picks up external edits.
+    const laterTime = new Date('2026-01-01T00:00:05.000Z');
+    await utimes(settingsPath, laterTime, laterTime);
+    assert.equal(isHiddenTarget({ provider: 'grok' }), false);
+    assert.equal(isHiddenTarget({ provider: 'bard' }), true);
+
+    // setHiddenAccounts invalidates immediately regardless of mtime/size.
+    await setHiddenAccounts(['codex']);
+    assert.equal(isHiddenTarget({ provider: 'codex' }), true);
+    assert.equal(isHiddenTarget({ provider: 'bard' }), false);
+
+    // Deleting the settings file clears the cached hidden state.
+    await rm(settingsPath);
+    assert.equal(isHiddenTarget({ provider: 'codex' }), false);
+  } finally {
+    if (previous === undefined) delete process.env.COCKPIT_SETTINGS_FILE;
+    else process.env.COCKPIT_SETTINGS_FILE = previous;
+    await rm(root, { recursive: true, force: true });
+  }
 });

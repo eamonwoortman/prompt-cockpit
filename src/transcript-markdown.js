@@ -17,7 +17,9 @@ function truncate(text) {
 // A fence needs to be longer than any run of backticks already inside the
 // content, or it stops being a fence at all once rendered.
 function fence(content) {
-  const text = typeof content === 'string' ? content : JSON.stringify(content, null, 2);
+  const text = content == null
+    ? ''
+    : (typeof content === 'string' ? content : (JSON.stringify(content, null, 2) ?? ''));
   const longestRun = (text.match(/`+/g) || []).reduce((max, run) => Math.max(max, run.length), 0);
   const tickCount = Math.max(3, longestRun + 1);
   const ticks = '`'.repeat(tickCount);
@@ -25,11 +27,14 @@ function fence(content) {
 }
 
 function flattenToolResultContent(content) {
+  if (content == null) return '';
   if (typeof content === 'string') return content;
   if (Array.isArray(content)) {
-    return content.map((c) => (c.type === 'text' ? c.text : JSON.stringify(c))).join('\n');
+    return content
+      .map((c) => (c == null ? '' : (c.type === 'text' ? (c.text ?? '') : (JSON.stringify(c) ?? ''))))
+      .join('\n');
   }
-  return JSON.stringify(content);
+  return JSON.stringify(content) ?? '';
 }
 
 function renderAssistantMessage(lines, message, assistantLabel) {

@@ -97,3 +97,22 @@ test('messagesToMarkdown ignores an unknown message type without crashing', () =
   const md = messagesToMarkdown(messages);
   assert.match(md, /^# Session transcript\n/);
 });
+
+test('messagesToMarkdown handles undefined, null, and sparse array tool_result content without crashing', () => {
+  const messages = [
+    {
+      type: 'user',
+      message: {
+        role: 'user',
+        content: [
+          { type: 'tool_result', content: undefined },
+          { type: 'tool_result', content: null },
+          { type: 'tool_result', content: [null, { type: 'text', text: 'kept' }, undefined] },
+        ],
+      },
+    },
+  ];
+  const md = messagesToMarkdown(messages);
+  assert.equal((md.match(/\*\*Tool result\*\*/g) || []).length, 3);
+  assert.match(md, /kept/);
+});

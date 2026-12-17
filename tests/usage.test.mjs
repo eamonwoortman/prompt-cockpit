@@ -301,3 +301,33 @@ test('costForUsage bills a whole call at long_context rates once the prompt exce
 test('costForUsage prices claude-sonnet-5-5 cache reads at 0.05x input', () => {
   assert.equal(costForUsage('claude-sonnet-5-5', { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 1_000_000 }).cost, 0.1);
 });
+
+test('costForUsage and createUsageAccumulator coerce string tokens and ignore NaN/Infinity', () => {
+  const numericStrings = costForUsage('claude-sonnet-5', {
+    input_tokens: '1000',
+    output_tokens: '500',
+    cache_read_input_tokens: '250',
+    cache_creation: { ephemeral_5m_input_tokens: '100', ephemeral_1h_input_tokens: '50' },
+  });
+  assert.equal(numericStrings.inputTokens, 1000);
+  assert.equal(numericStrings.outputTokens, 500);
+  assert.equal(numericStrings.readTokens, 250);
+  assert.equal(numericStrings.writeTokens, 150);
+  assert.ok(Number.isFinite(numericStrings.cost) && numericStrings.cost > 0);
+
+  const poisoned = costForUsage('claude-sonnet-5', {
+    input_tokens: 'not-a-number',
+    output_tokens: Number.NaN,
+    cache_read_input_tokens: Infinity,
+    cache_creation_input_tokens: 'abc',
+  });
+  assert.deepEqual(poisoned, { cost: 0, inputTokens: 0, outputTokens: 0, writeTokens: 0, readTokens: 0 });
+
+  const acc = createUsageAccumulator();
+  acc.addAssistantMessage({ model: 'claude-sonnet-5', usage: { input_tokens: 1_000_000, output_tokens: 0 } });
+  acc.addAssistantMessage({ model: 'claude-sonnet-5', usage: { input_tokens: 'bad', output_tokens: Number.NaN } });
+  const snap = acc.snapshot();
+  assert.equal(snap.inputTokens, 1_000_000);
+  assert.equal(snap.outputTokens, 0);
+  assert.equal(snap.costUsd, 2);
+});
