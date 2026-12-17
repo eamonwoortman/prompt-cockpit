@@ -125,13 +125,19 @@ export function commandsFromSkills(result) {
   return commands;
 }
 
+function finiteNumber(value) {
+  if (typeof value !== 'number' && (typeof value !== 'string' || value.trim() === '')) return null;
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
 function rateLimitWindow(window) {
-  const utilization = Number(window?.usedPercent);
-  if (!Number.isFinite(utilization)) return null;
-  const resetsAt = Number(window?.resetsAt);
+  const utilization = finiteNumber(window?.usedPercent);
+  if (utilization == null) return null;
+  const resetsAt = finiteNumber(window?.resetsAt);
   return {
     utilization,
-    resets_at: Number.isFinite(resetsAt) ? resetsAt * 1000 : null,
+    resets_at: resetsAt != null ? resetsAt * 1000 : null,
   };
 }
 

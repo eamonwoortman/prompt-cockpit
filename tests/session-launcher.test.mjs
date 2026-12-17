@@ -1,9 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, writeFile, rm, utimes } from 'node:fs/promises';
+import { chmod, mkdtemp, mkdir, writeFile, rm, utimes } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { listResumableSessions, isValidCwd, listDirectory, DRIVES_SENTINEL } from '../src/session-launcher.js';
+import { listAllSessionFiles, listResumableSessions, isValidCwd, listDirectory, DRIVES_SENTINEL } from '../src/session-launcher.js';
 
 async function makeFixtureProjects() {
   const root = await mkdtemp(path.join(tmpdir(), 'cockpit-projects-'));
@@ -122,4 +122,88 @@ test('listDirectory on the drives sentinel lists drive roots (Windows only)', { 
 
 test('listDirectory rejects a path that does not exist', async () => {
   await assert.rejects(() => listDirectory('/nonexistent/path/for/cockpit/tests'));
+});
+
+test('listAllSessionFiles and listResumableSessions ignore directories named *.jsonl', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'cockpit-projects-dirjsonl-'));
+  try {
+    const dir = path.join(root, '-Users-x-project');
+    await mkdir(path.join(dir, 'not-a-file.jsonl'), { recursive: true });
+    await writeFile(
+      path.join(dir, '44444444-4444-4444-4444-444444444444.jsonl'),
+      JSON.stringify({ type: 'user', cwd: '/Users/x/project', message: { content: 'real transcript' } }) + '\n',
+    );
+
+    const files = await listAllSessionFiles(root);
+    assert.equal(files.length, 1);
+    assert.equal(files[0].sessionId, '44444444-4444-4444-4444-444444444444');
+
+    const sessions = await listResumableSessions(root);
+    assert.equal(sessions.length, 1);
+    assert.equal(sessions[0].label, 'real transcript');
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('listResumableSessions skips unreadable transcript files without crashing', { skip: process.getuid?.() === 0 }, async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'cockpit-projects-perm-'));
+  const dir = path.join(root, '-Users-x-project');
+  const unreadable = path.join(dir, '55555555-5555-5555-5555-555555555555.jsonl');
+  try {
+    await mkdir(dir, { recursive: true });
+    await writeFile(
+      path.join(dir, '66666666-6666-6666-6666-666666666666.jsonl'),
+      JSON.stringify({ type: 'user', cwd: '/Users/x/project', message: { content: 'healthy session' } }) + '\n',
+    );
+    await writeFile(unreadable, JSON.stringify({ type: 'user', cwd: '/Users/x/project', message: { content: 'hidden' } }) + '\n');
+    await chmod(unreadable, 0o000);
+
+    const sessions = await listResumableSessions(root);
+    assert.equal(sessions.length, 1);
+    assert.equal(sessions[0].sessionId, '66666666-6666-6666-6666-666666666666');
+    assert.equal(sessions[0].label, 'healthy session');
+  } finally {
+    await chmod(unreadable, 0o644).catch(() => {});
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('listResumableSessions handles early break on large transcripts cleanly', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'cockpit-projects-early-'));
+  try {
+    const dir = path.join(root, '-Users-x-project');
+    await mkdir(dir, { recursive: true });
+    const lines = [
+      JSON.stringify({ type: 'user', cwd: '/Users/x/project', message: { content: 'found on first line' } }),
+      ...Array.from({ length: 500 }, (_, i) => JSON.stringify({ type: 'assistant', message: { content: `line ${i}` } })),
+    ];
+    await writeFile(path.join(dir, '77777777-7777-7777-7777-777777777777.jsonl'), lines.join('\n') + '\n');
+
+    const sessions = await listResumableSessions(root);
+    assert.equal(sessions.length, 1);
+    assert.equal(sessions[0].cwd, '/Users/x/project');
+    assert.equal(sessions[0].label, 'found on first line');
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('listAllSessionFiles walks projects asynchronously and ignores non-jsonl files', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'cockpit-all-files-'));
+  try {
+    const dirA = path.join(root, '-Users-x-a');
+    const dirB = path.join(root, '-Users-x-b');
+    await mkdir(dirA, { recursive: true });
+    await mkdir(dirB, { recursive: true });
+    await writeFile(path.join(dirA, 'a.jsonl'), '{}\n');
+    await writeFile(path.join(dirA, 'notes.txt'), 'ignore');
+    await writeFile(path.join(dirB, 'b.jsonl'), '{}\n');
+
+    const files = await listAllSessionFiles(root);
+    assert.deepEqual(files.map((f) => f.sessionId).sort(), ['a', 'b']);
+    assert.ok(files.every((f) => Number.isFinite(f.mtimeMs)));
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });

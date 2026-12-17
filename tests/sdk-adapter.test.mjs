@@ -306,3 +306,32 @@ test('workspaceDiff stubs an untracked file that overflows the buffer without co
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test('workspaceDiff bounds untracked file count and total untracked diff bytes', async () => {
+  const root = await makeFixtureProject();
+  try {
+    const git = (...args) => execFileAsync('git', args, { cwd: root });
+    await git('init', '-q');
+    await git('config', 'user.email', 'test@example.com');
+    await git('config', 'user.name', 'Test');
+    await git('add', '-A');
+    await git('commit', '-q', '-m', 'init');
+
+    for (let i = 1; i <= 5; i += 1) {
+      await writeFile(path.join(root, `u${i}.txt`), `${'a'.repeat(120)}\n`);
+    }
+
+    const cappedFiles = await workspaceDiff(root, 'unstaged', { maxUntrackedFiles: 2 });
+    assert.equal(cappedFiles.error, undefined);
+    const diffHeaders = cappedFiles.diff.match(/^diff --git /gm) || [];
+    assert.equal(diffHeaders.length, 2);
+
+    const cappedBytes = await workspaceDiff(root, 'unstaged', { maxUntrackedBytes: 400 });
+    assert.equal(cappedBytes.error, undefined);
+    assert.ok(Buffer.byteLength(cappedBytes.diff) <= 400);
+    assert.match(cappedBytes.diff, /u1\.txt/);
+    assert.doesNotMatch(cappedBytes.diff, /u5\.txt/);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});

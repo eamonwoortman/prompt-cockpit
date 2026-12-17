@@ -126,6 +126,9 @@ const DIFF_MODE_ARGS = {
 // A staged-only view can't contain untracked files; the other two should.
 const MODES_WITH_UNTRACKED = new Set(['unstaged', 'head']);
 const DEFAULT_MAX_BUFFER = 10 * 1024 * 1024;
+const MAX_UNTRACKED_DIFF_BYTES = 2 * 1024 * 1024;
+const MAX_UNTRACKED_FILES = 100;
+const GIT_DIFF_TIMEOUT_MS = 5000;
 
 export function isDiffMode(mode) {
   return Object.hasOwn(DIFF_MODE_ARGS, mode);
@@ -136,20 +139,45 @@ export function isDiffMode(mode) {
 // files differ, which execFile surfaces as an error carrying stdout). A file
 // whose diff overflows maxBuffer becomes a header-only stub: the truncated
 // text would end mid-line and swallow the next file's header.
-async function untrackedDiff(cwd, maxBuffer) {
-  const { stdout: list } = await execFileAsync('git', [...GIT, 'ls-files', '--others', '--exclude-standard', '-z'], { cwd, maxBuffer });
+async function untrackedDiff(cwd, { maxBuffer, maxUntrackedBytes, maxUntrackedFiles, gitTimeoutMs }) {
+  const { stdout: list } = await execFileAsync('git', [...GIT, 'ls-files', '--others', '--exclude-standard', '-z'], {
+    cwd,
+    maxBuffer,
+    timeout: gitTimeoutMs,
+  });
+  const files = list.split('\0').filter(Boolean).slice(0, maxUntrackedFiles);
   let out = '';
-  for (const file of list.split('\0').filter(Boolean)) {
+  let totalBytes = 0;
+  for (const file of files) {
+    if (totalBytes >= maxUntrackedBytes) break;
+    const stub = `diff --git a/${file} b/${file}\nnew file mode 100644\nFile too large to diff.\n`;
+    let chunk = '';
     try {
-      const { stdout } = await execFileAsync('git', [...GIT, 'diff', '--no-color', '--no-index', '--', '/dev/null', file], { cwd, maxBuffer });
-      out += stdout;
+      const { stdout } = await execFileAsync('git', [...GIT, 'diff', '--no-color', '--no-index', '--', '/dev/null', file], {
+        cwd,
+        maxBuffer: Math.min(maxBuffer, maxUntrackedBytes - totalBytes),
+        timeout: gitTimeoutMs,
+      });
+      chunk = stdout;
     } catch (err) {
       if (err?.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') {
-        out += `diff --git a/${file} b/${file}\nnew file mode 100644\nFile too large to diff.\n`;
+        chunk = stub;
+      } else if (err?.killed) {
+        chunk = `diff --git a/${file} b/${file}\nnew file mode 100644\nDiff timed out.\n`;
       } else if (typeof err?.stdout === 'string') {
-        out += err.stdout;
+        chunk = err.stdout;
       }
     }
+    if (!chunk) continue;
+    const chunkBytes = Buffer.byteLength(chunk);
+    if (totalBytes + chunkBytes > maxUntrackedBytes) {
+      if (chunk !== stub && totalBytes + Buffer.byteLength(stub) <= maxUntrackedBytes) {
+        out += stub;
+      }
+      break;
+    }
+    out += chunk;
+    totalBytes += chunkBytes;
   }
   return out;
 }
@@ -159,11 +187,18 @@ async function untrackedDiff(cwd, maxBuffer) {
  * @param mode - 'unstaged' | 'staged' | 'head'
  * @returns unified diff text, `git diff` fallback
  */
-export async function workspaceDiff(cwd, mode = 'unstaged', { maxBuffer = DEFAULT_MAX_BUFFER } = {}) {
+export async function workspaceDiff(cwd, mode = 'unstaged', {
+  maxBuffer = DEFAULT_MAX_BUFFER,
+  maxUntrackedBytes = MAX_UNTRACKED_DIFF_BYTES,
+  maxUntrackedFiles = MAX_UNTRACKED_FILES,
+  gitTimeoutMs = GIT_DIFF_TIMEOUT_MS,
+} = {}) {
   if (!isDiffMode(mode)) return { diff: '', source: 'git', error: `unknown diff mode: ${mode}` };
   try {
-    const { stdout } = await execFileAsync('git', DIFF_MODE_ARGS[mode], { cwd, maxBuffer });
-    const untracked = MODES_WITH_UNTRACKED.has(mode) ? await untrackedDiff(cwd, maxBuffer) : '';
+    const { stdout } = await execFileAsync('git', DIFF_MODE_ARGS[mode], { cwd, maxBuffer, timeout: gitTimeoutMs });
+    const untracked = MODES_WITH_UNTRACKED.has(mode)
+      ? await untrackedDiff(cwd, { maxBuffer, maxUntrackedBytes, maxUntrackedFiles, gitTimeoutMs })
+      : '';
     return { diff: stdout + untracked, source: 'git', mode };
   } catch (err) {
     return { diff: '', source: 'git', mode, error: String((err && err.message) || err) };

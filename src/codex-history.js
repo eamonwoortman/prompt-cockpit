@@ -129,6 +129,7 @@ export async function scanCodexUsageFile(filePath) {
       } catch {
         continue;
       }
+      if (!entry || typeof entry !== 'object') continue;
 
       addTimestamp(state, entry.timestamp);
       if (entry.type === 'session_meta') {
@@ -252,7 +253,11 @@ export async function listAllCodexThreads(manager = getCodexAppServerManager()) 
 export async function scanCodexUsageSessions(manager = getCodexAppServerManager(), options = {}) {
   const normalizedOptions = (typeof options === 'string' ? { sessionsDir: options } : options) || {};
   const files = await listAllCodexSessionFiles(normalizedOptions.sessionsDir || codexSessionsRoot());
-  const fileScans = await mapWithConcurrency(files, DEFAULT_SCAN_CONCURRENCY, (f) => cachedScan(f.filePath, f.mtimeMs, scanCodexUsageFile));
+  const fileScans = (await mapWithConcurrency(
+    files,
+    DEFAULT_SCAN_CONCURRENCY,
+    (f) => cachedScan(f.filePath, f.mtimeMs, scanCodexUsageFile),
+  )).map((scan) => ({ ...scan, rows: scan.rows.map((r) => ({ ...r })) }));
   const scansById = new Map();
   const scans = [];
   for (const scan of fileScans) {

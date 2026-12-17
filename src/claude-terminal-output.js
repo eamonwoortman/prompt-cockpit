@@ -1,3 +1,4 @@
+import { StringDecoder } from 'node:string_decoder';
 import { shellCommandFromToolInput } from './git-commit-guard.js';
 
 const SHELL_TOOL = /^(Bash|PowerShell)$/i;
@@ -18,7 +19,7 @@ export function createClaudeTerminalOutput(emit, getTaskOutput) {
   function start(id, label) {
     if (!id || commands.has(id)) return commands.get(id);
     const item = { id, type: 'commandExecution', command: label };
-    const command = { item, offset: 0 };
+    const command = { item, offset: 0, decoder: new StringDecoder('utf8') };
     commands.set(id, command);
     emit('item/started', { item });
     return command;
@@ -30,6 +31,7 @@ export function createClaudeTerminalOutput(emit, getTaskOutput) {
 
   function finish(command, status, output = '') {
     clearTimeout(command.timer);
+    if (commands.get(command.item.id) !== command) return;
     commands.delete(command.item.id);
     if (command.taskId) tasks.delete(command.taskId);
     if (output && command.offset) {
@@ -40,35 +42,63 @@ export function createClaudeTerminalOutput(emit, getTaskOutput) {
       const start = command.offset - command.tail.length;
       const overlap = end - start;
       if (overlap > 0 && bytes.subarray(start, end).equals(command.tail.subarray(0, overlap))) {
-        write(command, bytes.subarray(command.offset).toString());
+        write(command, command.decoder.write(bytes.subarray(command.offset)) + command.decoder.end());
       } else {
+        write(command, command.decoder.end());
         write(command, `\n[Claude final tool result]\n${output}`);
       }
     } else {
+      write(command, command.decoder.end());
       write(command, output);
     }
     emit('item/completed', { item: { ...command.item, status } });
   }
 
-  async function poll(command) {
-    if (commands.get(command.item.id) !== command) return;
+  async function readOnce(command) {
+    if (!getTaskOutput || !command.taskId) return;
     try {
       const snapshot = await getTaskOutput(command.taskId);
-      if (commands.get(command.item.id) !== command) return;
+      if (closed || commands.get(command.item.id) !== command) return;
       const end = snapshot?.total_bytes;
       if (typeof snapshot?.output === 'string' && Number.isSafeInteger(end) && end > command.offset) {
         const bytes = Buffer.from(snapshot.output);
         const start = Math.max(0, end - bytes.length);
-        if (start > command.offset) write(command, '\n[Some earlier output was unavailable from Claude]\n');
-        write(command, bytes.subarray(Math.max(0, command.offset - start)).toString());
+        if (start > command.offset) {
+          write(command, command.decoder.end());
+          write(command, '\n[Some earlier output was unavailable from Claude]\n');
+        }
+        write(command, command.decoder.write(bytes.subarray(Math.max(0, command.offset - start))));
         command.offset = end;
         command.tail = bytes;
       }
     } catch {
       // Older SDKs or tasks that finish between requests can reject polling.
       // The final tool result still carries the foreground command's output.
+    }
+  }
+
+  async function drainTaskOutput(command) {
+    if (command.inFlightPoll) await command.inFlightPoll;
+    if (!closed && commands.get(command.item.id) === command) {
+      const pendingRead = readOnce(command);
+      command.inFlightPoll = pendingRead;
+      try {
+        await pendingRead;
+      } finally {
+        if (command.inFlightPoll === pendingRead) command.inFlightPoll = null;
+      }
+    }
+  }
+
+  async function poll(command) {
+    if (closed || command.settled || commands.get(command.item.id) !== command) return;
+    const pendingRead = readOnce(command);
+    command.inFlightPoll = pendingRead;
+    try {
+      await pendingRead;
     } finally {
-      if (!command.settled && commands.get(command.item.id) === command) {
+      if (command.inFlightPoll === pendingRead) command.inFlightPoll = null;
+      if (!closed && !command.settled && commands.get(command.item.id) === command) {
         command.timer = setTimeout(() => void poll(command), POLL_MS);
         command.timer.unref();
       }
@@ -79,7 +109,7 @@ export function createClaudeTerminalOutput(emit, getTaskOutput) {
     if (!taskId || command.taskId) return;
     command.taskId = taskId;
     tasks.set(taskId, command);
-    if (getTaskOutput) void poll(command);
+    if (!command.settled && getTaskOutput) void poll(command);
   }
 
   return {
@@ -115,12 +145,19 @@ export function createClaudeTerminalOutput(emit, getTaskOutput) {
         } else if (message.subtype === 'task_notification') {
           const command = tasks.get(message.task_id);
           if (!command) return;
+          command.status = message.status;
+          command.settled = true;
+          clearTimeout(command.timer);
           if (command.background) {
-            finish(command, message.status);
-          } else {
-            command.status = message.status;
-            command.settled = true;
-            clearTimeout(command.timer);
+            if (getTaskOutput) {
+              void drainTaskOutput(command).then(() => {
+                if (!closed && commands.get(command.item.id) === command) {
+                  finish(command, message.status);
+                }
+              });
+            } else {
+              finish(command, message.status);
+            }
           }
         }
       } else if (message.type === 'result') {

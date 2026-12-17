@@ -266,7 +266,7 @@ export function startSession({ cwd, additionalDirectories, resume, model, effort
         const safetyCheck = opts.decisionReasonType === 'safetyCheck'
           || (opts.decisionReasonType === 'subcommandResults' && Boolean(opts.decisionReason));
         const downgraded = safetyRecheck.isDowngraded();
-        if (safetyRecheck.isDowngradedFor(opts.toolUseID)) safetyRecheck.restore();
+        if (safetyRecheck.isDowngradedFor(opts.toolUseID)) safetyRecheck.restore(opts.toolUseID);
         if (toolName !== 'AskUserQuestion' && !safetyCheck && !downgraded && (AUTO_ALLOW_MODES.has(currentMode) || alwaysAllowTools.has(toolName))) {
           return { behavior: 'allow', updatedInput: input };
         }
@@ -274,7 +274,17 @@ export function startSession({ cwd, additionalDirectories, resume, model, effort
           const requestId = randomUUID();
           pendingApprovals.set(requestId, { resolve, toolName });
           const title = opts.title || (safetyCheck ? `Safety check: ${opts.decisionReason}` : undefined);
-          onApprovalRequest?.({ requestId, toolName, input, title, displayName: opts.displayName });
+          if (!onApprovalRequest) {
+            pendingApprovals.delete(requestId);
+            resolve({ behavior: 'deny', message: 'Approval handler unavailable' });
+            return;
+          }
+          try {
+            onApprovalRequest({ requestId, toolName, input, title, displayName: opts.displayName });
+          } catch {
+            pendingApprovals.delete(requestId);
+            resolve({ behavior: 'deny', message: 'Approval request failed' });
+          }
         });
       },
       // MCP "needs-auth" badge. Only 'url' (OAuth-style) elicitation is
@@ -466,8 +476,13 @@ export function startSession({ cwd, additionalDirectories, resume, model, effort
           // Only now: this hands the next queued entry to the SDK and echoes
           // its prompt, which must land after this result in the transcript.
           // The broadcast tells the queue panel that entry left the queue.
-          inputQueue.resultReceived();
-          onQueueChange?.(inputQueue.list());
+          // When a stale result from a force-idled turn arrives after a newer
+          // live turn was already pushed, do not clear inFlight / advance the
+          // queue until that live turn's own result arrives.
+          if (!(consumed.stale && pendingTurns > 0)) {
+            inputQueue.resultReceived();
+            onQueueChange?.(inputQueue.list());
+          }
           onStateChange(pendingTurns > 0 ? 'running' : 'idle');
           continue; // already delivered above - skip the generic onMessage(message) below
         } else if (message.type === 'system' && message.subtype === 'elicitation_complete') {
@@ -495,6 +510,7 @@ export function startSession({ cwd, additionalDirectories, resume, model, effort
       onStateChange('error');
       onError(err);
     } finally {
+      clearPendingApprovals();
       terminal?.close();
     }
   })();
@@ -563,9 +579,34 @@ export function startSession({ cwd, additionalDirectories, resume, model, effort
     return removed;
   }
 
+  function syncResultEpochTail(queueIds) {
+    if (sentinelResolved) {
+      resultEpoch.reorderTail(queueIds);
+      return;
+    }
+    // While the priming sentinel is still in flight, no user turn has been
+    // dispatched yet, so resultEpoch.pending[0] is still queued (not running)
+    // and must not be pinned ahead of the rest of the queue.
+    const queued = inputQueue.list().map((e) => e.id);
+    const queuedSet = new Set(queued);
+    const existing = resultEpoch.pendingQueueIds();
+    const existingSet = new Set(existing);
+    const inFlightIds = existing.filter((id) => !queuedSet.has(id));
+    const desired = [...inFlightIds, ...queued.filter((id) => existingSet.has(id))];
+    for (const id of existing) resultEpoch.remove(id);
+    for (const id of desired) resultEpoch.push(id);
+  }
+
+  function clearPendingApprovals(message = 'Session closed') {
+    for (const resolve of pendingGitPushApprovals.values()) resolve(false);
+    pendingGitPushApprovals.clear();
+    for (const { resolve } of pendingApprovals.values()) resolve({ behavior: 'deny', message });
+    pendingApprovals.clear();
+  }
+
   function reorderQueue(queueIds) {
     inputQueue.reorder(queueIds);
-    resultEpoch.reorderTail(queueIds);
+    syncResultEpochTail(queueIds);
     onQueueChange?.(inputQueue.list());
   }
 
@@ -576,7 +617,7 @@ export function startSession({ cwd, additionalDirectories, resume, model, effort
   async function sendNow(queueId) {
     const moved = inputQueue.moveToFront(queueId);
     if (!moved) return false;
-    resultEpoch.reorderTail([queueId]);
+    syncResultEpochTail([queueId]);
     onQueueChange?.(inputQueue.list());
     // Matches close()/forceIdle()'s own handling of this same call below -
     // an interrupt racing session teardown shouldn't surface as an unhandled
@@ -593,10 +634,14 @@ export function startSession({ cwd, additionalDirectories, resume, model, effort
     // queue-panel update if close() runs from a path that doesn't
     // immediately tear down the registry row.
     drainLocalQueue();
-    for (const resolve of pendingGitPushApprovals.values()) resolve(false);
-    pendingGitPushApprovals.clear();
+    clearPendingApprovals();
     inputQueue.close();
     handle.interrupt?.().catch(() => {});
+    try {
+      Promise.resolve(handle.close?.()).catch(() => {});
+    } catch {
+      // Best-effort teardown when the query handle is already closed or throwing.
+    }
   }
 
   // Cancel the turn(s) in flight without tearing down the session, unlike

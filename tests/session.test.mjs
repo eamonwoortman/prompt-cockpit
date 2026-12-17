@@ -8,6 +8,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { startSession } from '../src/session.js';
+import { createSafetyRecheck } from '../src/claude-safety-recheck.js';
 import { useTestSubscriptionSettings } from './helpers/subscription-settings.mjs';
 
 useTestSubscriptionSettings();
@@ -820,4 +821,217 @@ test('auto is restored after the batch if the re-issued command never asks, and 
   const again = await refuseOnce(ctx);
   assert.deepEqual(ctx.modes, ['default', 'auto']);
   assert.equal(again[0]?.hookSpecificOutput, undefined);
+});
+
+
+test('close() calls handle.close() and denies/clears pending approvals; for-await finally also clears pending approvals', async () => {
+  const approvals = [];
+  const { handle, session, getOptions } = startFakeSession({
+    onApprovalRequest: (req) => approvals.push(req),
+  });
+  let handleClosed = 0;
+  handle.close = () => { handleClosed += 1; };
+
+  const pendingOnClose = getOptions().canUseTool('Bash', { command: 'ls' }, {});
+  assert.equal(approvals.length, 1);
+  session.close();
+
+  assert.equal(handleClosed, 1);
+  assert.equal((await pendingOnClose).behavior, 'deny');
+  assert.equal(session.resolveApproval(approvals[0].requestId, { behavior: 'allow' }), false);
+
+  const approvals2 = [];
+  let handle2;
+  let opts2;
+  const session2 = startSession({
+    cwd: '/tmp',
+    queryImpl: (opts) => {
+      opts2 = opts.options;
+      let finishStream;
+      const donePromise = new Promise((r) => { finishStream = r; });
+      handle2 = {
+        interrupt: async () => {},
+        setPermissionMode: async () => {},
+        endStream: finishStream,
+        [Symbol.asyncIterator]() {
+          return {
+            async next() {
+              await donePromise;
+              return { value: undefined, done: true };
+            },
+          };
+        },
+      };
+      return handle2;
+    },
+    onMessage: () => {},
+    onStateChange: () => {},
+    onError: () => {},
+    onApprovalRequest: (req) => approvals2.push(req),
+  });
+  const pendingOnStreamEnd = opts2.canUseTool('Bash', { command: 'pwd' }, {});
+  assert.equal(approvals2.length, 1);
+  handle2.endStream();
+  await flush();
+  assert.equal((await pendingOnStreamEnd).behavior, 'deny');
+  assert.equal(session2.resolveApproval(approvals2[0].requestId, { behavior: 'allow' }), false);
+});
+
+test('canUseTool denies cleanly and clears pendingApprovals when onApprovalRequest throws', async () => {
+  let capturedRequestId;
+  const { session, getOptions } = startFakeSession({
+    onApprovalRequest: (req) => {
+      capturedRequestId = req.requestId;
+      throw new Error('broadcast failed');
+    },
+  });
+
+  const decision = await getOptions().canUseTool('Bash', { command: 'rm -rf x' }, {});
+  assert.equal(decision.behavior, 'deny');
+  assert.equal(session.resolveApproval(capturedRequestId, { behavior: 'allow' }), false);
+});
+
+test('stale result after forceIdle does not advance a newly queued turn ahead of a live in-flight turn', async () => {
+  const messages = [];
+  const states = [];
+  let handle;
+  const session = startSession({
+    cwd: '/tmp',
+    queryImpl: (opts) => { handle = fakeQueryHandleConsuming(opts.prompt); return handle; },
+    onMessage: (msg) => messages.push(msg),
+    onStateChange: (s) => states.push(s),
+    onError: () => {},
+    onApprovalRequest: () => {},
+  });
+  await initHandle(handle);
+
+  session.pushInput('turn 1');
+  await flush();
+  session.forceIdle();
+
+  const turn2Id = session.pushInput('turn 2');
+  const turn3Id = session.pushInput('turn 3');
+  await flush();
+
+  const trackedDispatched = () => handle.dispatched.filter((m) => m.message?.content !== '');
+  assert.deepEqual(trackedDispatched().map((m) => m.message.content), ['turn 1', 'turn 2']);
+  assert.deepEqual(session.listQueue().map((e) => e.id), [turn3Id]);
+
+  // Late stale result for turn 1 arrives while turn 2 is running and turn 3 is queued.
+  handle.push({ type: 'result', subtype: 'success', num_turns: 1, result: 'late 1' });
+  await flush();
+
+  assert.deepEqual(trackedDispatched().map((m) => m.message.content), ['turn 1', 'turn 2']);
+  assert.deepEqual(session.listQueue().map((e) => e.id), [turn3Id]);
+  assert.equal(states[states.length - 1], 'running');
+
+  // Now turn 2 completes -> turn 3 is released and stamped with turn2Id then turn3Id.
+  handle.push({ type: 'result', subtype: 'success', num_turns: 1, result: 'live 2' });
+  await flush();
+  assert.deepEqual(trackedDispatched().map((m) => m.message.content), ['turn 1', 'turn 2', 'turn 3']);
+  assert.equal(session.listQueue().length, 0);
+
+  handle.push({ type: 'result', subtype: 'success', num_turns: 1, result: 'live 3' });
+  await flush();
+  const resultMsgs = messages.filter((m) => m.type === 'result');
+  assert.equal(resultMsgs[1]._cockpitQueueId, turn2Id);
+  assert.equal(resultMsgs[2]._cockpitQueueId, turn3Id);
+  assert.equal(states[states.length - 1], 'idle');
+});
+
+test('sendNow before sentinelResolved keeps resultEpoch order aligned with inputQueue', async () => {
+  const messages = [];
+  let handle;
+  const session = startSession({
+    cwd: '/tmp',
+    queryImpl: (opts) => { handle = fakeQueryHandleConsuming(opts.prompt); return handle; },
+    onMessage: (msg) => messages.push(msg),
+    onStateChange: () => {},
+    onError: () => {},
+    onApprovalRequest: () => {},
+  });
+  handle.push({ type: 'system', subtype: 'init', permissionMode: 'default', session_id: 's1' });
+  await flush();
+
+  // Sentinel has NOT resolved yet: both turns stay queued behind the sentinel.
+  const idA = session.pushInput('turn A');
+  const idB = session.pushInput('turn B');
+  assert.deepEqual(session.listQueue().map((e) => e.id), [idA, idB]);
+
+  assert.equal(await session.sendNow(idB), true);
+  assert.deepEqual(session.listQueue().map((e) => e.id), [idB, idA]);
+  assert.deepEqual(session.turns.pendingQueueIds(), [idB, idA]);
+
+  // Sentinel resolves -> dispatches B first, then A.
+  handle.push({ type: 'result', subtype: 'success', num_turns: 0 });
+  await flush();
+  const trackedDispatched = () => handle.dispatched.filter((m) => m.message?.content !== '');
+  assert.deepEqual(trackedDispatched().map((m) => m.message.content), ['turn B']);
+
+  await finishTurn(handle);
+  assert.deepEqual(trackedDispatched().map((m) => m.message.content), ['turn B', 'turn A']);
+  await finishTurn(handle);
+
+  const results = messages.filter((m) => m.type === 'result');
+  assert.equal(results[0]._cockpitQueueId, idB);
+  assert.equal(results[1]._cockpitQueueId, idA);
+});
+
+test('parallel safety-recheck calls in the same batch stay downgraded until all re-issued calls are checked', async () => {
+  const ctx = await startSafetySession('auto');
+  await ctx.runHooks('PreToolUse', { tool_name: 'Bash', tool_input: { command: 'rm -rf a' }, tool_use_id: 't1' });
+  await ctx.runHooks('PreToolUse', { tool_name: 'Bash', tool_input: { command: 'rm -rf b' }, tool_use_id: 't2' });
+  ctx.handle.push({ type: 'system', subtype: 'permission_denied', tool_name: 'Bash', tool_use_id: 't1', decision_reason_type: 'safetyCheck' });
+  ctx.handle.push({ type: 'system', subtype: 'permission_denied', tool_name: 'Bash', tool_use_id: 't2', decision_reason_type: 'safetyCheck' });
+  await flush();
+  await ctx.runHooks('PostToolBatch', { tool_calls: [{ tool_use_id: 't1' }, { tool_use_id: 't2' }] });
+
+  // Both calls are re-issued in parallel in the next batch.
+  await ctx.runHooks('PreToolUse', { tool_name: 'Bash', tool_input: { command: 'rm -rf a' }, tool_use_id: 't1_retry' });
+  await ctx.runHooks('PreToolUse', { tool_name: 'Bash', tool_input: { command: 'rm -rf b' }, tool_use_id: 't2_retry' });
+  assert.deepEqual(ctx.modes, ['default', 'default']);
+
+  // Checking the first re-issued call must NOT restore 'auto' while t2_retry is still pending.
+  ctx.getOptions().canUseTool('Bash', { command: 'rm -rf a' }, { decisionReasonType: 'safetyCheck', toolUseID: 't1_retry' });
+  await flush();
+  assert.deepEqual(ctx.modes, ['default', 'default']);
+  assert.equal(ctx.approvals.length, 1);
+
+  // Checking the second re-issued call drains the last downgraded id and restores 'auto'.
+  ctx.getOptions().canUseTool('Bash', { command: 'rm -rf b' }, { decisionReasonType: 'safetyCheck', toolUseID: 't2_retry' });
+  await flush();
+  assert.deepEqual(ctx.modes, ['default', 'default', 'auto']);
+  assert.equal(ctx.approvals.length, 2);
+});
+
+test('createSafetyRecheck clears per-turn maps in endTurn() and bounds the refused set', async () => {
+  const switched = [];
+  const recheck = createSafetyRecheck({
+    getMode: () => 'auto',
+    setCliMode: async (m) => { switched.push(m); },
+    onRestoreError: () => {},
+  });
+
+  // endTurn() clears `calls` and `owedNotes`, so a stale noteDenied/postToolBatch cannot fire afterwards.
+  await recheck.preToolUse({ tool_name: 'Bash', tool_input: { command: 'rm -rf x' }, tool_use_id: 't1' });
+  recheck.noteDenied({ decision_reason_type: 'safetyCheck', tool_use_id: 't1' });
+  await recheck.endTurn();
+  const batchAfterEnd = await recheck.postToolBatch({ tool_calls: [{ tool_use_id: 't1' }] });
+  assert.equal(batchAfterEnd.hookSpecificOutput, undefined);
+
+  // Refuse 205 distinct commands: the earliest 5 should be evicted when the 200-entry cap is hit.
+  for (let i = 0; i < 205; i += 1) {
+    const id = `id-${i}`;
+    await recheck.preToolUse({ tool_name: 'Bash', tool_input: { command: `rm -rf f-${i}` }, tool_use_id: id });
+    recheck.noteDenied({ decision_reason_type: 'safetyCheck', tool_use_id: id });
+    await recheck.postToolBatch({ tool_calls: [{ tool_use_id: id }] });
+  }
+  assert.deepEqual(switched, []);
+
+  // Oldest evicted command does not trigger a downgrade; newest retained command still does.
+  await recheck.preToolUse({ tool_name: 'Bash', tool_input: { command: 'rm -rf f-0' }, tool_use_id: 'retry-old' });
+  assert.equal(recheck.isDowngraded(), false);
+  await recheck.preToolUse({ tool_name: 'Bash', tool_input: { command: 'rm -rf f-204' }, tool_use_id: 'retry-new' });
+  assert.equal(recheck.isDowngraded(), true);
+  assert.deepEqual(switched, ['default']);
 });

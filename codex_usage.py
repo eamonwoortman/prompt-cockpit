@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import sys
@@ -33,13 +34,17 @@ from typing import Any, Iterable
 # Offline fallback. Keep this self-contained so the script still works when
 # copied out of the repository. A local --pricing file overrides these rates.
 DEFAULT_RATES: dict[str, dict[str, float]] = {
+    "gpt-6.3-astra": {"input": 8, "output": 40, "cache_write_5m": 10, "cache_write_1h": 10, "cache_read": 0.4},
+    "gpt-6.2-sol": {"input": 2, "output": 10, "cache_write_5m": 2.5, "cache_write_1h": 2.5, "cache_read": 0.1},
+    "gpt-6.2-astra": {"input": 8, "output": 40, "cache_write_5m": 10, "cache_write_1h": 10, "cache_read": 0.4},
     "gpt-6-astra": {"input": 10, "output": 50, "cache_write_5m": 12.5, "cache_write_1h": 12.5, "cache_read": 1},
     "gpt-6.1-sol": {"input": 2, "output": 10, "cache_write_5m": 2.5, "cache_write_1h": 2.5, "cache_read": 0.1},
     "gpt-6.1": {"input": 2, "output": 10, "cache_write_5m": 2.5, "cache_write_1h": 2.5, "cache_read": 0.1},
+    "gpt-6.1-terra": {"input": 1, "output": 5, "cache_write_5m": 1.25, "cache_write_1h": 1.25, "cache_read": 0.05},
     "gpt-6-sol": {"input": 2, "output": 10, "cache_write_5m": 2.5, "cache_write_1h": 2.5, "cache_read": 0.2},
     "gpt-6-luna": {"input": 0.1, "output": 0.5, "cache_write_5m": 0.125, "cache_write_1h": 0.125, "cache_read": 0.01},
-    "gpt-5.6-sol": {"input": 4, "output": 20, "cache_write_5m": 5, "cache_write_1h": 5, "cache_read": 0.4},
-    "gpt-5.6": {"input": 4, "output": 20, "cache_write_5m": 5, "cache_write_1h": 5, "cache_read": 0.4},
+    "gpt-5.6-sol": {"input": 5, "output": 30, "cache_write_5m": 6.25, "cache_write_1h": 6.25, "cache_read": 0.5},
+    "gpt-5.6": {"input": 5, "output": 30, "cache_write_5m": 6.25, "cache_write_1h": 6.25, "cache_read": 0.5},
     "gpt-5.6-terra": {"input": 2, "output": 12, "cache_write_5m": 2.5, "cache_write_1h": 2.5, "cache_read": 0.2},
     "gpt-5.6-luna": {"input": 0.2, "output": 1.2, "cache_write_5m": 0.25, "cache_write_1h": 0.25, "cache_read": 0.02},
     "gpt-5.5": {"input": 5, "output": 30, "cache_write_5m": 5, "cache_write_1h": 5, "cache_read": 0.5},
@@ -52,6 +57,12 @@ DEFAULT_RATES: dict[str, dict[str, float]] = {
     "gpt-5.3-codex": {"input": 1.75, "output": 14, "cache_write_5m": 1.75, "cache_write_1h": 1.75, "cache_read": 0.175},
     "gpt-5.4": {"input": 2.5, "output": 15, "cache_write_5m": 2.5, "cache_write_1h": 2.5, "cache_read": 0.25},
     "gpt-5.4-mini": {"input": 0.75, "output": 4.5, "cache_write_5m": 0.75, "cache_write_1h": 0.75, "cache_read": 0.075},
+    "gpt-5.4-nano": {"input": 0.2, "output": 1.25, "cache_write_5m": 0.2, "cache_write_1h": 0.2, "cache_read": 0.02},
+    "gpt-5.2": {"input": 1.75, "output": 14, "cache_write_5m": 1.75, "cache_write_1h": 1.75, "cache_read": 0.175},
+    "gpt-5.1": {"input": 1.25, "output": 10, "cache_write_5m": 1.25, "cache_write_1h": 1.25, "cache_read": 0.125},
+    "gpt-5": {"input": 1.25, "output": 10, "cache_write_5m": 1.25, "cache_write_1h": 1.25, "cache_read": 0.125},
+    "gpt-5-mini": {"input": 0.25, "output": 2, "cache_write_5m": 0.25, "cache_write_1h": 0.25, "cache_read": 0.025},
+    "gpt-5-nano": {"input": 0.05, "output": 0.4, "cache_write_5m": 0.05, "cache_write_1h": 0.05, "cache_read": 0.005},
 }
 
 UUID_AT_END = re.compile(r"([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$", re.I)
@@ -62,7 +73,14 @@ def number_or_zero(value: Any) -> float:
         number = float(value)
     except (TypeError, ValueError):
         return 0.0
-    return number if number >= 0 else 0.0
+    return number if math.isfinite(number) and number >= 0 else 0.0
+
+
+def _first_str(*values: Any) -> str | None:
+    for value in values:
+        if isinstance(value, str) and value:
+            return value
+    return None
 
 
 def timestamp_ms(value: Any) -> float | None:
@@ -70,11 +88,17 @@ def timestamp_ms(value: Any) -> float | None:
     if value is None or value == "":
         return None
     if isinstance(value, (int, float)) and not isinstance(value, bool):
-        return value * 1000 if value < 10_000_000_000 else float(value)
+        if not math.isfinite(value):
+            return None
+        ms = value * 1000 if value < 10_000_000_000 else float(value)
+        return ms if math.isfinite(ms) else None
     if isinstance(value, str):
         try:
             numeric = float(value)
-            return numeric * 1000 if numeric < 10_000_000_000 else numeric
+            if not math.isfinite(numeric):
+                return None
+            ms = numeric * 1000 if numeric < 10_000_000_000 else numeric
+            return ms if math.isfinite(ms) else None
         except ValueError:
             pass
         try:
@@ -82,8 +106,9 @@ def timestamp_ms(value: Any) -> float | None:
             parsed = datetime.fromisoformat(text)
             if parsed.tzinfo is None:
                 parsed = parsed.astimezone()
-            return parsed.timestamp() * 1000
-        except ValueError:
+            ms = parsed.timestamp() * 1000
+            return ms if math.isfinite(ms) else None
+        except (ValueError, OSError, OverflowError):
             return None
     return None
 
@@ -174,8 +199,8 @@ def usage_record(entry: dict[str, Any]) -> tuple[str, str | None, str | None, di
         usage = payload.get("usage") or payload.get("last_token_usage") or payload.get("lastTokenUsage")
         return (
             "record",
-            payload.get("turn_id") or payload.get("turnId"),
-            payload.get("model"),
+            _first_str(payload.get("turn_id"), payload.get("turnId")),
+            _first_str(payload.get("model")),
             usage_to_shared(usage),
         )
 
@@ -186,8 +211,8 @@ def usage_record(entry: dict[str, Any]) -> tuple[str, str | None, str | None, di
         usage = info.get("last_token_usage") or info.get("lastTokenUsage")
         return (
             "legacy",
-            payload.get("turn_id") or payload.get("turnId"),
-            payload.get("model"),
+            _first_str(payload.get("turn_id"), payload.get("turnId")),
+            _first_str(payload.get("model")),
             usage_to_shared(usage),
         )
     return None
@@ -212,7 +237,7 @@ def scan_file(path: Path) -> dict[str, Any]:
     }
 
     try:
-        handle = path.open("r", encoding="utf-8")
+        handle = path.open("r", encoding="utf-8", errors="replace")
     except OSError as exc:
         state["error"] = str(exc)
         return state
@@ -243,10 +268,10 @@ def scan_file(path: Path) -> dict[str, Any]:
                 if nested_ts is not None:
                     state["first_ts"] = nested_ts if state["first_ts"] is None else min(state["first_ts"], nested_ts)
                     state["last_ts"] = nested_ts if state["last_ts"] is None else max(state["last_ts"], nested_ts)
-                state["session_id"] = payload.get("session_id") or payload.get("id") or state["session_id"]
+                state["session_id"] = _first_str(payload.get("session_id"), payload.get("id")) or state["session_id"]
                 state["fallback_model"] = model_from_entry(entry) or state["fallback_model"]
             elif entry_type == "turn_context":
-                turn_id = payload.get("turn_id") or payload.get("turnId")
+                turn_id = _first_str(payload.get("turn_id"), payload.get("turnId"))
                 model = model_from_entry(entry)
                 if turn_id and model:
                     state["turn_models"][turn_id] = model
@@ -266,7 +291,8 @@ def scan_file(path: Path) -> dict[str, Any]:
     selected_rows = state["usage_rows"] or state["legacy_rows"]
     rows = []
     for row in selected_rows:
-        resolved = row["model"] or state["turn_models"].get(row["turn_id"]) or state["fallback_model"]
+        turn_id = row["turn_id"] if isinstance(row["turn_id"], str) else None
+        resolved = row["model"] or (state["turn_models"].get(turn_id) if turn_id else None) or state["fallback_model"]
         rows.append({**row, "model": resolved})
     if not rows and state["last_ts"] is not None:
         # Preserve activity for rollout files that have no readable token
@@ -289,7 +315,8 @@ def merge_scans(scans: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
         # Files without a session id are kept separate, just as separate
         # rollout files should be; identified sessions are merged if Codex
         # has split one across multiple files.
-        key = scan.get("session_id") or f"file:{scan['path']}"
+        raw_session_id = scan.get("session_id")
+        key = raw_session_id if isinstance(raw_session_id, str) and raw_session_id else f"file:{scan['path']}"
         existing = merged.get(key)
         if existing is None:
             merged[key] = scan
@@ -313,12 +340,20 @@ def load_rates(path_arg: str | None) -> tuple[dict[str, dict[str, float]], str]:
         path = Path(path_arg).expanduser()
         with path.open("r", encoding="utf-8") as handle:
             data = json.load(handle)
-        return data.get("models", data), str(path)
+        if not isinstance(data, dict):
+            raise ValueError(f"Pricing file must contain a JSON object: {path}")
+        models = data["models"] if "models" in data else data
+        if not isinstance(models, dict):
+            raise ValueError(f"Pricing models must be a JSON object: {path}")
+        return models, str(path)
 
     repository_pricing = Path(__file__).resolve().parent / "src" / "pricing_codex.json"
     if repository_pricing.is_file():
         with repository_pricing.open("r", encoding="utf-8") as handle:
-            return json.load(handle)["models"], str(repository_pricing)
+            data = json.load(handle)
+        if not isinstance(data, dict) or not isinstance(data.get("models"), dict):
+            raise ValueError(f"Pricing file must contain a JSON object with a 'models' object: {repository_pricing}")
+        return data["models"], str(repository_pricing)
     return DEFAULT_RATES, "embedded fallback rates"
 
 
@@ -327,10 +362,18 @@ def local_sessions_dir() -> Path:
     return Path(codex_home).expanduser() / "sessions" if codex_home else Path.home() / ".codex" / "sessions"
 
 
+def _ts_to_local_dt(ts: float | None) -> datetime | None:
+    if ts is None or not isinstance(ts, (int, float)) or isinstance(ts, bool) or not math.isfinite(ts):
+        return None
+    try:
+        return datetime.fromtimestamp(ts / 1000).astimezone()
+    except (ValueError, OSError, OverflowError):
+        return None
+
+
 def date_label(ts: float | None) -> str:
-    if ts is None:
-        return "-"
-    return datetime.fromtimestamp(ts / 1000).astimezone().strftime("%Y-%m-%d %H:%M")
+    dt = _ts_to_local_dt(ts)
+    return "-" if dt is None else dt.strftime("%Y-%m-%d %H:%M")
 
 
 def format_count(value: float) -> str:
@@ -410,20 +453,21 @@ def compute_report(scans: list[dict[str, Any]], rates: dict[str, dict[str, float
 
             rate = rates.get(model)
             cost = None
-            if rate is not None:
+            if isinstance(rate, dict):
                 cost = (
-                    input_tokens * float(rate.get("input", 0))
-                    + output_tokens * float(rate.get("output", 0))
-                    + cache_write * float(rate.get("cache_write_5m", 0))
-                    + cache_read * float(rate.get("cache_read", 0))
+                    input_tokens * number_or_zero(rate.get("input", 0))
+                    + output_tokens * number_or_zero(rate.get("output", 0))
+                    + cache_write * number_or_zero(rate.get("cache_write_5m", 0))
+                    + cache_read * number_or_zero(rate.get("cache_read", 0))
                 ) / 1_000_000
                 model_row["cost_usd"] = (model_row["cost_usd"] or 0.0) + cost
                 totals["cost_usd"] += cost
             else:
                 unpriced.add(model)
 
-            if row["ts"] is not None:
-                day = datetime.fromtimestamp(row["ts"] / 1000).astimezone().strftime("%Y-%m-%d")
+            dt = _ts_to_local_dt(row.get("ts"))
+            if dt is not None:
+                day = dt.strftime("%Y-%m-%d")
                 by_day[day]["messages"] += 1
                 if cost is not None:
                     by_day[day]["cost_usd"] += cost

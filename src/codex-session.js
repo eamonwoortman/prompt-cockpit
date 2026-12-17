@@ -111,6 +111,9 @@ export function startCodexSession({
   let currentEffort = effort || null;
   let activeTurnId = null;
   let startPending = false;
+  let interruptRequested = false;
+  let activeEntry = null;
+  const turnEntries = new Map();
   const ownedTurnIds = new Set();
   // Keep a bounded tail because item/completed and other turn-scoped events
   // can arrive just after turn/completed. Unlike ownedTurnIds, these ids are
@@ -211,6 +214,7 @@ export function startCodexSession({
   function releaseMisclaimedTurn(turnId) {
     ownedTurnIds.delete(turnId);
     completedTurns.delete(turnId);
+    turnEntries.delete(turnId);
     for (const [itemId, itemTurnId] of startedItemTurns) {
       if (itemTurnId !== turnId) continue;
       startedItemTurns.delete(itemId);
@@ -237,21 +241,53 @@ export function startCodexSession({
     return new Promise((resolve, reject) => completionWaiters.set(turnId, { resolve, reject }));
   }
 
+  function approvalCancelResult(kind) {
+    return kind === 'mcpToolCall'
+      ? { action: 'cancel' }
+      : kind === 'permissions'
+      ? { permissions: [], scope: 'turn' }
+      : kind === 'userInput'
+        ? { answers: {} }
+        : kind === 'legacyDecision'
+          ? { decision: 'abort' }
+          : { decision: 'cancel' };
+  }
+
+  function clearAllPendingApprovals() {
+    for (const pending of pendingApprovals.values()) {
+      pending.resolve({ handled: true, result: approvalCancelResult(pending.kind) });
+    }
+    pendingApprovals.clear();
+  }
+
+  function askApproval(requestId, pendingEntry, prompt) {
+    return new Promise((resolve) => {
+      const id = String(requestId);
+      pendingApprovals.set(id, { ...pendingEntry, resolve });
+      try {
+        onApprovalRequest?.({ requestId: id, ...prompt });
+      } catch {
+        pendingApprovals.delete(id);
+        resolve({ handled: true, result: approvalCancelResult(pendingEntry.kind) });
+      }
+    });
+  }
+
+  function consumeEntry(entry) {
+    if (!entry) return resultEpoch.consume(null);
+    if (entry.consumed) {
+      return resultEpoch.consume({ queueId: entry.id, epoch: entry.epoch });
+    }
+    entry.consumed = true;
+    return resultEpoch.consume(entry.id);
+  }
+
   function clearApproval(requestId) {
     const key = String(requestId);
     const pending = pendingApprovals.get(key);
     if (!pending) return false;
     pendingApprovals.delete(key);
-    const result = pending.kind === 'mcpToolCall'
-      ? { action: 'cancel' }
-      : pending.kind === 'permissions'
-      ? { permissions: [], scope: 'turn' }
-      : pending.kind === 'userInput'
-        ? { answers: {} }
-        : pending.kind === 'legacyDecision'
-          ? { decision: 'abort' }
-          : { decision: 'cancel' };
-    pending.resolve({ handled: true, result });
+    pending.resolve({ handled: true, result: approvalCancelResult(pending.kind) });
     onApprovalResolved?.(key);
     return true;
   }
@@ -263,12 +299,17 @@ export function startCodexSession({
     if (closed) return;
     closed = true;
     startPending = false;
+    interruptRequested = false;
     activeTurnId = null;
+    activeEntry = null;
+    turnEntries.clear();
+    clearAllPendingApprovals();
     ownedTurnIds.clear();
     recentTurnIds.clear();
     startedItemIds.clear();
     startedItemTurns.clear();
     recentStartedItemIds.clear();
+    compactStartWaiter?.();
     for (const waiter of completionWaiters.values()) waiter.reject(err);
     completionWaiters.clear();
     extensions.dispose();
@@ -303,7 +344,12 @@ export function startCodexSession({
       if (startedTurnId) {
         activeTurnId = startedTurnId;
         ownedTurnIds.add(startedTurnId);
+        if (activeEntry) turnEntries.set(startedTurnId, activeEntry);
         compactStartWaiter?.();
+        if (interruptRequested) {
+          interruptRequested = false;
+          manager.request('turn/interrupt', { threadId, turnId: activeTurnId }).catch(() => {});
+        }
       }
     }
     if (!eventBelongsToHandle(params, threadId, ownedTurnIds, recentTurnIds, method)) return;
@@ -318,12 +364,26 @@ export function startCodexSession({
     // Keep the model current because token-usage notifications do not carry
     // one of their own and costForUsage needs the effective model id.
     if (method === 'model/rerouted' && params?.toModel) currentModel = params.toModel;
+    const completedTurnId = method === 'turn/completed'
+      ? (params.turn?.id || params.turnId || activeTurnId)
+      : null;
+    let turnConsumed = null;
+    if (method === 'turn/completed') {
+      const entry = (completedTurnId && turnEntries.get(completedTurnId))
+        || (completedTurnId === activeTurnId ? activeEntry : null);
+      if (entry) turnConsumed = consumeEntry(entry);
+      if (completedTurnId) turnEntries.delete(completedTurnId);
+    }
     for (const message of codexNotificationToMessages(method, params, threadId, {
       model: currentModel,
       startedItemIds,
       recentStartedItemIds,
     })) {
-      resultEpoch.stamp(message);
+      if (method === 'turn/completed' && message.type === 'result') {
+        resultEpoch.applyResultStamp(message, turnConsumed);
+      } else {
+        resultEpoch.stamp(message);
+      }
       onMessage(message);
     }
     if (method === 'item/started' && params?.item?.id) {
@@ -357,17 +417,12 @@ export function startCodexSession({
       return { handled: true, result: { action: 'accept' } };
     }
     if (method === 'item/tool/requestUserInput') {
-      return new Promise((resolve) => {
-        const id = String(requestId);
-        pendingApprovals.set(id, { resolve, kind: 'userInput', toolName: 'AskUserQuestion' });
-        onApprovalRequest?.({
-          requestId: id,
-          toolName: 'AskUserQuestion',
-          displayName: 'Codex asks for input',
-          input: { itemId: params.itemId, questions: params.questions || [] },
-          answerFormat: 'question-ids',
-          title: 'Codex asks for input',
-        });
+      return askApproval(requestId, { kind: 'userInput', toolName: 'AskUserQuestion' }, {
+        toolName: 'AskUserQuestion',
+        displayName: 'Codex asks for input',
+        input: { itemId: params.itemId, questions: params.questions || [] },
+        answerFormat: 'question-ids',
+        title: 'Codex asks for input',
       });
     }
     if (method === 'item/tool/call') {
@@ -390,21 +445,15 @@ export function startCodexSession({
       if (currentMode === 'plan') {
         return { handled: true, result: { permissions: [], scope: 'turn' } };
       }
-      return new Promise((resolve) => {
-        const id = String(requestId);
-        pendingApprovals.set(id, {
-          resolve,
-          kind: 'permissions',
-          toolName: 'RequestPermissions',
-          permissions,
-        });
-        onApprovalRequest?.({
-          requestId: id,
-          toolName: 'RequestPermissions',
-          displayName: 'Additional permissions',
-          input: params,
-          title: params.reason || 'Codex requests additional permissions',
-        });
+      return askApproval(requestId, {
+        kind: 'permissions',
+        toolName: 'RequestPermissions',
+        permissions,
+      }, {
+        toolName: 'RequestPermissions',
+        displayName: 'Additional permissions',
+        input: params,
+        title: params.reason || 'Codex requests additional permissions',
       });
     }
     const legacyApproval = method === 'execCommandApproval' || method === 'applyPatchApproval';
@@ -443,26 +492,24 @@ export function startCodexSession({
         const confirmation = await commandConfirmation(command, typeof params.cwd === 'string' ? params.cwd : cwd);
         if (confirmation) {
           const { denial: _refusal, ...prompt } = confirmation;
-          if (!onApprovalRequest) {
+          const modeAction = approvalAction(currentMode, 'item/commandExecution/requestApproval');
+          if (modeAction === 'decline' || !onApprovalRequest) {
             return {
               handled: true,
               result: legacyApproval ? { decision: 'denied' } : { decision: 'decline' },
             };
           }
-          const approved = await new Promise((resolve) => {
-            const id = String(requestId);
-            pendingApprovals.set(id, {
-              resolve,
-              kind: legacyApproval ? 'legacyDecision' : 'gitPush',
-              toolName: prompt.toolName,
-            });
-            onApprovalRequest({
-              requestId: id,
-              approvalKind: 'git-push',
-              ...prompt,
-              input: { command, cwd: typeof params.cwd === 'string' ? params.cwd : cwd },
-            });
+          const response = await askApproval(requestId, {
+            kind: legacyApproval ? 'legacyDecision' : 'gitPush',
+            toolName: prompt.toolName,
+          }, {
+            approvalKind: 'git-push',
+            ...prompt,
+            input: { command, cwd: typeof params.cwd === 'string' ? params.cwd : cwd },
           });
+          const decision = response?.result?.decision;
+          const approved = decision === 'accept' || decision === 'acceptForSession'
+            || decision === 'approved' || decision === 'approved_for_session';
           if (!approved) {
             return {
               handled: true,
@@ -501,6 +548,12 @@ export function startCodexSession({
           };
         }
         if (gitPushApproved) {
+          if (approvalAction(currentMode, 'item/commandExecution/requestApproval') === 'decline') {
+            return {
+              handled: true,
+              result: legacyApproval ? { decision: 'denied' } : { decision: 'decline' },
+            };
+          }
           return {
             handled: true,
             result: legacyApproval ? { decision: 'approved' } : { decision: 'accept' },
@@ -516,22 +569,16 @@ export function startCodexSession({
       if (action !== 'ask') {
         return { handled: true, result: { decision: action === 'accept' ? 'approved' : 'denied' } };
       }
-      return new Promise((resolve) => {
-        const id = String(requestId);
-        pendingApprovals.set(id, {
-          resolve,
-          kind: 'legacyDecision',
-          toolName: method === 'applyPatchApproval' ? 'Edit' : 'Bash',
-        });
-        onApprovalRequest?.({
-          requestId: id,
-          toolName: method === 'applyPatchApproval' ? 'Edit' : 'Bash',
-          displayName: method === 'applyPatchApproval' ? 'File change' : 'Command',
-          input: method === 'applyPatchApproval'
-            ? { fileChanges: params.fileChanges || [], reason: params.reason }
-            : { command: params.command, cwd: params.cwd, reason: params.reason },
-          title: params.reason || null,
-        });
+      return askApproval(requestId, {
+        kind: 'legacyDecision',
+        toolName: method === 'applyPatchApproval' ? 'Edit' : 'Bash',
+      }, {
+        toolName: method === 'applyPatchApproval' ? 'Edit' : 'Bash',
+        displayName: method === 'applyPatchApproval' ? 'File change' : 'Command',
+        input: method === 'applyPatchApproval'
+          ? { fileChanges: params.fileChanges || [], reason: params.reason }
+          : { command: params.command, cwd: params.cwd, reason: params.reason },
+        title: params.reason || null,
       });
     }
     if (method !== 'item/commandExecution/requestApproval' && method !== 'item/fileChange/requestApproval') {
@@ -539,20 +586,14 @@ export function startCodexSession({
     }
     const action = approvalAction(currentMode, method);
     if (action !== 'ask') return { handled: true, result: { decision: action } };
-    return new Promise((resolve) => {
-      const id = String(requestId);
-      pendingApprovals.set(id, {
-        resolve,
-        kind: 'decision',
-        toolName: method.includes('fileChange') ? 'Edit' : 'Bash',
-      });
-      onApprovalRequest?.({
-        requestId: id,
-        toolName: method.includes('fileChange') ? 'Edit' : 'Bash',
-        displayName: method.includes('fileChange') ? 'File change' : 'Command',
-        input: params.command ? { command: params.command, cwd: params.cwd } : params,
-        title: params.reason || null,
-      });
+    return askApproval(requestId, {
+      kind: 'decision',
+      toolName: method.includes('fileChange') ? 'Edit' : 'Bash',
+    }, {
+      toolName: method.includes('fileChange') ? 'Edit' : 'Bash',
+      displayName: method.includes('fileChange') ? 'File change' : 'Command',
+      input: params.command ? { command: params.command, cwd: params.cwd } : params,
+      title: params.reason || null,
     });
   });
 
@@ -590,62 +631,77 @@ export function startCodexSession({
   async function runTurn(entry) {
     await ready;
     if (closed || entry.epoch !== resultEpoch.epoch) {
-      resultEpoch.consume(entry.id);
+      consumeEntry(entry);
       return;
     }
-    onStateChange('running');
-    const params = {
-      threadId,
-      input: [{ type: 'text', text: entry.text }],
-      cwd,
-      ...turnPermissionParams(currentMode),
-    };
-    if (currentModel) params.model = currentModel;
-    if (currentEffort) params.effort = currentEffort;
-    startPending = true;
-    let result;
+    activeEntry = entry;
     try {
-      if (isCompactCommand(entry.text)) {
-        // Codex has no slash commands over app-server: "/compact" sent as turn
-        // text is just a chat message. Compaction is its own RPC, whose empty
-        // response carries no turn id - the turn it spawns is claimed from the
-        // turn/started notification instead.
-        await manager.request('thread/compact/start', { threadId });
-        if (!activeTurnId) await waitForCompactTurnStart();
-        result = {};
-      } else {
-        result = await manager.request('turn/start', params);
+      onStateChange('running');
+      const params = {
+        threadId,
+        input: [{ type: 'text', text: entry.text }],
+        cwd,
+        ...turnPermissionParams(currentMode),
+      };
+      if (currentModel) params.model = currentModel;
+      if (currentEffort) params.effort = currentEffort;
+      startPending = true;
+      interruptRequested = false;
+      let result;
+      try {
+        if (isCompactCommand(entry.text)) {
+          // Codex has no slash commands over app-server: "/compact" sent as turn
+          // text is just a chat message. Compaction is its own RPC, whose empty
+          // response carries no turn id - the turn it spawns is claimed from the
+          // turn/started notification instead.
+          await manager.request('thread/compact/start', { threadId });
+          if (!activeTurnId) await waitForCompactTurnStart();
+          result = {};
+        } else {
+          result = await manager.request('turn/start', params);
+        }
+      } finally {
+        startPending = false;
       }
+      if (closed || entry.epoch !== resultEpoch.epoch) {
+        interruptRequested = false;
+        consumeEntry(entry);
+        return;
+      }
+      if (isCompactCommand(entry.text) && !activeTurnId) {
+        // Nothing to compact (no turn was spawned): finish quietly.
+        interruptRequested = false;
+        consumeEntry(entry);
+        return;
+      }
+      const responseTurnId = result?.turn?.id;
+      // Two handles starting a turn on a shared thread in the same instant both
+      // see a turn/started they cannot attribute, so the earlier claim can be a
+      // sibling's turn. The turn/start response is authoritative: drop the wrong
+      // id (and anything attributed to it) and adopt the real one, rather than
+      // failing the session over a race neither side could have resolved.
+      if (activeTurnId && responseTurnId && activeTurnId !== responseTurnId) {
+        releaseMisclaimedTurn(activeTurnId);
+        activeTurnId = null;
+      }
+      activeTurnId = responseTurnId || activeTurnId;
+      if (!activeTurnId) throw new Error('Codex app-server did not return a turn id');
+      turnEntries.set(activeTurnId, entry);
+      if (!completedTurns.has(activeTurnId)) ownedTurnIds.add(activeTurnId);
+      const turnId = activeTurnId;
+      if (interruptRequested) {
+        interruptRequested = false;
+        if (!completedTurns.has(turnId)) {
+          manager.request('turn/interrupt', { threadId, turnId }).catch(() => {});
+        }
+      }
+      await waitForTurn(turnId);
+      completedTurns.delete(turnId);
+      if (activeTurnId === turnId) activeTurnId = null;
+      consumeEntry(entry);
     } finally {
-      startPending = false;
+      if (activeEntry === entry) activeEntry = null;
     }
-    if (isCompactCommand(entry.text) && !activeTurnId && !closed) {
-      // Nothing to compact (no turn was spawned): finish quietly.
-      resultEpoch.consume(entry.id);
-      return;
-    }
-    if (closed) {
-      resultEpoch.consume(entry.id);
-      return;
-    }
-    const responseTurnId = result?.turn?.id;
-    // Two handles starting a turn on a shared thread in the same instant both
-    // see a turn/started they cannot attribute, so the earlier claim can be a
-    // sibling's turn. The turn/start response is authoritative: drop the wrong
-    // id (and anything attributed to it) and adopt the real one, rather than
-    // failing the session over a race neither side could have resolved.
-    if (activeTurnId && responseTurnId && activeTurnId !== responseTurnId) {
-      releaseMisclaimedTurn(activeTurnId);
-      activeTurnId = null;
-    }
-    activeTurnId = responseTurnId || activeTurnId;
-    if (!activeTurnId) throw new Error('Codex app-server did not return a turn id');
-    if (!completedTurns.has(activeTurnId)) ownedTurnIds.add(activeTurnId);
-    const turnId = activeTurnId;
-    await waitForTurn(turnId);
-    completedTurns.delete(turnId);
-    activeTurnId = null;
-    resultEpoch.consume(entry.id);
   }
 
   async function pump() {
@@ -655,12 +711,16 @@ export function startCodexSession({
       while (!closed && pending.length) {
         const entry = pending.shift();
         emitQueue();
+        const isCompact = isCompactCommand(entry.text);
         // Echoed here, not in pushInput: a queued prompt joins the transcript
-        // (and takes a turn number) only once its turn starts.
-        turnCounter += 1;
+        // (and takes a turn number) only once its turn starts. /compact starts
+        // thread/compact/start which adds no userMessage item in thread.turns.
+        if (!isCompact) turnCounter += 1;
         onMessage({
           type: 'user', session_id: threadId,
-          message: { role: 'user', content: entry.text }, turnIndex: turnCounter, queueId: entry.id,
+          message: { role: 'user', content: entry.text },
+          ...(isCompact ? {} : { turnIndex: turnCounter }),
+          queueId: entry.id,
           _cockpitEpoch: entry.epoch, _cockpitQueueId: entry.id,
         });
         try {
@@ -670,7 +730,7 @@ export function startCodexSession({
             type: 'result', subtype: 'error', is_error: true, session_id: threadId,
             num_turns: 1, stop_reason: 'failed', result: '', error: String(err?.message || err),
           };
-          const consumed = resultEpoch.consume(entry.id);
+          const consumed = consumeEntry(entry);
           resultEpoch.applyResultStamp(message, consumed);
           onMessage(message);
           // onError reaps this row elsewhere, so `closed` must agree here too
@@ -716,34 +776,38 @@ export function startCodexSession({
     emitQueue();
   }
 
+  async function interruptActiveTurn() {
+    if (!threadId || closed) return;
+    if (activeTurnId) {
+      await manager.request('turn/interrupt', { threadId, turnId: activeTurnId });
+    } else if (startPending) {
+      interruptRequested = true;
+    }
+  }
+
   async function interrupt() {
     drainQueued();
-    if (!threadId || !activeTurnId || closed) return;
-    await manager.request('turn/interrupt', { threadId, turnId: activeTurnId });
+    await interruptActiveTurn();
   }
 
   function close() {
     if (closed) return;
     closed = true;
+    startPending = false;
+    interruptRequested = false;
+    if (outputTimer) { clearTimeout(outputTimer); outputTimer = null; }
+    outputBuffers.clear();
     extensions.dispose();
-    for (const pending of pendingApprovals.values()) {
-      const result = pending.kind === 'mcpToolCall'
-        ? { action: 'cancel' }
-        : pending.kind === 'permissions'
-        ? { permissions: [], scope: 'turn' }
-        : pending.kind === 'userInput'
-          ? { answers: {} }
-          : pending.kind === 'legacyDecision'
-            ? { decision: 'abort' }
-            : { decision: 'cancel' };
-      pending.resolve({ handled: true, result });
-    }
-    pendingApprovals.clear();
+    clearAllPendingApprovals();
+    compactStartWaiter?.();
+    for (const waiter of completionWaiters.values()) waiter.resolve();
+    completionWaiters.clear();
     ownedTurnIds.clear();
     recentTurnIds.clear();
     startedItemIds.clear();
     startedItemTurns.clear();
     recentStartedItemIds.clear();
+    turnEntries.clear();
     unsubscribe();
     unsubscribeRequests();
     unsubscribeManagerClose();
@@ -763,6 +827,8 @@ export function startCodexSession({
         interrupted.then(() => manager.request('thread/unsubscribe', { threadId }).catch(() => {}));
       }
     }
+    activeTurnId = null;
+    activeEntry = null;
     onStateChange('closed');
   }
 
@@ -777,16 +843,11 @@ export function startCodexSession({
     if (currentMode === 'plan') return { handled: true, result: { action: 'decline' } };
     const tool = /tool "([^"]+)"/.exec(params.message || '')?.[1] || 'tool';
     const toolName = `mcp__${params.serverName}__${tool}`;
-    return new Promise((resolve) => {
-      const id = String(requestId);
-      pendingApprovals.set(id, { resolve, kind: 'mcpToolCall', toolName });
-      onApprovalRequest?.({
-        requestId: id,
-        toolName,
-        displayName: `${params.serverName}: ${tool}`,
-        input: params._meta.tool_params || {},
-        title: params.message || null,
-      });
+    return askApproval(requestId, { kind: 'mcpToolCall', toolName }, {
+      toolName,
+      displayName: `${params.serverName}: ${tool}`,
+      input: params._meta.tool_params || {},
+      title: params.message || null,
     });
   }
 
@@ -849,6 +910,9 @@ export function startCodexSession({
     pending.unshift(entry);
     resultEpoch.reorderTail([id]);
     emitQueue();
+    if (activeTurnId || startPending) {
+      await interruptActiveTurn().catch(() => {});
+    }
     return true;
   }
 
@@ -863,6 +927,17 @@ export function startCodexSession({
       drainQueued();
       resultEpoch.forceIdle();
       interrupt().catch(() => {});
+      startPending = false;
+      interruptRequested = false;
+      activeTurnId = null;
+      activeEntry = null;
+      turnEntries.clear();
+      ownedTurnIds.clear();
+      startedItemIds.clear();
+      startedItemTurns.clear();
+      compactStartWaiter?.();
+      for (const waiter of completionWaiters.values()) waiter.resolve();
+      completionWaiters.clear();
       onStateChange('idle');
     },
     setMode: async (mode) => { currentMode = mode; },

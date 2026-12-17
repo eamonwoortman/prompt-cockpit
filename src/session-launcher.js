@@ -3,7 +3,7 @@
 // list_available_sessions() (newest first), extended to pull cwd and a
 // label out of the transcript instead of guessing from the encoded dirname.
 import { createReadStream, existsSync, statSync } from 'node:fs';
-import { readdir } from 'node:fs/promises';
+import { readdir, stat } from 'node:fs/promises';
 import { createInterface } from 'node:readline';
 import { homedir } from 'node:os';
 import path from 'node:path';
@@ -28,21 +28,22 @@ export async function listAllSessionFiles(projectsDir = PROJECTS_DIR) {
   for (const entry of projectDirs) {
     if (!entry.isDirectory()) continue;
     const dir = path.join(projectsDir, entry.name);
-    let jsonlNames;
+    let dirEntries;
     try {
-      jsonlNames = (await readdir(dir)).filter((f) => f.endsWith('.jsonl'));
+      dirEntries = await readdir(dir, { withFileTypes: true });
     } catch {
       continue;
     }
-    for (const name of jsonlNames) {
-      const filePath = path.join(dir, name);
+    for (const fileEntry of dirEntries) {
+      if (!fileEntry.isFile() || !fileEntry.name.endsWith('.jsonl')) continue;
+      const filePath = path.join(dir, fileEntry.name);
       let mtimeMs;
       try {
-        mtimeMs = statSync(filePath).mtimeMs;
+        mtimeMs = (await stat(filePath)).mtimeMs;
       } catch {
         continue;
       }
-      files.push({ filePath, projectDirName: entry.name, sessionId: name.replace(/\.jsonl$/, ''), mtimeMs });
+      files.push({ filePath, projectDirName: entry.name, sessionId: fileEntry.name.replace(/\.jsonl$/, ''), mtimeMs });
     }
   }
   return files;
@@ -53,16 +54,22 @@ export async function listResumableSessions(projectsDir = PROJECTS_DIR) {
   files.sort((a, b) => b.mtimeMs - a.mtimeMs);
   const top = files.slice(0, MAX_LISTED);
 
-  return Promise.all(top.map(describeSession));
+  const sessions = await Promise.all(top.map(describeSession));
+  return sessions.filter(Boolean);
 }
 
 async function describeSession({ filePath, projectDirName, sessionId, mtimeMs }) {
-  const { cwd, label } = await scanTranscript(filePath);
+  let transcript;
+  try {
+    transcript = await scanTranscript(filePath);
+  } catch {
+    return null;
+  }
   return {
     sessionId,
-    cwd: cwd || null,
+    cwd: transcript.cwd || null,
     projectDirName,
-    label: label || null,
+    label: transcript.label || null,
     mtimeMs,
     provider: 'claude',
   };
@@ -72,28 +79,39 @@ async function scanTranscript(filePath) {
   let cwd = null;
   let label = null;
 
-  const rl = createInterface({ input: createReadStream(filePath, { encoding: 'utf8' }) });
-  let lines = 0;
-  for await (const line of rl) {
-    lines += 1;
-    if (lines > MAX_LINES_SCANNED) break;
-    let entry;
-    try {
-      entry = JSON.parse(line);
-    } catch {
-      continue;
+  const stream = createReadStream(filePath, { encoding: 'utf8' });
+  let streamErr = null;
+  stream.on('error', (err) => {
+    streamErr = err;
+  });
+  const rl = createInterface({ input: stream });
+  rl.on('error', () => {});
+  try {
+    let lines = 0;
+    for await (const line of rl) {
+      lines += 1;
+      if (lines > MAX_LINES_SCANNED) break;
+      let entry;
+      try {
+        entry = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      if (!cwd && typeof entry.cwd === 'string') cwd = entry.cwd;
+      // isMeta marks the CLI's own non-user-sourced entries (our priming
+      // sentinel from session.js persists as one, wrapped as "[MESSAGE FROM
+      // NON-USER SOURCE...]") - skip them so the resume list shows what was
+      // actually typed, not that wrapper text.
+      if (!label && !entry.isMeta && entry.type === 'user' && entry.message && typeof entry.message.content === 'string' && entry.message.content.length > 0) {
+        label = entry.message.content.slice(0, 120);
+      }
+      if (cwd && label) break;
     }
-    if (!cwd && typeof entry.cwd === 'string') cwd = entry.cwd;
-    // isMeta marks the CLI's own non-user-sourced entries (our priming
-    // sentinel from session.js persists as one, wrapped as "[MESSAGE FROM
-    // NON-USER SOURCE...]") - skip them so the resume list shows what was
-    // actually typed, not that wrapper text.
-    if (!label && !entry.isMeta && entry.type === 'user' && entry.message && typeof entry.message.content === 'string' && entry.message.content.length > 0) {
-      label = entry.message.content.slice(0, 120);
-    }
-    if (cwd && label) break;
+    if (streamErr) throw streamErr;
+  } finally {
+    rl.close();
+    stream.destroy();
   }
-  rl.close();
 
   return { cwd, label };
 }

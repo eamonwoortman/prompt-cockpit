@@ -12,7 +12,7 @@ import { isRealUserTurn } from './session-history.js';
  * requested). Must match session.js's turnCounter seeding, or the
  * count drifts off by one. */
 export async function resolveTurnUuid(claudeSessionId, cwd, turnIndex, subscription) {
-  const messages = await claudeStorageOperation('messages', claudeSessionId, { dir: cwd, limit: 5000 }, subscription);
+  const messages = await claudeStorageOperation('messages', claudeSessionId, { dir: cwd }, subscription);
   const realUserTurns = messages.filter(isRealUserTurn);
   const target = realUserTurns[turnIndex - 1];
   if (!target) throw new Error(`could not find turn #${turnIndex} in the transcript`);

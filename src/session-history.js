@@ -6,7 +6,7 @@
 import { claudeStorageOperation } from './claude-session-storage.js';
 import { isSafeSessionId } from './safe-id.js';
 
-const MAX_HISTORY_MESSAGES = 5000; // safety cap against a pathologically long session, not a UX truncation
+
 
 // Sized in tokens, not message count: message size varies wildly (a one-line
 // reply vs. a huge tool_result dump), so a fixed message count under- or
@@ -23,7 +23,7 @@ export async function fetchSessionHistory(claudeSessionId, cwd, { subscription }
   // validation of its own - see safe-id.js's comment for the incident this
   // closed.
   if (!isSafeSessionId(claudeSessionId)) throw new Error(`invalid session id: ${claudeSessionId}`);
-  const messages = await claudeStorageOperation('messages', claudeSessionId, { dir: cwd, limit: MAX_HISTORY_MESSAGES }, subscription);
+  const messages = await claudeStorageOperation('messages', claudeSessionId, { dir: cwd }, subscription);
   return messages.filter(isRenderable);
 }
 

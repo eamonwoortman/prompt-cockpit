@@ -143,6 +143,23 @@ test('codexRateLimitsToPanel maps native primary/secondary windows to the stats 
   assert.equal(codexRateLimitsToPanel({ rateLimits: {} }), null);
 });
 
+test('codexRateLimitsToPanel does not coerce null, empty string, or boolean into 0', () => {
+  assert.equal(codexRateLimitsToPanel({ rateLimits: {
+    primary: { usedPercent: null, resetsAt: null },
+    secondary: { usedPercent: '', resetsAt: false },
+  } }), null);
+  assert.equal(codexRateLimitsToPanel({ rateLimits: {
+    primary: { usedPercent: false, resetsAt: 1788796894 },
+  } }), null);
+  assert.deepEqual(codexRateLimitsToPanel({ rateLimits: {
+    primary: { usedPercent: 14, resetsAt: null },
+    secondary: { usedPercent: 0, resetsAt: '' },
+  } }), {
+    five_hour: { utilization: 14, resets_at: null },
+    seven_day: { utilization: 0, resets_at: null },
+  });
+});
+
 test('createCodexExtensions uses native MCP/plugin methods and validates writes', async () => {
   const calls = [];
   let notificationHandler;

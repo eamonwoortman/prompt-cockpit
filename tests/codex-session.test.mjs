@@ -4,6 +4,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { startCodexSession } from '../src/codex-session.js';
+import { resolveCodexRewindTurn } from '../src/codex-rewind.js';
 
 function createManager({ deferTurnStart = false, turnStartId = 'turn-1' } = {}) {
   const calls = [];
@@ -856,4 +857,400 @@ test('Codex echoes a queued prompt only when its turn starts', async () => {
   await waitFor(() => echoed().length === 2, 'queued echo');
   assert.deepEqual(echoed(), ['Long task', 'queued after']);
   handle.close();
+});
+
+test('Codex forceIdle settles completionWaiters without triggering onError so subsequent pushInput runs', async () => {
+  const manager = createManager();
+  manager.completeTurns = false;
+  let turnCounter = 0;
+  const originalRequest = manager.request.bind(manager);
+  manager.request = async (method, params) => {
+    if (method === 'turn/start') {
+      manager.calls.push([method, params]);
+      turnCounter += 1;
+      const turnId = `turn-${turnCounter}`;
+      if (manager.completeTurns) {
+        setImmediate(() => manager.emit('turn/completed', {
+          threadId: params.threadId,
+          turn: { id: turnId, status: 'completed' },
+        }));
+      }
+      return { turn: { id: turnId, status: 'inProgress' } };
+    }
+    return originalRequest(method, params);
+  };
+
+  const { handle, messages, states, errors } = startOptions(manager);
+  handle.pushInput('stuck turn');
+  await waitFor(() => handle.debugSnapshot().activeTurnId === 'turn-1', 'first turn active');
+
+  handle.forceIdle();
+  assert.equal(handle.debugSnapshot().activeTurnId, null);
+  assert.equal(states.at(-1), 'idle');
+
+  // Allow pump() microtasks to unwind and verify no error/close was triggered.
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(errors, []);
+  assert.equal(states.includes('error'), false);
+
+  // Subsequent pushInput must execute normally.
+  const managerCompleteTurns = () => {
+    manager.emit('turn/completed', {
+      threadId: 'thread-new',
+      turn: { id: 'turn-2', status: 'completed' },
+    });
+  };
+  handle.pushInput('recovered turn');
+  await waitFor(() => manager.calls.filter(([method]) => method === 'turn/start').length === 2, 'second turn/start');
+  managerCompleteTurns();
+  await waitFor(() => states.at(-1) === 'idle' && messages.some((m) => m.type === 'result' && m.subtype === 'success'), 'second turn idle');
+  assert.deepEqual(errors, []);
+
+  // Also verify synchronous pushInput immediately after forceIdle does not deadlock.
+  handle.pushInput('second stuck turn');
+  await waitFor(() => handle.debugSnapshot().activeTurnId === 'turn-3', 'third turn active');
+  handle.forceIdle();
+  handle.pushInput('immediate follow-up');
+  await waitFor(() => manager.calls.filter(([method]) => method === 'turn/start').length === 4, 'fourth turn/start');
+  manager.emit('turn/completed', {
+    threadId: 'thread-new',
+    turn: { id: 'turn-4', status: 'completed' },
+  });
+  await waitFor(() => states.at(-1) === 'idle' && handle.debugSnapshot().activeTurnId === null, 'fourth turn idle');
+  assert.deepEqual(errors, []);
+  handle.close();
+});
+
+test('Codex forceIdle unblocks a pending compactStartWaiter and allows subsequent turns', async () => {
+  const manager = createManager();
+  manager.completeTurns = false;
+  const { handle, states, errors } = startOptions(manager);
+
+  handle.pushInput('/compact');
+  await waitFor(() => manager.calls.some(([method]) => method === 'thread/compact/start'), 'compact start');
+
+  handle.forceIdle();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(errors, []);
+  assert.equal(handle.debugSnapshot().activeTurnId, null);
+
+  handle.pushInput('after compact');
+  await waitFor(() => manager.calls.some(([method]) => method === 'turn/start'), 'turn/start after compact forceIdle');
+  manager.emit('turn/completed', {
+    threadId: 'thread-new',
+    turn: { id: 'turn-1', status: 'completed' },
+  });
+  await waitFor(() => states.at(-1) === 'idle', 'idle after turn');
+  assert.deepEqual(errors, []);
+  handle.close();
+});
+
+test('close() unblocks completionWaiters and compactStartWaiter without erroring and manager.onClose clears pendingApprovals', async () => {
+  {
+    const manager = createManager();
+    manager.completeTurns = false;
+    const { handle, messages, states, errors } = startOptions(manager);
+    handle.pushInput('in flight');
+    await waitFor(() => handle.debugSnapshot().activeTurnId === 'turn-1', 'turn active');
+
+    handle.close();
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(states.at(-1), 'closed');
+    assert.deepEqual(errors, []);
+    assert.ok(!messages.some((m) => m.type === 'result' && m.is_error), 'close() must not emit an error result');
+    assert.equal(handle.pushInput('after close'), null);
+  }
+
+  {
+    const manager = createManager();
+    manager.completeTurns = false;
+    const { handle, states, errors } = startOptions(manager);
+    handle.pushInput('/compact');
+    await waitFor(() => manager.calls.some(([method]) => method === 'thread/compact/start'), 'compact start');
+
+    handle.close();
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(states.at(-1), 'closed');
+    assert.deepEqual(errors, []);
+  }
+
+  {
+    const manager = createManager();
+    const approvals = [];
+    const { handle, states, errors } = startOptions(manager, {
+      onApprovalRequest: (req) => approvals.push(req),
+    });
+    await waitFor(() => manager.calls.length > 0, 'thread start');
+    const pendingApproval = manager.requestFromServer('item/commandExecution/requestApproval', {
+      threadId: 'thread-new', turnId: 'turn-1', command: 'npm test',
+    }, 88);
+    await waitFor(() => approvals.length === 1, 'approval queued');
+
+    manager.fail(new Error('app-server crashed'));
+    assert.deepEqual(await pendingApproval, { handled: true, result: { decision: 'cancel' } });
+    assert.equal(handle.resolveApproval(approvals[0].requestId, { behavior: 'allow' }), false);
+    assert.equal(states.at(-1), 'error');
+    assert.equal(errors.length, 1);
+  }
+});
+
+test('Codex /compact does not increment turnCounter so turnIndex stays aligned with rewind', async () => {
+  const manager = createManager();
+  manager.completeTurns = false;
+  let seq = 0;
+  const originalRequest = manager.request.bind(manager);
+  manager.request = async (method, params) => {
+    if (method === 'turn/start') {
+      manager.calls.push([method, params]);
+      seq += 1;
+      return { turn: { id: `turn-${seq}`, status: 'inProgress' } };
+    }
+    return originalRequest(method, params);
+  };
+  const { handle, messages, states } = startOptions(manager);
+
+  handle.pushInput('first prompt');
+  await waitFor(() => handle.debugSnapshot().activeTurnId === 'turn-1', 'turn-1 active');
+  manager.emit('turn/completed', { threadId: 'thread-new', turn: { id: 'turn-1', status: 'completed' } });
+  await waitFor(() => states.at(-1) === 'idle', 'turn-1 idle');
+
+  handle.pushInput('/compact');
+  await waitFor(() => manager.calls.some(([method]) => method === 'thread/compact/start'), 'compact start');
+  manager.emit('turn/started', { threadId: 'thread-new', turn: { id: 'compact-1', status: 'inProgress' } });
+  await waitFor(() => handle.debugSnapshot().activeTurnId === 'compact-1', 'compact active');
+  manager.emit('turn/completed', { threadId: 'thread-new', turn: { id: 'compact-1', status: 'completed' } });
+  await waitFor(() => states.at(-1) === 'idle', 'compact idle');
+
+  handle.pushInput('second prompt');
+  await waitFor(() => handle.debugSnapshot().activeTurnId === 'turn-2', 'turn-2 active');
+  manager.emit('turn/completed', { threadId: 'thread-new', turn: { id: 'turn-2', status: 'completed' } });
+  await waitFor(() => states.at(-1) === 'idle', 'turn-2 idle');
+
+  const userMessages = messages.filter((m) => m.type === 'user');
+  assert.deepEqual(userMessages.map((m) => [m.message.content, m.turnIndex]), [
+    ['first prompt', 1],
+    ['/compact', undefined],
+    ['second prompt', 2],
+  ]);
+
+  const thread = {
+    id: 'thread-new',
+    turns: [
+      { id: 'turn-1', status: 'completed', items: [{ type: 'userMessage', content: [{ type: 'text', text: 'first prompt' }] }] },
+      { id: 'compact-1', status: 'completed', items: [{ type: 'contextCompaction' }] },
+      { id: 'turn-2', status: 'completed', items: [{ type: 'userMessage', content: [{ type: 'text', text: 'second prompt' }] }] },
+    ],
+  };
+  assert.equal(resolveCodexRewindTurn(thread, 2).turnId, 'turn-2');
+  handle.close();
+});
+
+test('sendNow() interrupts an active turn and interrupt()/sendNow() work during startPending', async () => {
+  // 1. sendNow() during an active turn reorders queue and interrupts without draining queue
+  {
+    const manager = createManager();
+    manager.completeTurns = false;
+    let seq = 0;
+    const originalRequest = manager.request.bind(manager);
+    manager.request = async (method, params) => {
+      if (method === 'turn/start') {
+        manager.calls.push([method, params]);
+        seq += 1;
+        return { turn: { id: `turn-${seq}`, status: 'inProgress' } };
+      }
+      return originalRequest(method, params);
+    };
+    const { handle, messages } = startOptions(manager);
+    handle.pushInput('running');
+    await waitFor(() => handle.debugSnapshot().activeTurnId === 'turn-1', 'turn-1 active');
+    const idLater = handle.pushInput('later');
+    const idUrgent = handle.pushInput('urgent');
+
+    assert.equal(await handle.sendNow(idUrgent), true);
+    assert.deepEqual(handle.listQueue().map((e) => e.id), [idUrgent, idLater]);
+    assert.deepEqual(manager.calls.find(([method]) => method === 'turn/interrupt'), [
+      'turn/interrupt', { threadId: 'thread-new', turnId: 'turn-1' },
+    ]);
+
+    manager.emit('turn/completed', { threadId: 'thread-new', turn: { id: 'turn-1', status: 'interrupted' } });
+    await waitFor(() => handle.debugSnapshot().activeTurnId === 'turn-2', 'urgent turn active');
+    assert.equal(messages.filter((m) => m.type === 'user').at(-1).message.content, 'urgent');
+    manager.emit('turn/completed', { threadId: 'thread-new', turn: { id: 'turn-2', status: 'completed' } });
+    await waitFor(() => handle.debugSnapshot().activeTurnId === 'turn-3', 'later turn active');
+    manager.emit('turn/completed', { threadId: 'thread-new', turn: { id: 'turn-3', status: 'completed' } });
+    handle.close();
+  }
+
+  // 2. interrupt() while startPending === true sends turn/interrupt as soon as turn/started arrives
+  {
+    const manager = createManager({ deferTurnStart: true });
+    manager.completeTurns = false;
+    const { handle } = startOptions(manager);
+    handle.pushInput('starting');
+    await waitFor(() => manager.calls.some(([method]) => method === 'turn/start'), 'turn/start in flight');
+    handle.pushInput('queued');
+
+    await handle.interrupt();
+    assert.equal(handle.listQueue().length, 0);
+    assert.equal(manager.calls.some(([method]) => method === 'turn/interrupt'), false);
+
+    manager.emit('turn/started', { threadId: 'thread-new', turn: { id: 'turn-1', status: 'inProgress' } });
+    await waitFor(() => manager.calls.some(([method]) => method === 'turn/interrupt'), 'deferred turn/interrupt');
+    assert.deepEqual(manager.calls.at(-1), ['turn/interrupt', { threadId: 'thread-new', turnId: 'turn-1' }]);
+
+    manager.releaseTurnStart();
+    manager.emit('turn/completed', { threadId: 'thread-new', turn: { id: 'turn-1', status: 'interrupted' } });
+    handle.close();
+  }
+
+  // 3. sendNow() while startPending === true sends turn/interrupt once turn/started arrives and keeps queue
+  {
+    const manager = createManager({ deferTurnStart: true });
+    manager.completeTurns = false;
+    const { handle } = startOptions(manager);
+    handle.pushInput('starting');
+    await waitFor(() => manager.calls.some(([method]) => method === 'turn/start'), 'turn/start in flight');
+    const q1 = handle.pushInput('first queued');
+    const q2 = handle.pushInput('jump ahead');
+
+    assert.equal(await handle.sendNow(q2), true);
+    assert.deepEqual(handle.listQueue().map((e) => e.id), [q2, q1]);
+    manager.emit('turn/started', { threadId: 'thread-new', turn: { id: 'turn-1', status: 'inProgress' } });
+    await waitFor(() => manager.calls.some(([method]) => method === 'turn/interrupt'), 'deferred sendNow interrupt');
+    manager.releaseTurnStart();
+    manager.emit('turn/completed', { threadId: 'thread-new', turn: { id: 'turn-1', status: 'interrupted' } });
+    handle.close();
+  }
+});
+
+test('turn/completed consumes resultEpoch before onMessage and stamps stale completions', async () => {
+  const manager = createManager();
+  manager.completeTurns = false;
+  let pendingDuringResult = null;
+  let handle;
+  const messages = [];
+  handle = startCodexSession({
+    cwd: '/repo',
+    manager,
+    onMessage: (message) => {
+      messages.push(message);
+      if (message.type === 'result') {
+        pendingDuringResult = handle.turns.pendingCount;
+      }
+    },
+    onStateChange: () => {},
+    onError: () => {},
+  });
+
+  const q1 = handle.pushInput('normal turn');
+  await waitFor(() => handle.debugSnapshot().activeTurnId === 'turn-1', 'turn-1 active');
+  assert.equal(handle.turns.pendingCount, 1);
+
+  manager.emit('turn/completed', { threadId: 'thread-new', turn: { id: 'turn-1', status: 'completed' } });
+  await waitFor(() => messages.some((m) => m.type === 'result'), 'result message');
+  assert.equal(pendingDuringResult, 0, 'pendingCount must already be decremented during onMessage');
+  const firstResult = messages.find((m) => m.type === 'result');
+  assert.equal(firstResult._cockpitQueueId, q1);
+  assert.equal(firstResult._cockpitEpoch, 0);
+  assert.equal(firstResult._cockpitStale, undefined);
+
+  // Stale completion when epoch has advanced before turn/completed arrives
+  const q2 = handle.pushInput('will become stale');
+  await waitFor(() => handle.debugSnapshot().activeTurnId === 'turn-1', 'second turn active');
+  handle.turns.forceIdle();
+  const q3 = handle.pushInput('fresh queued');
+  assert.equal(handle.turns.pendingCount, 1);
+
+  manager.emit('turn/completed', { threadId: 'thread-new', turn: { id: 'turn-1', status: 'completed' } });
+  const staleResult = messages.filter((m) => m.type === 'result').at(-1);
+  assert.equal(staleResult._cockpitQueueId, q2);
+  assert.equal(staleResult._cockpitStale, true);
+  assert.equal(handle.turns.pendingCount, 1, 'stale completion must not consume the fresh live turn');
+  assert.deepEqual(handle.turns.pendingQueueIds(), [q3]);
+
+  // Allow runTurn for q2 to unwind and q3 to run without double-consuming q3
+  await waitFor(() => manager.calls.filter(([method]) => method === 'turn/start').length === 3, 'q3 turn/start');
+  manager.emit('turn/completed', { threadId: 'thread-new', turn: { id: 'turn-1', status: 'completed' } });
+  await waitFor(() => handle.turns.pendingCount === 0, 'q3 consumed');
+  handle.close();
+});
+
+test('throwing onApprovalRequest cancels without hanging and commandConfirmation respects plan mode and deny', async () => {
+  // 1. Throwing onApprovalRequest across approval methods
+  {
+    const manager = createManager();
+    const { handle } = startOptions(manager, {
+      onApprovalRequest: () => { throw new Error('UI modal boom'); },
+    });
+    await waitFor(() => manager.calls.length > 0, 'thread start');
+
+    assert.deepEqual(await manager.requestFromServer('item/tool/requestUserInput', {
+      threadId: 'thread-new', itemId: 'item-1', questions: [],
+    }, 101), { handled: true, result: { answers: {} } });
+    assert.equal(handle.resolveApproval(101, { behavior: 'allow' }), false);
+
+    assert.deepEqual(await manager.requestFromServer('item/permissions/requestApproval', {
+      threadId: 'thread-new', permissions: [{ type: 'network' }],
+    }, 102), { handled: true, result: { permissions: [], scope: 'turn' } });
+
+    assert.deepEqual(await manager.requestFromServer('item/commandExecution/requestApproval', {
+      threadId: 'thread-new', turnId: 'turn-1', command: 'npm test',
+    }, 103), { handled: true, result: { decision: 'cancel' } });
+
+    assert.deepEqual(await manager.requestFromServer('execCommandApproval', {
+      conversationId: 'thread-new', command: 'npm test',
+    }, 104), { handled: true, result: { decision: 'abort' } });
+
+    assert.deepEqual(await manager.requestFromServer('mcpServer/elicitation/request', mcpToolApproval(), 105), {
+      handled: true, result: { action: 'cancel' },
+    });
+
+    assert.deepEqual(await manager.requestFromServer('item/commandExecution/requestApproval', {
+      threadId: 'thread-new', turnId: 'turn-1', command: 'git push origin main',
+    }, 106), { handled: true, result: { decision: 'decline' } });
+    handle.close();
+  }
+
+  // 2. commandConfirmation in plan mode declines without prompting
+  {
+    const manager = createManager();
+    const approvals = [];
+    const { handle } = startOptions(manager, {
+      permissionMode: 'plan',
+      onApprovalRequest: (req) => approvals.push(req),
+    });
+    await waitFor(() => manager.calls.length > 0, 'thread start');
+
+    const response = await manager.requestFromServer('item/commandExecution/requestApproval', {
+      threadId: 'thread-new', turnId: 'turn-1', command: 'git push origin main',
+    }, 201);
+    assert.deepEqual(response, { handled: true, result: { decision: 'decline' } });
+    assert.equal(approvals.length, 0);
+    handle.close();
+  }
+
+  // 3. commandConfirmation honors deny vs allow decisions
+  {
+    const manager = createManager();
+    const approvals = [];
+    const { handle } = startOptions(manager, {
+      onApprovalRequest: (req) => approvals.push(req),
+    });
+    await waitFor(() => manager.calls.length > 0, 'thread start');
+
+    const deniedPromise = manager.requestFromServer('item/commandExecution/requestApproval', {
+      threadId: 'thread-new', turnId: 'turn-1', command: 'git push origin main',
+    }, 202);
+    await waitFor(() => approvals.length === 1, 'git push confirm 1');
+    handle.resolveApproval(approvals[0].requestId, { behavior: 'deny' });
+    assert.deepEqual(await deniedPromise, { handled: true, result: { decision: 'decline' } });
+
+    const allowedPromise = manager.requestFromServer('item/commandExecution/requestApproval', {
+      threadId: 'thread-new', turnId: 'turn-1', command: 'git push origin main',
+    }, 203);
+    await waitFor(() => approvals.length === 2, 'git push confirm 2');
+    handle.resolveApproval(approvals[1].requestId, { behavior: 'allow' });
+    assert.deepEqual(await allowedPromise, { handled: true, result: { decision: 'accept' } });
+    handle.close();
+  }
 });
