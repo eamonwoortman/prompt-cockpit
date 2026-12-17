@@ -6,11 +6,11 @@ import path from 'node:path';
 import { readFile } from 'node:fs/promises';
 import { defaultScreenshotDir } from '../os-defaults.js';
 import { listDirectory } from '../session-launcher.js';
-import { readJsonBody, respondJson } from '../http-utils.js';
+import { readJsonBody, respondJson, InvalidJsonError, BodyTooLargeError } from '../http-utils.js';
 import { availableProviders } from '../provider-availability.js';
 import { providerDetails, getProvider, resolveProviderSubscription } from '../provider-registry.js';
 import { getHandshakeSecret, regenerateHandshakeSecret, memorySnapshot, broadcastAllSummaries } from '../session-registry.js';
-import { computeGlobalStats } from '../global-stats.js';
+import { computeGlobalStats, STATS_RANGES } from '../global-stats.js';
 import { fetchAccountLimits } from '../account-limits.js';
 import { accountUsageCache } from '../account-usage-cache.js';
 import { resolveClaudeSubscription } from '../claude-subscriptions.js';
@@ -20,12 +20,18 @@ import { readPullGuardEnabled, setPullGuardEnabled } from '../git-pull-guard.js'
 import { listCommandRules, setCommandRuleEnabled } from '../command-rules.js';
 import { readHiddenAccounts, setHiddenAccounts, markHidden, hasVisibleTarget } from '../hidden-accounts.js';
 
+function handleRouteError(res, err) {
+  if (err instanceof InvalidJsonError) return respondJson(res, 400, { error: err.message });
+  if (err instanceof BodyTooLargeError) throw err;
+  return respondJson(res, 500, { error: String(err.message || err) });
+}
+
 export function registerSystemRoutes(router) {
   router.get('/api/command-rules', async (req, res) => {
     try {
       return respondJson(res, 200, { rules: await listCommandRules() });
     } catch (err) {
-      return respondJson(res, 500, { error: String(err.message || err) });
+      return handleRouteError(res, err);
     }
   });
 
@@ -36,7 +42,7 @@ export function registerSystemRoutes(router) {
       await setCommandRuleEnabled(id, enabled);
       return respondJson(res, 200, { id, enabled });
     } catch (err) {
-      return respondJson(res, 500, { error: String(err.message || err) });
+      return handleRouteError(res, err);
     }
   });
 
@@ -54,7 +60,7 @@ export function registerSystemRoutes(router) {
       broadcastAllSummaries(); // open sessions recompute their next chain target
       return respondJson(res, 200, { hidden: saved });
     } catch (err) {
-      return respondJson(res, 500, { error: String(err.message || err) });
+      return handleRouteError(res, err);
     }
   });
 
@@ -62,7 +68,7 @@ export function registerSystemRoutes(router) {
     try {
       return respondJson(res, 200, { enabled: await readPullGuardEnabled() });
     } catch (err) {
-      return respondJson(res, 500, { error: String(err.message || err) });
+      return handleRouteError(res, err);
     }
   });
 
@@ -73,7 +79,7 @@ export function registerSystemRoutes(router) {
       await setPullGuardEnabled(enabled);
       return respondJson(res, 200, { enabled });
     } catch (err) {
-      return respondJson(res, 500, { error: String(err.message || err) });
+      return handleRouteError(res, err);
     }
   });
 
@@ -82,13 +88,19 @@ export function registerSystemRoutes(router) {
       const state = await readGitGuardSettingsState(url?.searchParams.get('cwd') || undefined);
       return respondJson(res, 200, state);
     } catch (err) {
-      return respondJson(res, 500, { error: String(err.message || err) });
+      return handleRouteError(res, err);
     }
   });
 
   router.post('/api/git-guard', async (req, res) => {
     try {
-      const body = await readJsonBody(req);
+      let body;
+    try {
+      body = await readJsonBody(req);
+    } catch (err) {
+      if (err instanceof InvalidJsonError) return respondJson(res, 400, { error: err.message });
+      throw err;
+    }
       const current = await readGitGuardSettings();
       const mode = body.mode ?? current.mode;
       const validateCommitMessage = body.validateCommitMessage ?? current.validateCommitMessage;
@@ -100,7 +112,7 @@ export function registerSystemRoutes(router) {
       }
       return respondJson(res, 200, await setGitGuardSettings(null, { mode, validateCommitMessage }));
     } catch (err) {
-      return respondJson(res, 500, { error: String(err.message || err) });
+      return handleRouteError(res, err);
     }
   });
 
@@ -217,9 +229,12 @@ export function registerSystemRoutes(router) {
   router.get('/api/stats', async (req, res, url) => {
     try {
       const range = url.searchParams.get('range') || 'all';
+      if (!STATS_RANGES.includes(range)) {
+        return respondJson(res, 400, { error: `range must be one of ${STATS_RANGES.join(', ')}` });
+      }
       return respondJson(res, 200, await computeGlobalStats(undefined, { range }));
     } catch (err) {
-      return respondJson(res, 500, { error: String(err.message || err) });
+      return handleRouteError(res, err);
     }
   });
 
@@ -259,7 +274,13 @@ export function registerSystemRoutes(router) {
 
   // "Remind me later" from the update popup: stay quiet for 1-7 days.
   router.post('/api/update-check/snooze', async (req, res) => {
-    const body = await readJsonBody(req);
+    let body;
+    try {
+      body = await readJsonBody(req);
+    } catch (err) {
+      if (err instanceof InvalidJsonError) return respondJson(res, 400, { error: err.message });
+      throw err;
+    }
     const days = Number(body.days);
     if (!UPDATE_CHECK_TOOLS.includes(body.provider)) {
       return respondJson(res, 400, { error: `provider must be one of ${UPDATE_CHECK_TOOLS.join(', ')}` });

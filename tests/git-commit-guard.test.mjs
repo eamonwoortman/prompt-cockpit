@@ -4,7 +4,9 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import {
+  commandHasGitPush,
   commandTripsGuard,
+  unwrapShellCommand,
   validateCommitCommand,
   validateScopedCommitMessage,
   GIT_GUARD_MODES,
@@ -114,6 +116,92 @@ test('commit command validator inspects a -F message file', async () => {
     await writeFile(file, 'session: preserve settings\n\n- validate the final message\n', 'utf8');
     const result = await validateCommitCommand(`git commit -F '${file}'`, dir);
     assert.equal(result.valid, true);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('value-less git global flags before commit do not bypass attribution or validation', async () => {
+  assert.equal(commandTripsGuard('git --no-pager -C . commit -m "x\n\nCo-Authored-By: y"', 'commit'), true);
+  assert.equal(commandTripsGuard('git --no-pager --bare -C . commit -m "x\n\nGenerated with Claude Code"', 'commit'), true);
+  assert.equal(commandTripsGuard('git -c user.name="John Doe" commit -m "x\n\nCo-Authored-By: y"', 'commit'), true);
+
+  assert.equal((await validateCommitCommand('git --no-pager -C . commit -m "Fix the reset bug"', process.cwd())).valid, false);
+  assert.equal((await validateCommitCommand('git --no-pager -C . commit -m "session: preserve settings"', process.cwd())).valid, true);
+  assert.equal((await validateCommitCommand('git -c user.name="John Doe" commit -m "Fix the reset bug"', process.cwd())).valid, false);
+  assert.equal((await validateCommitCommand('git -c user.name="John Doe" commit -m "session: preserve settings"', process.cwd())).valid, true);
+});
+
+test('commandHasGitPush handles comments, ANSI-C quotes, PowerShell escapes, subshells, -lc, and unclosed quotes', () => {
+  for (const command of [
+    "git push # don't",
+    "echo $'don\\'t' && git push",
+    'powershell -Command "echo `"hi`"; git push"',
+    'echo `" && git push',
+    'bash -lc "git push"',
+    'sh -ec "git push"',
+    '(git push)',
+    '$(git push)',
+    'echo $(git push)',
+    'echo "unclosed && git push',
+    'git push "unclosed',
+  ]) {
+    assert.equal(commandHasGitPush(command), true, command);
+  }
+
+  for (const command of [
+    'git status # git push',
+    'git log --grep=#1',
+    'git status && echo "unclosed',
+  ]) {
+    assert.equal(commandHasGitPush(command), false, command);
+  }
+});
+
+test('commit command validator ignores positional filenames containing m', async () => {
+  const check = async (command) => validateCommitCommand(command, process.cwd());
+  assert.equal((await check('git commit -m "feat: ok" README.md')).valid, true);
+  assert.equal((await check('git commit -am "feat: ok" src/main.js')).valid, true);
+  assert.equal((await check('git commit -m "feat: ok" -- README.md')).valid, true);
+  assert.equal((await check('git commit -am "Fix bug" README.md')).valid, false);
+});
+
+test('unwrapShellCommand only strips matching outer quotes and preserves multi-segment quoting', async () => {
+  assert.equal(unwrapShellCommand('bash -c "echo a" && "echo b"'), '"echo a" && "echo b"');
+  assert.equal(unwrapShellCommand("bash -c 'echo a' && 'echo b'"), "'echo a' && 'echo b'");
+  assert.equal(unwrapShellCommand('bash -c \'"echo a" && "echo b"\''), '"echo a" && "echo b"');
+  assert.equal(unwrapShellCommand('bash -c "git commit -m \\"feat: ok\\""'), 'git commit -m "feat: ok"');
+  assert.equal(
+    unwrapShellCommand('powershell -Command \'git commit -m "feat: \'\'ok\'\'"\''),
+    'git commit -m "feat: \'\'ok\'\'"',
+  );
+
+  const check = async (command) => validateCommitCommand(command, process.cwd());
+  assert.equal((await check('bash -c "echo a" && git commit -m "feat: ok"')).valid, true);
+  assert.equal((await check('powershell -Command "echo a" ; git commit -m "feat: ok"')).valid, true);
+});
+
+test('commit command validator rejects non-regular or oversized -F message files before reading', async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'prompt-cockpit-commit-'));
+  const hugeFile = path.join(dir, 'huge.txt');
+  try {
+    const dirResult = await validateCommitCommand(`git commit -F '${dir}'`, dir);
+    assert.equal(dirResult.checked, true);
+    assert.equal(dirResult.valid, false);
+    assert.match(dirResult.reason, /not a regular file/);
+
+    if (process.platform !== 'win32') {
+      const devZeroResult = await validateCommitCommand('git commit -F /dev/zero', dir);
+      assert.equal(devZeroResult.checked, true);
+      assert.equal(devZeroResult.valid, false);
+      assert.match(devZeroResult.reason, /not a regular file/);
+    }
+
+    await writeFile(hugeFile, 'session: ok\n\n- ' + 'a'.repeat(1024 * 1024), 'utf8');
+    const hugeResult = await validateCommitCommand(`git commit -F '${hugeFile}'`, dir);
+    assert.equal(hugeResult.checked, true);
+    assert.equal(hugeResult.valid, false);
+    assert.match(hugeResult.reason, /exceeds 1 MB/);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

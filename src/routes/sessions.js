@@ -6,7 +6,8 @@ import { isValidCwd } from '../session-launcher.js';
 import { getSessionTitle, attachTitles, readSessionTitles } from '../session-titles.js';
 import { isSafeGrokArg } from '../grok-acp.js';
 import { readSessionDefaults } from '../session-defaults.js';
-import { respondJson, readJsonBody, extractToken } from '../http-utils.js';
+import { isSafeSessionId } from '../safe-id.js';
+import { respondJson, readJsonBody, extractToken, InvalidJsonError } from '../http-utils.js';
 import { parseProvider, resolveProviderSubscription } from '../provider-registry.js';
 
 // Applies this cwd's persisted thinking-budget/auto-continue defaults to
@@ -64,7 +65,19 @@ export function registerSessionRoutes(router) {
   });
 
   router.post('/api/sessions', async (req, res) => {
-    const body = await readJsonBody(req);
+    let body;
+    try {
+      body = await readJsonBody(req);
+    } catch (err) {
+      if (err instanceof InvalidJsonError) return respondJson(res, 400, { error: err.message });
+      throw err;
+    }
+    if (body.name !== undefined && typeof body.name !== 'string') {
+      return respondJson(res, 400, { error: 'name must be a string' });
+    }
+    if (body.resume !== undefined && (typeof body.resume !== 'string' || !isSafeSessionId(body.resume))) {
+      return respondJson(res, 400, { error: 'invalid resume session id' });
+    }
     const cwd = typeof body.cwd === 'string' ? body.cwd : process.cwd();
     if (!isValidCwd(cwd)) {
       return respondJson(res, 400, { error: `not a directory: ${cwd}` });

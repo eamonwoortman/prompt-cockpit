@@ -4,21 +4,84 @@
 // aliases and shell variables can get past them.
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { commandHasGit, commandHasGitPush, shellWords, unwrapShellCommand } from './git-commit-guard.js';
+import {
+  commandHasGit,
+  commandHasGitPush,
+  shellWords,
+  skipCommandPrefixes,
+  stripLeadingSubshell,
+  stripTrailingUnmatchedParens,
+  unwrapShellCommand,
+} from './git-commit-guard.js';
 import { readServerSettings, updateServerSettings } from './server-settings.js';
 
 const LONG_SLEEP_SECONDS = 30;
-const SEPARATORS = new Set(['&', '|', ';']);
-const SHELLS = new Set(['bash', 'sh', 'zsh', 'dash', 'cmd', 'powershell', 'pwsh']);
-const PREFIXES = new Set(['sudo', 'command', 'exec', 'nohup', 'env', 'time', 'then', 'do', 'else', 'if', 'while', 'until', '{']);
-const INTERPRETERS = /(^|[|;&(]\s*)(\S*[\\/])?(python3?|node|ruby|perl|bash|sh|zsh|pwsh|powershell)(\.exe)?\b/i;
-const HEREDOC = /(?<!<)<<-?(?!<)\s*(['"]?)([A-Za-z_]\w*)\1/;
+const SEPARATORS = new Set(['&', '&&', '|', '||', ';']);
+const SHELLS = new Set(['bash', 'sh', 'zsh', 'dash', 'fish', 'cmd', 'powershell', 'pwsh']);
+const INTERPRETER_NAMES = new Set(['python', 'python3', 'node', 'ruby', 'perl', 'bash', 'sh', 'zsh', 'pwsh', 'powershell']);
+const INTERPRETERS = /(^|[|;&(]\s*)(?:(?:\S*[\\/])?(?:sudo|env|command|exec|nohup|time)\s+(?:[^\s;|&]+\s+)*)*(\S*[\\/])?(python3?|node|ruby|perl|bash|sh|zsh|pwsh|powershell)(\.exe)?\b/i;
+const HEREDOC_OPENER = /^<<-?(?!<)\s*(?:'([A-Za-z_]\w*)'|"([A-Za-z_]\w*)"|([A-Za-z_]\w*))/;
+
+function findUnquotedHeredoc(line, state) {
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i];
+    const mode = state.quote;
+    if (mode === 'single') {
+      if (ch === "'") state.quote = null;
+      continue;
+    }
+    if (mode === 'ansi') {
+      if (ch === "'") state.quote = null;
+      else if (ch === '\\' && i + 1 < line.length) i += 1;
+      continue;
+    }
+    if (mode === 'double') {
+      if (ch === '"') {
+        state.quote = null;
+      } else if (ch === '\\' && i + 1 < line.length) {
+        i += 1;
+      } else if (ch === '`' && i + 1 < line.length && /["`]/.test(line[i + 1])) {
+        i += 1;
+      } else if (ch === '$' && line[i + 1] === '(') {
+        state.stack.push('double');
+        state.quote = null;
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === '#' && (i === 0 || /[\s;|&(]/.test(line[i - 1]))) {
+      return null;
+    }
+    if (ch === '$' && line[i + 1] === "'") {
+      state.quote = 'ansi';
+      i += 1;
+    } else if (ch === '$' && line[i + 1] === '(') {
+      state.stack.push(null);
+      i += 1;
+    } else if (ch === '(') {
+      if (state.stack.length) state.stack.push(null);
+    } else if (ch === ')') {
+      if (state.stack.length) state.quote = state.stack.pop();
+    } else if (ch === "'" || ch === '"') {
+      state.quote = ch === "'" ? 'single' : 'double';
+    } else if (ch === '\\' && i + 1 < line.length) {
+      i += 1;
+    } else if (ch === '`' && i + 1 < line.length && /["'`]/.test(line[i + 1])) {
+      i += 1;
+    } else if (ch === '<' && line[i + 1] === '<' && line[i - 1] !== '<') {
+      const match = HEREDOC_OPENER.exec(line.slice(i));
+      if (match) return match[1] || match[2] || match[3];
+    }
+  }
+  return null;
+}
 
 // Heredoc bodies are data, not commands. Returns the command without them and
 // the lines that opened one.
 function splitHeredocs(command) {
   const kept = [];
   const openers = [];
+  const state = { quote: null, stack: [] };
   let delimiter = null;
   for (const line of command.split(/\r?\n/)) {
     if (delimiter) {
@@ -26,9 +89,9 @@ function splitHeredocs(command) {
       continue;
     }
     kept.push(line);
-    const match = HEREDOC.exec(line);
-    if (match) {
-      delimiter = match[2];
+    const opener = findUnquotedHeredoc(line, state);
+    if (opener) {
+      delimiter = opener;
       openers.push(line);
     }
   }
@@ -36,8 +99,8 @@ function splitHeredocs(command) {
 }
 
 // One entry per simple command: program name and arguments.
-function invocations(command, depth = 0) {
-  const words = shellWords(command);
+function invocations(command, depth = 0, { background = false } = {}) {
+  const words = shellWords(command, { preserveOperators: true });
   if (!words || depth > 3) return [];
   const found = [];
   let segment = [];
@@ -46,16 +109,22 @@ function invocations(command, depth = 0) {
       segment.push(word);
       continue;
     }
-    let i = 0;
-    while (i < segment.length && (PREFIXES.has(segment[i]) || /^[A-Za-z_]\w*=/.test(segment[i]))) i += 1;
-    const name = String(segment[i] || '').replace(/^\$?\(/, '').split(/[\\/]/).pop().replace(/\.exe$/i, '').toLowerCase();
-    const args = segment.slice(i + 1);
+    const callBackground = background || word === '&';
+    const i = skipCommandPrefixes(segment, 0);
+    const rawName = stripTrailingUnmatchedParens(stripLeadingSubshell(segment[i] || ''));
+    const name = rawName.split(/[\\/]/).pop().replace(/\.exe$/i, '').toLowerCase();
+    const args = segment.slice(i + 1).map(stripTrailingUnmatchedParens).filter(Boolean);
     segment = [];
     if (!name) continue;
-    found.push({ name, args });
+    found.push({ name, args, background: callBackground });
     if (SHELLS.has(name)) {
-      const flag = args.findIndex((arg) => /^(-l?c|-command|\/c|\/k)$/i.test(arg));
-      if (flag >= 0 && args[flag + 1]) found.push(...invocations(args[flag + 1], depth + 1));
+      const flag = args.findIndex((arg) => /^(-[a-z]*c|-command|-commandwithargs|\/c|\/k)$/i.test(arg));
+      if (flag >= 0 && args[flag + 1]) {
+        const inner = ['cmd', 'powershell', 'pwsh'].includes(name)
+          ? args.slice(flag + 1).join(' ')
+          : args[flag + 1];
+        found.push(...invocations(inner, depth + 1, { background: callBackground }));
+      }
     }
   }
   return found;
@@ -79,6 +148,7 @@ function heredocWrites(line) {
   const bare = line.replace(/<<-?\s*(['"]?)\w+\1/, '').replace(/"[^"]*"|'[^']*'/g, '""');
   return /(^|[^<>&\d=-])\d?>>?(?!&)\s*(?!\/dev\/null)\S/.test(bare)
     || /\btee\b|\bgit\s+apply\b|\bpatch\b/.test(bare)
+    || invocations(bare).some((call) => INTERPRETER_NAMES.has(call.name))
     || INTERPRETERS.test(bare);
 }
 
@@ -107,9 +177,6 @@ function sleepsLong({ name, args }) {
     return match && Number(match[1]) * ({ m: 60, h: 3600, d: 86400 }[match[2]] || 1) >= LONG_SLEEP_SECONDS;
   });
 }
-
-// `sleep 60 &` does not block; the tokenizer cannot tell it from `&&`.
-const BACKGROUNDED_SLEEP = /\bsleep\s+[\d.]+[smhd]?\s*&(?!&)/i;
 
 // find's starting points are everything before its first expression.
 function scansDrive({ name, args }) {
@@ -183,7 +250,7 @@ export const COMMAND_RULES = [
     label: `Block sleeps of ${LONG_SLEEP_SECONDS}s or more`,
     action: 'block',
     reason: 'do not block on a long sleep. Run the job in the background and wait for its notification',
-    matches: (parsed) => !parsed.background && !BACKGROUNDED_SLEEP.test(parsed.text) && runs(parsed, sleepsLong),
+    matches: (parsed) => !parsed.background && runs(parsed, (call) => !call.background && sleepsLong(call)),
   },
   {
     id: 'drive-scan',

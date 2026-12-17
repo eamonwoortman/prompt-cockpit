@@ -13,23 +13,83 @@ export const MAX_BODY_BYTES = 1024 * 1024;
 
 export class BodyTooLargeError extends Error {}
 
-export async function readJsonBody(req) {
-  const chunks = [];
-  let total = 0;
-  for await (const chunk of req) {
-    total += chunk.length;
-    if (total > MAX_BODY_BYTES) {
-      req.destroy();
-      throw new BodyTooLargeError('request body exceeds 1MB limit');
-    }
-    chunks.push(chunk);
+export class InvalidJsonError extends Error {
+  constructor(message = 'invalid JSON body') {
+    super(message);
+    this.status = 400;
+    this.statusCode = 400;
   }
-  if (chunks.length === 0) return {};
-  try {
-    return JSON.parse(Buffer.concat(chunks).toString('utf8'));
-  } catch {
-    return {};
-  }
+}
+
+export function readJsonBody(req, maxBytes = MAX_BODY_BYTES) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let total = 0;
+    let settled = false;
+
+    const cleanup = () => {
+      req.removeListener('data', onData);
+      req.removeListener('end', onEnd);
+      req.removeListener('close', onClose);
+    };
+
+    const onData = (chunk) => {
+      if (settled) return;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      total += buf.length;
+      if (total > maxBytes) {
+        settled = true;
+        chunks.length = 0;
+        cleanup();
+        // Let the stream drain without buffering and without destroying the
+        // socket synchronously, so server.js can still write the 413 reply.
+        if (typeof req.resume === 'function') req.resume();
+        reject(new BodyTooLargeError('request body exceeds 1MB limit'));
+        return;
+      }
+      chunks.push(buf);
+    };
+
+    const onEnd = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      req.removeListener('error', onError);
+      const raw = Buffer.concat(chunks).toString('utf8');
+      if (!raw.trim()) return resolve({});
+      let parsed;
+      try {
+        parsed = JSON.parse(raw);
+      } catch {
+        return reject(new InvalidJsonError('invalid JSON body'));
+      }
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        return reject(new InvalidJsonError('JSON body must be an object'));
+      }
+      resolve(parsed);
+    };
+
+    const onClose = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      req.removeListener('error', onError);
+      reject(new Error('request closed before body completed'));
+    };
+
+    const onError = (err) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      req.removeListener('error', onError);
+      reject(err);
+    };
+
+    req.on('data', onData);
+    req.on('end', onEnd);
+    req.on('close', onClose);
+    req.on('error', onError);
+  });
 }
 
 export function respondJson(res, status, body) {

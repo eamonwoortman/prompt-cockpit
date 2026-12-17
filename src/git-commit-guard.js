@@ -1,7 +1,7 @@
 // Cockpit-wide commit guard. The setting lives under ~/.prompt-cockpit so
 // every provider and project reads the same policy. The legacy per-project
 // Claude setting is imported once when no server setting exists.
-import { readFile } from 'node:fs/promises';
+import { readFile, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { readSettingsFile } from './settings-file.js';
 import { readServerSettings, updateServerSettings } from './server-settings.js';
@@ -74,7 +74,7 @@ export async function setGitGuardSettings(cwd, { mode, validateCommitMessage }) 
 // 'commit' mode's command-shape check: a `git commit` (message trailer) or
 // a `gh pr create`/`gh pr edit` (PR body line) - the two places these
 // attribution phrases actually end up in this project's workflow.
-const COMMIT_SHAPE_RE = /\bgit(?:\.exe)?(?:\s+(?:-[^\s]+)(?:\s+(?:"[^"]*"|'[^']*'|\S+))?)*\s+commit\b|\bgh\s+pr\s+(create|edit)\b/i;
+const GH_PR_EDIT_RE = /\bgh\s+pr\s+(create|edit)\b/i;
 const CO_AUTHORED_RE = /\bco-authored[-\s]+by\b/i;
 // Keep Claude Code's existing footer verbatim and recognize common attribution
 // wording for current providers plus provider-level labels that survive a
@@ -91,14 +91,15 @@ function hasAiAttribution(text) {
 // This is intentionally a command-text check, not a shell parser. Matching
 // common git global options and git.exe keeps ordinary direct, -C, and
 // PowerShell invocations covered.
-const GIT_COMMIT_RE = /\bgit(?:\.exe)?(?:\s+(?:-[^\s]+)(?:\s+(?:"[^"]*"|'[^']*'|\S+))?)*\s+commit\b/i;
+const GIT_GLOBAL_OPT_RE = /(?:(?:-[cC]|--(?:config-env|exec-path|git-dir|namespace|work-tree))\s+(?:"[^"]*"|'[^']*'|[^\s"']*(?:"[^"]*"|'[^']*')[^\s"']*|\S+)|(?!-(?:[cC]|-(?:config-env|exec-path|git-dir|namespace|work-tree))(?:\s|$))-[^\s]+)/;
+const GIT_COMMIT_RE = new RegExp(`\\bgit(?:\\.exe)?(?:\\s+${GIT_GLOBAL_OPT_RE.source})*\\s+commit\\b`, 'i');
 const GIT_COMMIT_GLOBAL_RE = new RegExp(GIT_COMMIT_RE.source, 'gi');
 
 export function commandHasGitCommit(command) {
-  return typeof command === 'string' && GIT_COMMIT_RE.test(command);
+  return commandHasGit(command, (subcommand) => subcommand === 'commit');
 }
 
-export function shellWords(text) {
+export function shellWords(text, { preserveOperators = false } = {}) {
   const words = [];
   let word = '';
   let quote = null;
@@ -109,15 +110,39 @@ export function shellWords(text) {
       else word += ch;
       continue;
     }
+    if (quote === 'ansi') {
+      if (ch === "'") {
+        quote = null;
+      } else if (ch === '\\' && i + 1 < text.length) {
+        const next = text[++i];
+        if (next === 'n') word += '\n';
+        else if (next === 'r') word += '\r';
+        else if (next === 't') word += '\t';
+        else word += next;
+      } else {
+        word += ch;
+      }
+      continue;
+    }
     if (quote === 'double') {
       if (ch === '"') quote = null;
       else if (ch === '\\' && i + 1 < text.length && /["\\$`]/.test(text[i + 1])) word += text[++i];
+      else if (ch === '`' && i + 1 < text.length && /["`]/.test(text[i + 1])) word += text[++i];
       else word += ch;
       continue;
     }
-    if (ch === "'" || ch === '"') {
+    if (ch === '#' && !word && (i === 0 || /[\s;|&(]/.test(text[i - 1]))) {
+      while (i + 1 < text.length && text[i + 1] !== '\n' && text[i + 1] !== '\r') i += 1;
+      continue;
+    }
+    if (ch === '$' && text[i + 1] === "'") {
+      quote = 'ansi';
+      i += 1;
+    } else if (ch === "'" || ch === '"') {
       quote = ch === "'" ? 'single' : 'double';
     } else if (ch === '\\' && i + 1 < text.length) {
+      word += text[++i];
+    } else if (ch === '`' && i + 1 < text.length && /["'`]/.test(text[i + 1])) {
       word += text[++i];
     } else if (ch === '\n' || ch === '\r') {
       if (word) {
@@ -131,13 +156,19 @@ export function shellWords(text) {
         words.push(word);
         word = '';
       }
+    } else if (ch === '&' && (word.endsWith('>') || word.endsWith('<'))) {
+      word += ch;
     } else if (ch === '&' || ch === '|' || ch === ';') {
       if (word) {
         words.push(word);
         word = '';
       }
-      if ((ch === '&' || ch === '|') && text[i + 1] === ch) i += 1;
-      words.push(ch);
+      if ((ch === '&' || ch === '|') && text[i + 1] === ch) {
+        i += 1;
+        words.push(preserveOperators ? `${ch}${ch}` : ch);
+      } else {
+        words.push(ch);
+      }
     } else {
       word += ch;
     }
@@ -174,14 +205,109 @@ export function commandHasGitPush(command) {
   return commandHasGit(command, (subcommand) => subcommand === 'push');
 }
 
+const GIT_VALUE_OPTIONS = new Set(['-c', '-C', '--config-env', '--exec-path', '--git-dir', '--namespace', '--work-tree']);
+const SUDO_VALUE_OPTIONS = new Set(['-u', '--user', '-g', '--group', '-h', '--host', '-p', '--prompt', '-c', '--close-from', '-r', '--role', '-t', '--type', '-d', '--chdir']);
+const ENV_VALUE_OPTIONS = new Set(['-u', '--unset', '-c', '--chdir']);
+
+export function stripLeadingSubshell(token) {
+  return String(token || '').replace(/^[A-Za-z_][A-Za-z0-9_]*=\$\(/, '').replace(/^(?:\$\(|\()+/, '');
+}
+
+export function stripTrailingUnmatchedParens(token) {
+  let s = String(token || '');
+  while (s.endsWith(')')) {
+    const opens = (s.match(/\(/g) || []).length;
+    const closes = (s.match(/\)/g) || []).length;
+    if (closes <= opens) break;
+    s = s.slice(0, -1);
+  }
+  return s;
+}
+
+export function skipCommandPrefixes(words, startIndex = 0) {
+  let i = startIndex;
+  while (i < words.length) {
+    const stripped = stripLeadingSubshell(words[i]);
+    if (!stripped) {
+      i += 1;
+      continue;
+    }
+    const prefix = stripped.split(/[\\/]/).pop().toLowerCase();
+    if (/^(?:command|exec|nohup|time|then|do|else|elif|if|while|until|!)$/.test(prefix)) {
+      i += 1;
+      if (prefix === 'command' && i < words.length && words[i] === '-p') i += 1;
+      continue;
+    }
+    if (prefix === 'sudo') {
+      i += 1;
+      while (i < words.length && words[i].startsWith('-')) {
+        const option = words[i++].toLowerCase();
+        if (SUDO_VALUE_OPTIONS.has(option)) i += 1;
+        else if (option === '--') break;
+      }
+      continue;
+    }
+    if (prefix === 'env') {
+      i += 1;
+      while (i < words.length) {
+        const option = String(words[i]).toLowerCase();
+        if (/^[a-z_][a-z0-9_]*=/.test(option)) i += 1;
+        else if (ENV_VALUE_OPTIONS.has(option)) i += 2;
+        else if (option === '--') {
+          i += 1;
+          break;
+        } else if (option.startsWith('-')) i += 1;
+        else break;
+      }
+      continue;
+    }
+    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(stripped) && !/^[A-Za-z_][A-Za-z0-9_]*=\$\(/.test(String(words[i]))) {
+      i += 1;
+      continue;
+    }
+    break;
+  }
+  return i;
+}
+
+function matchGitInvocation(tokens, matches) {
+  for (let j = 0; j < tokens.length; j += 1) {
+    const arg = stripTrailingUnmatchedParens(tokens[j]);
+    if (!arg) continue;
+    if (GIT_VALUE_OPTIONS.has(arg)) {
+      j += 1;
+      continue;
+    }
+    if (arg.startsWith('--git-dir=') || arg.startsWith('--work-tree=')
+      || arg.startsWith('--namespace=') || arg.startsWith('--exec-path=')
+      || arg.startsWith('--config-env=')) continue;
+    if (arg.startsWith('-')) continue;
+    const args = tokens.slice(j + 1).map(stripTrailingUnmatchedParens).filter(Boolean);
+    return matches(arg.toLowerCase(), args);
+  }
+  return false;
+}
+
+function commandHasGitFallback(command, matches, depth) {
+  if (depth > 3) return false;
+  const gitRe = /(?:^|[\s;|&("'/\\])(?:\$\(|\()?(?:\S*[\\/])?git(?:\.exe)?(?=\s|$)/gi;
+  let match;
+  while ((match = gitRe.exec(command))) {
+    const start = match.index + match[0].length;
+    const tail = command.slice(start).split(/[;|&(\r\n]/)[0];
+    const tokens = tail.match(/"[^"]*"|'[^']*'|\S+/g) || [];
+    if (matchGitInvocation(tokens, matches)) return true;
+  }
+  return false;
+}
+
 // True when any git invocation in the command text satisfies
 // `matches(subcommand, args)`.
 export function commandHasGit(command, matches, depth = 0) {
   if (typeof command !== 'string' || depth > 3) return false;
   const words = shellWords(command);
-  if (!words) return false;
-  const boundaries = new Set(['&', '|', ';']);
-  const valueOptions = new Set(['-c', '-C', '--config-env', '--exec-path', '--git-dir', '--namespace', '--work-tree']);
+  if (!words) return commandHasGitFallback(command, matches, depth);
+  const boundaries = new Set(['&', '|', ';', '{', '}']);
   let atCommandStart = true;
 
   for (let i = 0; i < words.length; i += 1) {
@@ -190,76 +316,37 @@ export function commandHasGit(command, matches, depth = 0) {
       atCommandStart = true;
       continue;
     }
-    if (!atCommandStart) continue;
-
-    let executableIndex = i;
-    while (executableIndex < words.length) {
-      const prefix = String(words[executableIndex]).toLowerCase();
-      if (/^(?:command|exec|nohup)$/.test(prefix)) {
-        executableIndex += 1;
-        continue;
-      }
-      if (prefix === 'sudo') {
-        executableIndex += 1;
-        while (executableIndex < words.length && words[executableIndex].startsWith('-')) {
-          const option = words[executableIndex++].toLowerCase();
-          if (['-u', '--user', '-g', '--group', '-h', '--host', '-p', '--prompt', '-c', '--close-from', '-r', '--role', '-t', '--type', '-d', '--chdir'].includes(option)) executableIndex += 1;
-          else if (option === '--') break;
-        }
-        continue;
-      }
-      if (prefix === 'env') {
-        executableIndex += 1;
-        while (executableIndex < words.length) {
-          const option = String(words[executableIndex]).toLowerCase();
-          if (/^[a-z_][a-z0-9_]*=/.test(option)) executableIndex += 1;
-          else if (['-u', '--unset', '-c', '--chdir'].includes(option)) executableIndex += 2;
-          else if (option.startsWith('-')) executableIndex += 1;
-          else break;
-        }
-        continue;
-      }
-      if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(words[executableIndex])) {
-        executableIndex += 1;
-        continue;
-      }
-      break;
+    if (!atCommandStart) {
+      if (/^(?:\$\(|[A-Za-z_][A-Za-z0-9_]*=\$\()/.test(word)) atCommandStart = true;
+      else continue;
     }
 
-    const executable = String(words[executableIndex] || '').split(/[\\/]/).pop().toLowerCase();
+    const executableIndex = skipCommandPrefixes(words, i);
+    if (executableIndex >= words.length) break;
+    if (boundaries.has(words[executableIndex])) {
+      i = executableIndex;
+      atCommandStart = true;
+      continue;
+    }
+
+    const executable = stripTrailingUnmatchedParens(stripLeadingSubshell(words[executableIndex]))
+      .split(/[\\/]/).pop().replace(/\.exe$/i, '').toLowerCase();
+    let end = executableIndex + 1;
+    while (end < words.length && !boundaries.has(words[end])) end += 1;
+
     if (['bash', 'cmd', 'dash', 'fish', 'powershell', 'pwsh', 'sh', 'zsh'].includes(executable)) {
-      const commandFlags = new Set(['-c', '-command', '-commandwithargs', '/c', '/k']);
-      for (let j = executableIndex + 1; j < words.length && !boundaries.has(words[j]); j += 1) {
-        if (commandFlags.has(String(words[j]).toLowerCase()) && words[j + 1]) {
-          let end = j + 1;
-          while (end < words.length && !boundaries.has(words[end])) end += 1;
+      for (let j = executableIndex + 1; j < end; j += 1) {
+        if (/^(-[a-z]*c|-command|-commandwithargs|\/c|\/k)$/i.test(String(words[j])) && words[j + 1]) {
           const shellCommand = ['cmd', 'powershell', 'pwsh'].includes(executable)
-            ? words.slice(j + 1, end).join(' ')
-            : words[j + 1];
+            ? words.slice(j + 1, end).map((t, idx, arr) => (idx === arr.length - 1 ? stripTrailingUnmatchedParens(t) : t)).join(' ')
+            : stripTrailingUnmatchedParens(words[j + 1]);
           if (commandHasGit(shellCommand, matches, depth + 1)) return true;
           break;
         }
       }
     }
-    if (executable !== 'git' && executable !== 'git.exe') {
-      atCommandStart = false;
-      continue;
-    }
-
-    for (let j = executableIndex + 1; j < words.length && !boundaries.has(words[j]); j += 1) {
-      const arg = words[j];
-      if (valueOptions.has(arg)) {
-        j += 1;
-        continue;
-      }
-      if (arg.startsWith('--git-dir=') || arg.startsWith('--work-tree=')
-        || arg.startsWith('--namespace=') || arg.startsWith('--exec-path=')
-        || arg.startsWith('--config-env=')) continue;
-      if (arg.startsWith('-')) continue;
-      let end = j + 1;
-      while (end < words.length && !boundaries.has(words[end])) end += 1;
-      if (matches(arg.toLowerCase(), words.slice(j + 1, end))) return true;
-      break;
+    if (executable === 'git' && matchGitInvocation(words.slice(executableIndex + 1, end), matches)) {
+      return true;
     }
     atCommandStart = false;
   }
@@ -291,7 +378,7 @@ function commitArgs(command) {
       messages.push(token.slice('--message='.length));
     } else if (token.startsWith('-m') && token.length > 2) {
       messages.push(token.slice(2));
-    } else if (!token.startsWith('--') && token.includes('m')) {
+    } else if (token.startsWith('-') && !token.startsWith('--') && token.includes('m')) {
       // Git accepts short-option clusters such as `-am message`.
       const messageFlag = token.indexOf('m');
       const inlineMessage = token.slice(messageFlag + 1);
@@ -351,6 +438,40 @@ export function validateScopedCommitMessage(message) {
 const SHELL_WRAPPER_RE = /^\s*(?:"[^"]*"|'[^']*'|[^\s"']+)((?:\s+-[^\s]+)*?)\s+(-c|-lc|-command|-commandwithargs|\/c|\/k)\s+([\s\S]+?)\s*$/i;
 const SHELL_NAMES = new Set(['bash', 'cmd', 'dash', 'fish', 'powershell', 'pwsh', 'sh', 'zsh']);
 
+const MAX_COMMIT_MESSAGE_FILE_BYTES = 1024 * 1024;
+
+function hasSingleOuterQuote(inner, isPowerShell) {
+  const quote = inner[0];
+  if ((quote !== "'" && quote !== '"') || inner.length < 2 || !inner.endsWith(quote)) {
+    return false;
+  }
+  for (let i = 1; i < inner.length; i += 1) {
+    const ch = inner[i];
+    if (quote === "'") {
+      if (ch === "'") {
+        if (isPowerShell && inner[i + 1] === "'") {
+          i += 1;
+          continue;
+        }
+        return i === inner.length - 1;
+      }
+      continue;
+    }
+    if (ch === '\\' && i + 1 < inner.length && /["\\$`]/.test(inner[i + 1])) {
+      i += 1;
+      continue;
+    }
+    if (isPowerShell && ch === '`' && i + 1 < inner.length && /["`]/.test(inner[i + 1])) {
+      i += 1;
+      continue;
+    }
+    if (ch === '"') {
+      return i === inner.length - 1;
+    }
+  }
+  return false;
+}
+
 export function unwrapShellCommand(command) {
   let current = command;
   for (let depth = 0; depth < 3; depth += 1) {
@@ -360,10 +481,14 @@ export function unwrapShellCommand(command) {
     const name = String(exe?.[1] || exe?.[2] || exe?.[3] || '').split(/[\\/]/).pop().replace(/\.exe$/i, '').toLowerCase();
     if (!SHELL_NAMES.has(name)) break;
     let inner = match[3];
+    const isPowerShell = name === 'powershell' || name === 'pwsh';
     const quote = inner[0];
-    if ((quote === "'" || quote === '"') && inner.length > 1 && inner.endsWith(quote)) {
+    if (hasSingleOuterQuote(inner, isPowerShell)) {
       inner = inner.slice(1, -1);
-      if (quote === '"') inner = inner.replace(/\\(["\\])/g, '$1');
+      if (quote === '"') {
+        inner = inner.replace(/\\(["\\])/g, '$1');
+        if (isPowerShell) inner = inner.replace(/`(["`])/g, '$1');
+      }
     }
     current = inner;
   }
@@ -376,6 +501,7 @@ export async function validateCommitCommand(rawCommand, cwd) {
   const matches = [...command.matchAll(GIT_COMMIT_GLOBAL_RE)];
   if (matches.length > 1) return { checked: true, valid: false, reason: 'multiple git commit commands must be run separately' };
   const args = commitArgs(command);
+  if (!args || !matches.length) return { checked: true, valid: false, reason: 'the final commit message is not visible to Cockpit; use -m/--message or -F/--file' };
   if (args.error) return { checked: true, valid: false, reason: args.error };
   const commitMatch = matches[0];
   const commitTail = command.slice(commitMatch.index + commitMatch[0].length);
@@ -386,8 +512,16 @@ export async function validateCommitCommand(rawCommand, cwd) {
       if (heredoc === null) return { checked: true, valid: false, reason: 'stdin commit messages cannot be inspected' };
       message = heredoc;
     } else {
+      const filePath = path.resolve(cwd || process.cwd(), args.messageFile);
       try {
-        message = await readFile(path.resolve(cwd || process.cwd(), args.messageFile), 'utf8');
+        const st = await stat(filePath);
+        if (!st.isFile()) {
+          return { checked: true, valid: false, reason: `commit message file ${args.messageFile} is not a regular file` };
+        }
+        if (st.size > MAX_COMMIT_MESSAGE_FILE_BYTES) {
+          return { checked: true, valid: false, reason: `commit message file ${args.messageFile} exceeds 1 MB` };
+        }
+        message = await readFile(filePath, 'utf8');
       } catch {
         return { checked: true, valid: false, reason: `cannot read commit message file ${args.messageFile}` };
       }
@@ -446,5 +580,5 @@ export function commandTripsGuard(command, mode) {
   const hasGuardedPhrase = hasAiAttribution(command);
   if (!hasGuardedPhrase) return false;
   if (mode === 'all') return true;
-  return COMMIT_SHAPE_RE.test(command); // mode === 'commit'
+  return commandHasGitCommit(command) || GH_PR_EDIT_RE.test(command); // mode === 'commit'
 }

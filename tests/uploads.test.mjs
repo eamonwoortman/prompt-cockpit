@@ -3,8 +3,17 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { Readable } from 'node:stream';
-import { sanitizeUploadName, saveUpload, readRawBody, UploadTooLargeError } from '../src/uploads.js';
+import { Readable, PassThrough } from 'node:stream';
+import {
+  sanitizeUploadName,
+  saveUpload,
+  readRawBody,
+  UploadTooLargeError,
+  TooManyUploadsError,
+  UploadTimeoutError,
+  UploadPathError,
+} from '../src/uploads.js';
+import { readJsonBody, BodyTooLargeError, InvalidJsonError } from '../src/http-utils.js';
 
 test('sanitizeUploadName strips paths, odd chars, leading dots', () => {
   assert.equal(sanitizeUploadName('../../etc/passwd'), 'passwd');
@@ -19,16 +28,59 @@ test('sanitizeUploadName strips paths, odd chars, leading dots', () => {
 
 test('saveUpload writes under cwd, adds a self-ignoring .gitignore, returns a relative posix path', async () => {
   const cwd = await fs.mkdtemp(path.join(os.tmpdir(), 'upl-'));
-  const rel = await saveUpload(cwd, 'shot.png', Buffer.from([1, 2, 3]), 42);
-  assert.equal(rel, '.claude/cockpit-uploads/42-shot.png');
-  assert.deepEqual([...(await fs.readFile(path.join(cwd, rel)))], [1, 2, 3]);
-  assert.equal(await fs.readFile(path.join(cwd, '.claude/cockpit-uploads/.gitignore'), 'utf8'), '*\n');
+  try {
+    const rel = await saveUpload(cwd, 'shot.png', Buffer.from([1, 2, 3]), 42);
+    assert.match(rel, /^\.claude\/cockpit-uploads\/42-[0-9a-f]{8}-shot\.png$/);
+    assert.deepEqual([...(await fs.readFile(path.join(cwd, rel)))], [1, 2, 3]);
+    assert.equal(await fs.readFile(path.join(cwd, '.claude/cockpit-uploads/.gitignore'), 'utf8'), '*\n');
+  } finally {
+    await fs.rm(cwd, { recursive: true, force: true });
+  }
 });
 
 test('saveUpload cannot escape the upload dir via the name', async () => {
   const cwd = await fs.mkdtemp(path.join(os.tmpdir(), 'upl-'));
-  const rel = await saveUpload(cwd, '../../../evil.txt', Buffer.from('x'), 1);
-  assert.equal(rel, '.claude/cockpit-uploads/1-evil.txt');
+  try {
+    const rel = await saveUpload(cwd, '../../../evil.txt', Buffer.from('x'), 1);
+    assert.match(rel, /^\.claude\/cockpit-uploads\/1-[0-9a-f]{8}-evil\.txt$/);
+  } finally {
+    await fs.rm(cwd, { recursive: true, force: true });
+  }
+});
+
+test('saveUpload uses a random hex suffix so concurrent same-ms uploads do not overwrite each other', async () => {
+  const cwd = await fs.mkdtemp(path.join(os.tmpdir(), 'upl-'));
+  try {
+    const [a, b] = await Promise.all([
+      saveUpload(cwd, 'shot.png', Buffer.from('first'), 1000),
+      saveUpload(cwd, 'shot.png', Buffer.from('second'), 1000),
+    ]);
+    assert.notEqual(a, b);
+    assert.equal((await fs.readFile(path.join(cwd, a), 'utf8')), 'first');
+    assert.equal((await fs.readFile(path.join(cwd, b), 'utf8')), 'second');
+  } finally {
+    await fs.rm(cwd, { recursive: true, force: true });
+  }
+});
+
+test('saveUpload rejects symlink escapes in .claude or .claude/cockpit-uploads', async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'upl-sym-'));
+  const cwd1 = path.join(root, 'proj1');
+  const cwd2 = path.join(root, 'proj2');
+  const outside = path.join(root, 'outside');
+  try {
+    await fs.mkdir(path.join(cwd1, '.claude'), { recursive: true });
+    await fs.mkdir(cwd2, { recursive: true });
+    await fs.mkdir(outside, { recursive: true });
+    await fs.symlink(outside, path.join(cwd1, '.claude', 'cockpit-uploads'));
+    await fs.symlink(outside, path.join(cwd2, '.claude'));
+
+    await assert.rejects(saveUpload(cwd1, 'evil.png', Buffer.from('x'), 1), UploadPathError);
+    await assert.rejects(saveUpload(cwd2, 'evil.png', Buffer.from('x'), 2), UploadPathError);
+    assert.deepEqual(await fs.readdir(outside), []);
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
 });
 
 test('readRawBody enforces the limit', async () => {
@@ -36,11 +88,55 @@ test('readRawBody enforces the limit', async () => {
   await assert.rejects(readRawBody(Readable.from([Buffer.alloc(11)]), 10), UploadTooLargeError);
 });
 
-test('readRawBody drains an oversized body instead of destroying it, so a 413 can still be sent', async () => {
-  const body = Readable.from([Buffer.alloc(8), Buffer.alloc(8), Buffer.alloc(8)]);
+test('readRawBody stops draining and rejects immediately on an oversized body without destroying it synchronously', async () => {
+  const body = new PassThrough();
   let destroyedEarly = false;
   body.on('data', () => { if (body.destroyed) destroyedEarly = true; });
-  await assert.rejects(readRawBody(body, 10), UploadTooLargeError);
+  const pending = readRawBody(body, 10);
+  body.write(Buffer.alloc(8));
+  body.write(Buffer.alloc(8));
+  // Intentionally do NOT call body.end() - readRawBody must reject immediately once total > limit.
+  await assert.rejects(pending, UploadTooLargeError);
   assert.equal(destroyedEarly, false);
-  assert.equal(body.readableEnded, true, 'the whole body was read, not cut off');
+  assert.equal(body.destroyed, false);
+  assert.equal(body.readableEnded, false);
+  body.destroy();
+});
+
+test('readRawBody enforces max concurrent uploads cap and releases slots when finished', async () => {
+  const streams = Array.from({ length: 4 }, () => new PassThrough());
+  const pending = streams.map((s) => readRawBody(s, 1024));
+  await assert.rejects(readRawBody(Readable.from([Buffer.from('hi')]), 1024), TooManyUploadsError);
+  for (const s of streams) s.end(Buffer.from('ok'));
+  const results = await Promise.all(pending);
+  assert.equal(results.length, 4);
+  const after = await readRawBody(Readable.from([Buffer.from('after')]), 1024);
+  assert.equal(after.toString(), 'after');
+});
+
+test('readRawBody enforces upload timeout and releases the concurrency slot', async () => {
+  const stalled = new PassThrough();
+  await assert.rejects(readRawBody(stalled, 1024, { timeoutMs: 20 }), UploadTimeoutError);
+  stalled.destroy();
+  const next = await readRawBody(Readable.from([Buffer.from('ok')]), 1024);
+  assert.equal(next.toString(), 'ok');
+});
+
+test('readJsonBody returns {} on empty/whitespace body, rejects malformed or non-object JSON, and drains oversized bodies without destroy()', async () => {
+  assert.deepEqual(await readJsonBody(Readable.from([])), {});
+  assert.deepEqual(await readJsonBody(Readable.from([Buffer.from('   \n\t ')])), {});
+  assert.deepEqual(await readJsonBody(Readable.from([Buffer.from('{"ok":true}')])), { ok: true });
+
+  for (const bad of ['{bad json', 'null', '[1,2]', '"hello"', '123', 'true']) {
+    await assert.rejects(
+      readJsonBody(Readable.from([Buffer.from(bad)])),
+      (err) => err instanceof InvalidJsonError && err.statusCode === 400,
+    );
+  }
+
+  const big = Readable.from([Buffer.alloc(8), Buffer.alloc(8), Buffer.alloc(8)]);
+  let destroyed = false;
+  big.on('close', () => { if (big.destroyed) destroyed = true; });
+  await assert.rejects(readJsonBody(big, 10), BodyTooLargeError);
+  assert.equal(destroyed, false);
 });

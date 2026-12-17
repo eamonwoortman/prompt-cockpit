@@ -125,7 +125,14 @@ server.on('upgrade', (req, socket, head) => {
     return;
   }
 
-  const url = new URL(req.url, `http://${req.headers.host}`);
+  let url;
+  try {
+    url = new URL(req.url, `http://${req.headers.host}`);
+  } catch {
+    socket.write('HTTP/1.1 400 Bad Request\r\n\r\n');
+    socket.destroy();
+    return;
+  }
   if (url.pathname !== '/ws') {
     socket.write('HTTP/1.1 404 Not Found\r\n\r\n');
     socket.destroy();
@@ -177,6 +184,7 @@ wss.on('connection', (ws, req, id, since) => {
     } catch {
       return;
     }
+    if (!payload || typeof payload !== 'object') return;
     // Presence (presence.js): real interaction pings from a focused tab, and
     // the manual away switch. Both feed overnight chaining's away-or-here rule.
     if (payload.type === 'presence') registry.markPresence();
@@ -212,7 +220,13 @@ wss.on('connection', (ws, req, id, since) => {
       try {
         registry.delegateTask(id, payload.targetName, payload.text);
       } catch (err) {
-        ws.send(JSON.stringify({ type: 'cockpit:delegate-error', targetName: payload.targetName, error: String(err.message || err) }));
+        if (ws.readyState === ws.OPEN) {
+          try {
+            ws.send(JSON.stringify({ type: 'cockpit:delegate-error', targetName: payload.targetName, error: String(err.message || err) }));
+          } catch {
+            // socket closed or broken mid-send
+          }
+        }
       }
     }
   });
