@@ -150,6 +150,7 @@ async function main() {
 
   mkdirSync(path.dirname(configFile), { recursive: true });
   writeFileSync(configFile, JSON.stringify({
+    allowUnattendedWorkers: true,
     projects: { [repo]: { limits: { attemptsPerPhase: 2, taskReviewRounds: 1 }, ...(modelOverride ? { models: modelOverride } : {}) } },
   }));
   console.log('model override:', JSON.stringify(modelOverride));

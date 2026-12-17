@@ -67,7 +67,7 @@ async function harness({ handlers = handlersWith(), onMessage = null, limits = n
   const root = await fs.mkdtemp(path.join(shared.root, 'h-'));
   const configFile = path.join(root, 'config.json');
   const fileDefaults = { ...defaults, ...(limits ? { limits } : {}) };
-  await fs.writeFile(configFile, JSON.stringify({ ...(Object.keys(fileDefaults).length > 0 ? { defaults: fileDefaults } : {}), ...(projects ? { projects } : {}) }));
+  await fs.writeFile(configFile, JSON.stringify({ allowUnattendedWorkers: true, ...(Object.keys(fileDefaults).length > 0 ? { defaults: fileDefaults } : {}), ...(projects ? { projects } : {}) }));
   const jobsRoot = path.join(root, 'jobs');
   const worktreesRoot = path.join(shared.root, 'worktrees');
   const clock = { t: T0 };
@@ -1063,7 +1063,7 @@ test('router: the budget check runs before a router call', { timeout: TEST_TIMEO
     const h = await harness({ router, budgetCheck, handlers: handlersWith({ 'spec:author': firstThen(INVALID) }) });
     const job = await createJob(h);
     const got = await h.drive(job.jobId);
-    assert.deepEqual([got.state, got.reason, got.detail], ['needs-you', 'question', { kind: 'budget', text: 'job budget spent' }]);
+    assert.deepEqual([got.state, got.reason, got.detail], ['needs-you', 'stuck', { phase: 'spec', task: null, why: 'budget', text: 'job budget spent' }]);
     assert.deepEqual(checked, ['launch', 'route']);
     assert.equal(router.requests.length, 0);
     assert.equal(routerEvents(h, job.jobId).length, 0);
@@ -1195,7 +1195,7 @@ test('restart after an answer launches the asking scope', { timeout: TEST_TIMEOU
   } finally { registry._reset(); }
 });
 
-test('answerQuestion refuses wrong states, budget questions, repeats and bad text', { timeout: TEST_TIMEOUT_MS }, async () => {
+test('answerQuestion refuses wrong states, budget stops, repeats and bad text', { timeout: TEST_TIMEOUT_MS }, async () => {
   try {
     const h = await harness({ handlers: handlersWith({ ...brainstormWith(escalate('Q2')), 'spec:author': () => HOLD }) });
     const job = await createDefaultJob(h);
@@ -1222,10 +1222,10 @@ test('answerQuestion refuses wrong states, budget questions, repeats and bad tex
     const b = await harness({ handlers: handlersWith(NO_BRAINSTORM), budgetCheck: () => ({ allow: false, reason: 'job budget spent' }) });
     const budgetJob = await createDefaultJob(b);
     const refused = await b.drive(budgetJob.jobId);
-    assert.deepEqual([refused.state, refused.reason, refused.detail], ['needs-you', 'question', { kind: 'budget', text: 'job budget spent' }]);
+    assert.deepEqual([refused.state, refused.reason, refused.detail.why, refused.detail.text], ['needs-you', 'stuck', 'budget', 'job budget spent']);
     const budgetLines = b.events(budgetJob.jobId).length;
     await rejectsWith(b.sa.answerQuestion(budgetJob.jobId, 'raise it'), 'ERR_INVALID_STATE');
-    assert.equal(b.events(budgetJob.jobId).length, budgetLines, 'a budget question');
+    assert.equal(b.events(budgetJob.jobId).length, budgetLines, 'a budget stop');
     await b.sa.stop();
   } finally { registry._reset(); }
 });

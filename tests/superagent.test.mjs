@@ -32,7 +32,7 @@ async function harness({ configJson = {}, ...over } = {}) {
   const repo = path.join(root, 'repo');
   const baseSha = await initRepo(repo);
   const configFile = path.join(root, 'config.json');
-  await fs.writeFile(configFile, JSON.stringify(typeof configJson === 'function' ? configJson(repo) : configJson));
+  await fs.writeFile(configFile, JSON.stringify({ allowUnattendedWorkers: true, ...(typeof configJson === 'function' ? configJson(repo) : configJson) }));
   const jobsRoot = path.join(root, 'jobs');
   const worktreesRoot = path.join(root, 'worktrees');
   const globalWorkflows = path.join(root, 'workflows');
@@ -532,15 +532,15 @@ test('reconcile: started with a valid result is processed, not re-run', async ()
   } finally { registry._reset(); }
 });
 
-test('budget denial before launch asks the user and starts nothing', async () => {
+test('budget denial before launch makes the job stuck on the budget and starts nothing', async () => {
   try {
     const h = await harness({ budgetCheck: () => ({ allow: false, reason: 'job budget of $5 reached' }) });
     const job = await create(h);
     await h.sa.tick();
     const last = h.events(job.jobId).at(-1);
     assert.equal(last.type, 'needs-you');
-    assert.equal(last.reason, 'question');
-    assert.deepEqual(last.detail, { kind: 'budget', text: 'job budget of $5 reached' });
+    assert.equal(last.reason, 'stuck');
+    assert.deepEqual(last.detail, { phase: 'spec', task: null, why: 'budget', text: 'job budget of $5 reached' });
     assert.equal(h.started(job.jobId).length, 0);
     assert.equal(registry.list().length, 0);
     assert.equal(h.sa.getJob(job.jobId).state, 'needs-you');
@@ -1806,7 +1806,7 @@ async function tickUntil(h, jobId, done, { max = 10 } = {}) {
   return h.store.get(jobId);
 }
 
-test('accept with merge hands a conflict to a merge worker; its resolution is merged, the job accepted and pushed', async () => {
+test('accept with merge hands a conflict to a merge worker; its resolution comes back for review and is merged only on a second accept', async () => {
   try {
     const { h, job, origins, parent, before } = await conflictingTwoRepoJob();
     const worker = scriptedWorker({ factory: h.factory, handlers: { merge: resolvingMerger } });
@@ -1816,23 +1816,79 @@ test('accept with merge hands a conflict to a merge worker; its resolution is me
     assert.deepEqual(origins.map((o) => gitIn(o, 'rev-parse', `refs/heads/${parent}`)), before, 'nothing merged yet');
     assert.equal(jobDetail(requested).merging.branch, 'feature/x');
 
-    const done = await tickUntil(h, job.jobId, (j) => j.state === 'done' && j.merge?.repos.every((r) => r.pushed !== null), { max: 300 });
-    assert.equal(done.state, 'done');
+    const review = await tickUntil(h, job.jobId, (j) => j.state === 'needs-you', { max: 300 });
+    assert.deepEqual([review.state, review.reason], ['needs-you', 'ready-to-try']);
     const [card] = worker.cards();
     assert.equal(card.purpose, 'merge');
     assert.deepEqual(card.merge.map((m) => [m.repo, m.parent, m.branch, m.conflicts]), [['lib', parent, 'feature/x', ['work-lib.txt']]]);
     assert.equal(h.factory.calls.at(-1).cwd, card.merge[0].folder);
     assert.equal(h.factory.calls.at(-1).model, 'claude-sonnet-5-5');
-    const attempt = done.attempts.find((a) => a.purpose === 'merge');
+    const attempt = review.attempts.find((a) => a.purpose === 'merge');
     assert.deepEqual([attempt.role, attempt.outcome, attempt.merged.map((m) => m.repo)], ['merger', 'done', ['lib']]);
+    const { resolution } = review.detail;
+    assert.deepEqual([resolution.branch, resolution.summary, resolution.repos.map((r) => [r.repo, r.commit, r.files])], ['feature/x', 'kept both sides', [['lib', attempt.merged[0].commit, ['work-lib.txt']]]]);
+    assert.deepEqual(jobDetail(review).needsYou.detail.resolution, resolution);
+    assert.deepEqual(origins.map((o) => gitIn(o, 'rev-parse', `refs/heads/${parent}`)), before, 'nothing merged before the review');
+    assert.ok(existsSync(card.merge[0].folder), 'the resolution folder is kept for the review');
 
+    const shown = await h.sa.resolutionFor(job.jobId);
+    assert.deepEqual(shown.repos.map((r) => [r.repo, r.commit, r.error, r.truncated]), [['lib', resolution.repos[0].commit, null, false]]);
+    assert.match(shown.repos[0].diff, /work-lib\.txt/);
+    assert.match(shown.repos[0].diff, /^\+both$/m);
+    await assert.rejects(h.sa.resolutionFor('missing-job'), { code: 'ERR_UNKNOWN_JOB' });
+
+    const accepted = await h.sa.accept(job.jobId, { needsYouSeq: review.needsYouSeq, merge: true });
+    assert.equal(accepted.state, 'done');
+    assert.equal(worker.cards().length, 1, 'no second merge agent');
+    await assert.rejects(h.sa.resolutionFor(job.jobId), { code: 'ERR_INVALID_STATE' });
     assert.equal(gitIn(origins[0], 'log', '-1', '--format=%s', parent), 'work in primary');
     assert.equal(gitIn(origins[1], 'show', `${parent}:work-lib.txt`), 'both');
     assert.deepEqual(gitIn(origins[1], 'rev-list', '--parents', '-n', '1', parent).split(' ').slice(1), [before[1], gitIn(origins[1], 'rev-parse', 'refs/heads/feature/x')]);
-    assert.deepEqual(done.merge.repos.map((r) => r.how), ['fast-forward', 'fast-forward']);
-    assert.deepEqual(done.merge.repos.map((r) => [r.pushed, r.error]), [[false, `${parent} has no upstream branch, so it was not pushed; push it by hand`], [false, `${parent} has no upstream branch, so it was not pushed; push it by hand`]]);
+    assert.deepEqual(accepted.merge.repos.map((r) => r.how), ['fast-forward', 'fast-forward']);
+    assert.deepEqual(accepted.merge.repos.map((r) => [r.pushed, r.error]), [[false, `${parent} has no upstream branch, so it was not pushed; push it by hand`], [false, `${parent} has no upstream branch, so it was not pushed; push it by hand`]]);
     await assert.rejects(fs.stat(path.join(h.worktreesRoot, `${job.slug}-resolve`)), { code: 'ENOENT' });
     assert.ok(!gitIn(origins[1], 'worktree', 'list').includes('-resolve'));
+    await h.sa.stop();
+  } finally { registry._reset(); }
+});
+
+test('a resolution made stale by a commit on the job branch is not merged; a fresh merge agent resolves the new tip', async () => {
+  try {
+    const { h, job, origins, parent, before } = await conflictingTwoRepoJob();
+    const worker = scriptedWorker({ factory: h.factory, handlers: { merge: resolvingMerger } });
+    await h.sa.accept(job.jobId, { needsYouSeq: job.needsYouSeq, merge: true });
+    const review = await tickUntil(h, job.jobId, (j) => j.state === 'needs-you', { max: 300 });
+    assert.ok(review.detail.resolution);
+
+    const libTree = review.repos.find((r) => r.id === 'lib').worktree;
+    await fs.writeFile(path.join(libTree, 'fix.txt'), 'fix\n');
+    gitIn(libTree, 'add', 'fix.txt');
+    gitIn(libTree, 'commit', '-q', '-m', 'fix while trying');
+
+    const again = await h.sa.accept(job.jobId, { needsYouSeq: review.needsYouSeq, merge: true });
+    assert.deepEqual([again.state, again.mergeRequest.branch], ['running', job.branch], 'a fresh merge agent is requested');
+    assert.deepEqual(origins.map((o) => gitIn(o, 'rev-parse', `refs/heads/${parent}`)), before, 'the stale resolution was not merged');
+
+    const second = await tickUntil(h, job.jobId, (j) => j.state === 'needs-you', { max: 300 });
+    assert.equal(worker.cards().length, 2);
+    const accepted = await h.sa.accept(job.jobId, { needsYouSeq: second.needsYouSeq, merge: true });
+    assert.equal(accepted.state, 'done');
+    assert.equal(gitIn(origins[1], 'show', `${parent}:fix.txt`), 'fix');
+    await h.sa.stop();
+  } finally { registry._reset(); }
+});
+
+test('a resolution under review is thrown away by accept without merging', async () => {
+  try {
+    const { h, job, origins, parent, before } = await conflictingTwoRepoJob();
+    scriptedWorker({ factory: h.factory, handlers: { merge: resolvingMerger } });
+    await h.sa.accept(job.jobId, { needsYouSeq: job.needsYouSeq, merge: true });
+    const review = await tickUntil(h, job.jobId, (j) => j.state === 'needs-you', { max: 300 });
+    assert.ok(review.detail.resolution);
+    const accepted = await h.sa.accept(job.jobId, { needsYouSeq: review.needsYouSeq, merge: false });
+    assert.deepEqual([accepted.state, accepted.merge], ['done', null]);
+    assert.deepEqual(origins.map((o) => gitIn(o, 'rev-parse', `refs/heads/${parent}`)), before);
+    await assert.rejects(fs.stat(path.join(h.worktreesRoot, `${job.slug}-resolve`)), { code: 'ENOENT' });
     await h.sa.stop();
   } finally { registry._reset(); }
 });
@@ -2304,7 +2360,7 @@ test('createJob records userFolders in order, skipping invalid entries', async (
   const h = await harness({ configJson: () => ({}) });
   const u1 = path.join(h.root, 'u1');
   const u2 = path.join(h.root, 'u2');
-  await fs.writeFile(h.configFile, JSON.stringify({ userFolders: [u1, 'relative', u2] }));
+  await fs.writeFile(h.configFile, JSON.stringify({ allowUnattendedWorkers: true, userFolders: [u1, 'relative', u2] }));
   const h2 = await h.restart();
   const job = await create(h2);
   const created = h2.events(job.jobId).find((e) => e.type === 'job-created');
@@ -2696,6 +2752,101 @@ test('setCommitTests off refuses a branch with a test commit, and a repo it cann
     gitIn(other.repos[0].worktree, 'checkout', '-q', '--detach');
     gitIn(other.repos[0].worktree, 'branch', '-D', other.branch);
     await assert.rejects(h.sa.setCommitTests(other.jobId, false), { code: 'ERR_BRANCH_CHECK_FAILED' });
+    await h.sa.stop();
+  } finally { registry._reset(); }
+});
+
+test('the first job needs the one-time unattended opt-in; given once it is saved and not asked again', async () => {
+  try {
+    const h = await harness({ configJson: { allowUnattendedWorkers: false } });
+    const plain = await plainFolder(h);
+    await assert.rejects(create(h, { primaryRepo: plain }), (err) => err.code === 'ERR_UNATTENDED_NOT_ALLOWED' && /the "auto" permission mode/.test(err.message) && /acknowledgeUnattended: true/.test(err.message));
+    assert.equal(existsSync(path.join(plain, '.git')), false, 'refused before any repo preparation');
+    await noJobDirs(h.jobsRoot);
+    assert.equal(h.config.unattendedAllowed(), false);
+
+    const job = await create(h, { acknowledgeUnattended: true });
+    assert.equal(job.state, 'running');
+    assert.equal(h.config.unattendedAllowed(), true);
+    assert.equal(JSON.parse(readFileSync(h.configFile, 'utf8')).allowUnattendedWorkers, true);
+    const again = await create(h, { title: 'Add more', idea: 'Add more.txt' });
+    assert.equal(again.state, 'running');
+    await h.sa.stop();
+  } finally { registry._reset(); }
+});
+
+test('a job at its spend cap goes stuck on the budget instead of launching; Retry after raising the cap launches', async () => {
+  try {
+    const h = await harness({ configJson: { defaults: { budget: { perJobUsd: 0 } } } });
+    const job = await create(h);
+    await h.sa.tick();
+    const stuck = h.sa.getJob(job.jobId);
+    assert.deepEqual([stuck.state, stuck.reason, stuck.detail.why, stuck.detail.phase], ['needs-you', 'stuck', 'budget', 'spec']);
+    assert.match(stuck.detail.text, /the job has spent \$0\.00 of its \$0\.00 cap \(budget\.perJobUsd/);
+    assert.equal(h.factory.calls.length, 0);
+    assert.equal(jobDetail(stuck).needsYou.retryable, true);
+
+    await fs.writeFile(h.configFile, JSON.stringify({ allowUnattendedWorkers: true, defaults: { budget: { perJobUsd: null } } }));
+    await h.sa.retryJob(job.jobId, { needsYouSeq: stuck.needsYouSeq });
+    await h.sa.tick();
+    assert.equal(h.factory.calls.length, 1, 'the raised cap applies from the Retry, without a restart');
+    await h.sa.stop();
+  } finally { registry._reset(); }
+});
+
+test('a hand-edited spend cap that is not a number makes the job stuck with its own reason instead of hanging', async () => {
+  try {
+    const h = await harness({ configJson: { defaults: { budget: { perJobUsd: 0 } } } });
+    const job = await create(h);
+    await h.sa.tick();
+    const capped = h.sa.getJob(job.jobId);
+    assert.equal(capped.detail.why, 'budget');
+
+    await fs.writeFile(h.configFile, JSON.stringify({ allowUnattendedWorkers: true, defaults: { budget: { perJobUsd: '20' } } }));
+    await h.sa.retryJob(job.jobId, { needsYouSeq: capped.needsYouSeq });
+    await h.sa.tick();
+    const stuck = h.sa.getJob(job.jobId);
+    assert.deepEqual([stuck.state, stuck.reason, stuck.detail.why], ['needs-you', 'stuck', 'budget']);
+    assert.ok(stuck.needsYouSeq > capped.needsYouSeq);
+    assert.match(stuck.detail.text, /budget\.perJobUsd in the superagent config\.json is "20", not a non-negative number or null/);
+    assert.equal(h.factory.calls.length, 0);
+
+    await fs.writeFile(h.configFile, JSON.stringify({ allowUnattendedWorkers: true, defaults: { budget: { perJobUsd: 20 } } }));
+    await h.sa.retryJob(job.jobId, { needsYouSeq: stuck.needsYouSeq });
+    await h.sa.tick();
+    assert.equal(h.factory.calls.length, 1);
+    await h.sa.stop();
+  } finally { registry._reset(); }
+});
+
+test('a live attempt is stopped once the job passes its spend cap, and the job goes stuck on the budget', async () => {
+  try {
+    const h = await harness();
+    const job = await create(h);
+    await h.sa.tick();
+    assert.equal(registry.list().length, 1);
+    await fs.writeFile(h.configFile, JSON.stringify({ allowUnattendedWorkers: true, defaults: { budget: { perJobUsd: 0 } } }));
+    await h.config.load();
+    await h.sa.tick();
+    const stuck = h.sa.getJob(job.jobId);
+    assert.deepEqual([stuck.state, stuck.reason, stuck.detail.why, stuck.detail.phase], ['needs-you', 'stuck', 'budget', 'spec']);
+    assert.equal(stuck.attempts.at(-1).outcome, 'stopped');
+    assert.equal(registry.list().length, 0);
+    await h.sa.stop();
+  } finally { registry._reset(); }
+});
+
+test('a hidden Claude default account blocks every launch with a stuck job', async () => {
+  try {
+    const seen = [];
+    const h = await harness({ isHiddenTarget: (target) => { seen.push(target); return true; } });
+    const job = await create(h);
+    await h.sa.tick();
+    const stuck = h.sa.getJob(job.jobId);
+    assert.deepEqual([stuck.state, stuck.reason, stuck.detail.why], ['needs-you', 'stuck', 'account-hidden']);
+    assert.match(stuck.detail.text, /hidden in Settings > Server > Accounts/);
+    assert.deepEqual(seen[0], { provider: 'claude', subscription: 'default' });
+    assert.equal(h.factory.calls.length, 0);
     await h.sa.stop();
   } finally { registry._reset(); }
 });

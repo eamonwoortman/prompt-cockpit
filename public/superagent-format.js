@@ -95,6 +95,20 @@ export function readyInputLabel(key) {
   return `${READY_LABEL[m[3]] ?? m[3]} (feedback ${m[1]})`;
 }
 
+// What a needs-you entry's inline artifacts show, for its rebuild key: each
+// entry pending, loaded or failed with its code. A retry that fails the same
+// way leaves the key alone, so the box (and any draft in it) is not rebuilt.
+export function artifactsShownKey(cache, entryKey) {
+  const prefix = `${entryKey}|`;
+  const parts = [];
+  for (const [cacheKey, value] of cache) {
+    if (!cacheKey.startsWith(prefix)) continue;
+    const shown = value == null ? 'pending' : value.error != null ? `error:${value.code ?? value.error}` : 'ok';
+    parts.push(`${cacheKey.slice(prefix.length)}=${shown}`);
+  }
+  return parts.sort().join(',');
+}
+
 export function workflowLabel(workflow) {
   const icon = WORKFLOW_ICON[String(workflow?.id ?? '').toLowerCase()] ?? '\u{1F9E9}';
   return `${icon} ${workflow?.name ?? workflow?.id ?? 'Workflow'}`;

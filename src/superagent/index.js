@@ -56,7 +56,7 @@ import { currentRound, feedbackEligibility, feedbackShape, roundOf, roundOutputP
 import { MODES, stageAt, workflowModes } from './modes.js';
 import { checkGate, checkInPlace, folderChangedEvent, normaliseTop, provisionInPlace, readPendingChanges, refuseJobBranch } from './inplace.js';
 import { historyEntries, recentFolders } from './history.js';
-import { MERGE_STUCK_WHYS, PUSH_TIMEOUT_MS, manualMergeSteps, mergeOffer, mergeRepo, prepareResolve, pushParent, removeJobBranch, removeResolve, resolveDir, undoMerge } from './merge.js';
+import { MERGE_STUCK_WHYS, PUSH_TIMEOUT_MS, manualMergeSteps, mergeOffer, mergeRepo, prepareResolve, pushParent, removeJobBranch, removeResolve, resolveDir, showResolution, undoMerge } from './merge.js';
 import { findTemplateFile, isTemplateId, loadTemplates, refuseLinks, serializeTemplate, templateIdFromName, validateTemplate } from './job-templates.js';
 import { writeTextAtomic } from '../json-store.js';
 import { hasTemplate } from './prompts.js';
@@ -208,7 +208,10 @@ export function createSuperagent({
   idImpl = randomUUID,
   setIntervalImpl = setInterval,
   clearIntervalImpl = clearInterval,
-  budgetCheck = () => ({ allow: true }),
+  budgetCheck = null,
+  // Settings > Server > Accounts (hidden-accounts.js isHiddenTarget). Workers
+  // always run on Claude's default account.
+  isHiddenTarget = () => false,
   stopTickDeadlineMs = 2_000,
   logImpl = console.error,
   companionPathsImpl = undefined,
@@ -396,20 +399,76 @@ export function createSuperagent({
     }
   }
 
+  // What the job has spent: every attempt's transcript spend (accounting,
+  // which also scans attempts still live or not yet accounted) plus its
+  // router calls. Unpriced models count as $0.
+  async function jobSpendUsd(job) {
+    let usd = 0;
+    for (const { usage } of (await accounting.usageForJob(job)).values()) {
+      if (typeof usage?.knownCostUsd === 'number') usd += usage.knownCostUsd;
+    }
+    for (const d of job.routerDecisions ?? []) {
+      if (typeof d.usage?.costUsd === 'number') usd += d.usage.costUsd;
+    }
+    return usd;
+  }
+
+  // The per-job spend ceiling, config budget.perJobUsd (null: no cap), read
+  // per check so a Retry after raising it in config.json goes on. load() does
+  // not validate, so a hand-edited cap that is not a non-negative number
+  // refuses with its own reason rather than throwing on every heartbeat.
+  async function spendCheck({ job }) {
+    const cap = config.resolve(primaryRepo(job).origin).budget?.perJobUsd ?? null;
+    if (cap == null) return { allow: true };
+    if (typeof cap !== 'number' || !Number.isFinite(cap) || cap < 0) {
+      return { allow: false, reason: `budget.perJobUsd in the superagent config.json is ${JSON.stringify(cap)}, not a non-negative number or null; fix it, then Retry` };
+    }
+    const spent = await jobSpendUsd(job);
+    if (spent < cap) return { allow: true };
+    return { allow: false, reason: `the job has spent $${spent.toFixed(2)} of its $${cap.toFixed(2)} cap (budget.perJobUsd in the superagent config.json); raise or clear the cap, then Retry` };
+  }
+
+  const checkBudget = budgetCheck ?? spendCheck;
+
+  async function appendBudgetStuck(jobId, job, action, text) {
+    await store.append(jobId, { type: 'needs-you', reason: 'stuck', detail: { phase: action?.phase ?? job.phaseId ?? null, task: action?.task ?? null, why: 'budget', text } });
+  }
+
+  // A live attempt past the cap is stopped (outcome stopped, which no cap or
+  // retry counts) and the job goes stuck on the budget. True when it did.
+  async function stopOverBudget(jobId, job) {
+    if (!runner.isLive(jobId)) return false;
+    let verdict;
+    try {
+      verdict = await spendCheck({ job });
+    } catch (err) {
+      log(`budget check for job ${jobId} failed`, err);
+      return false;
+    }
+    if (verdict?.allow !== false || stepStale(jobId)) return false;
+    const live = job.attempts.findLast((a) => !a.outcome) ?? null;
+    await runner.stopAttempt(jobId);
+    await appendBudgetStuck(jobId, store.get(jobId) ?? job, live, verdict.reason ?? 'the budget check stopped the attempt');
+    return true;
+  }
+
   async function launchStep(jobId, job, action) {
     if (action.liveChat && action.recovery && action.previousAttemptId) action.previousTranscript = await previousTranscript(jobId, action.previousAttemptId);
     if (hasInPlace(job) && !(await passGate(jobId, job))) return;
+    if (isHiddenTarget({ provider: 'claude', subscription: 'default' })) {
+      await store.append(jobId, { type: 'needs-you', reason: 'stuck', detail: { phase: action.phase ?? null, task: action.task ?? null, why: 'account-hidden', text: 'Superagent workers run on Claude\'s default account, which is hidden in Settings > Server > Accounts; show it again, then Retry' } });
+      return;
+    }
     let verdict;
     try {
-      verdict = await budgetCheck({ job, action });
+      verdict = await checkBudget({ job, action });
     } catch (err) {
       log(`budget check for job ${jobId} failed, not launching`, err);
       return;
     }
     if (stepStale(jobId)) return;
     if (!verdict?.allow) {
-      const text = verdict?.reason ?? 'budget check refused the launch';
-      await store.append(jobId, { type: 'needs-you', reason: 'question', detail: { kind: 'budget', text } });
+      await appendBudgetStuck(jobId, job, action, verdict?.reason ?? 'budget check refused the launch');
       return;
     }
     if (action.purpose === 'merge' && !(await prepareMerge(jobId, store.get(jobId), action))) return;
@@ -474,14 +533,9 @@ export function createSuperagent({
     return true;
   }
 
-  async function finishMergeStep(jobId, job, action) {
-    const attempt = job.attempts.find((a) => a.attemptId === action.attemptId);
-    await finishMerge(jobId, job, Object.fromEntries((attempt?.merged ?? []).map((m) => [m.repo, m.commit])));
-  }
-
-  // Merges every repo (a resolved one from its resolution commit) and accepts
-  // the job, as accept does; the push and cleanup run after this tick. A
-  // refusal (the parent moved and conflicts again, uncommitted changes in the
+  // Every conflict went away when the folders were prepared (the parent
+  // moved): merges every repo and accepts the job, as accept does; the push
+  // and cleanup run after this tick. A refusal (uncommitted changes in the
   // way) goes stuck (merge-failed) with everything undone.
   async function finishMerge(jobId, job, sources) {
     const branch = job.mergeRequest.branch;
@@ -647,15 +701,14 @@ export function createSuperagent({
     try {
       let verdict;
       try {
-        verdict = await budgetCheck({ job, action });
+        verdict = await checkBudget({ job, action });
       } catch (err) {
         log(`budget check for job ${jobId} failed, not routing`, err);
         return;
       }
       if (routeStale(jobId, controller, action)) return;
       if (!verdict?.allow) {
-        const text = verdict?.reason ?? 'budget check refused the router call';
-        await store.append(jobId, { type: 'needs-you', reason: 'question', detail: { kind: 'budget', text } });
+        await appendBudgetStuck(jobId, job, action, verdict?.reason ?? 'budget check refused the router call');
         return;
       }
       const dir = action.previousDir ?? null;
@@ -723,14 +776,13 @@ export function createSuperagent({
         if (job?.state !== 'running') return;
       }
       if (stopping || stopRequested.has(jobId)) return;
+      if (await stopOverBudget(jobId, job)) return;
       const action = nextAction(job, { now: now(), liveSessions: runner.liveCount(), maxConcurrentSessions, routing: router !== null });
       if (action.type === 'needs-you' && MERGE_STUCK_WHYS.has(action.detail?.why)) {
         await cleanResolve(job);
         await store.append(jobId, { type: 'needs-you', reason: action.reason, detail: await mergeStuckDetail(job, action.detail) });
       } else if (action.type === 'needs-you') {
         await store.append(jobId, { type: 'needs-you', reason: action.reason, detail: needsYouDetail(action) });
-      } else if (action.type === 'finish-merge') {
-        await finishMergeStep(jobId, job, action);
       } else if (action.type === 'launch') {
         await launchStep(jobId, job, action);
       } else if (action.type === 'load-tasks') {
@@ -1284,7 +1336,7 @@ export function createSuperagent({
     return wanted;
   }
 
-  async function createJob({ title, idea, primaryRepo: primaryPath, additionalRepos = [], mode = 'automatic', fixture = null, workflow = null, inPlace = [], commitTests, attachments = [] }) {
+  async function createJob({ title, idea, primaryRepo: primaryPath, additionalRepos = [], mode = 'automatic', fixture = null, workflow = null, inPlace = [], commitTests, attachments = [], acknowledgeUnattended = false }) {
     const records = planAttachments(attachments);
     const origin = path.resolve(primaryPath);
     const resolved = config.resolve(origin);
@@ -1292,6 +1344,14 @@ export function createSuperagent({
     const { pipeline, models, recorded } = await resolvePipeline(resolved, { fixture, workflow }, origin, folder);
     if (!MODES.includes(mode)) throw fail('ERR_INVALID_REQUEST', 'superagent: mode must be automatic, semi-automatic or guided');
     if (!workflowModes(pipeline).includes(mode)) throw fail('ERR_MODE_UNSUPPORTED', `superagent: workflow ${JSON.stringify(workflow ?? fixture)} cannot run ${mode}`);
+    // Workers run unattended in a permission mode that asks nothing for
+    // ordinary tool calls, so the first job needs the user's one-time opt-in.
+    if (!config.unattendedAllowed()) {
+      if (acknowledgeUnattended !== true) {
+        throw fail('ERR_UNATTENDED_NOT_ALLOWED', `superagent: workers run unattended in the "${resolved.workerPermissionMode}" permission mode, where Bash, file edits and other tool calls are not asked about; the job's worktree isolates git state, not the machine. Confirm once with acknowledgeUnattended: true`);
+      }
+      await config.allowUnattended();
+    }
     const jobId = idImpl();
     const folders = repoIds(origin, [...resolved.additionalRepos, ...additionalRepos].map((p) => path.resolve(p)));
     const inPlaceSet = inPlaceOrigins(inPlace, folders);
@@ -1464,13 +1524,23 @@ export function createSuperagent({
     for (const m of job.merge.repos) {
       const repo = job.repos.find((r) => r.id === m.repo);
       const cwd = repo.toplevel ?? repo.origin;
-      const push = await pushParent({ git, cwd, parent: m.parent, timeoutMs: pushTimeoutMs });
+      const push = await pushParent({ git, cwd, parent: m.parent, before: m.before ?? null, timeoutMs: pushTimeoutMs });
       const clean = push.pushed ? await removeJobBranch({ git, repo, branch, parent: m.parent, keepWorktree }) : { worktreeRemoved: false, branchDeleted: false, notes: [] };
       if (!push.pushed) log(`job ${job.jobId}: ${push.error}`);
       for (const note of clean.notes) log(`job ${job.jobId}: ${note}`);
       results.push({ repo: m.repo, ...push, ...clean });
     }
     return appendConfirmed(job.jobId, { type: 'job-pushed', repos: results }, (j) => j.merge?.repos.every((r) => r.pushed !== null));
+  }
+
+  async function resolutionStale(job, branch, resolution) {
+    for (const r of resolution.repos ?? []) {
+      const repo = job.repos.find((x) => x.id === r.repo);
+      if (!repo?.worktree) return true;
+      const contains = await git(['merge-base', '--is-ancestor', `refs/heads/${branch}`, r.commit], { cwd: repo.worktree });
+      if (contains.code !== 0) return true;
+    }
+    return false;
   }
 
   // `branch`, when given and different, is the name the job's branch takes
@@ -1494,15 +1564,28 @@ export function createSuperagent({
         await renameBranch(job, from, to);
         await appendConfirmed(jobId, { type: 'branch-renamed', from, to }, (j) => j.finalBranch === to);
       }
-      if (job.mergeRequest) await cleanResolve(job);
+      // A merge agent's resolution the user has now reviewed: its commits are
+      // what gets merged. Its folders hold them until the merge is done, and
+      // stay when the merge is refused so a second accept can use them.
+      // A job branch that moved on since (a fix committed while trying it)
+      // makes the resolution stale: it is dropped and the branch merged as on
+      // a first accept, which asks for a fresh merge agent on a conflict.
+      let resolution = job.reason === 'ready-to-try' ? job.detail?.resolution ?? null : null;
+      if (merge === true && resolution && (await resolutionStale(job, to, resolution))) {
+        log(`job ${jobId}: the job branch moved on since the merge agent's resolution; merging the branch again`);
+        resolution = null;
+      }
+      if (job.mergeRequest && !(merge === true && resolution)) await cleanResolve(job);
       let merged = null;
       if (merge === true) {
+        const sources = Object.fromEntries((resolution?.repos ?? []).map((r) => [r.repo, r.commit]));
         try {
-          merged = await mergeAll(store.get(jobId), to);
+          merged = await mergeAll(store.get(jobId), to, sources);
         } catch (err) {
           if (err.code !== 'ERR_MERGE_CONFLICT' || err.undoFailed) throw err;
           return requestMerge(store.get(jobId), to, err.message);
         }
+        if (resolution) await cleanResolve(job);
       }
       const accepted = await appendConfirmed(jobId, { type: 'job-accepted', ...(merged && { merged }) }, (j) => j.state === 'done');
       try {
@@ -1538,6 +1621,7 @@ export function createSuperagent({
       }
       const eligible = feedbackEligibility(job);
       if (!eligible.ok) throw fail('ERR_FEEDBACK_UNSUPPORTED', `superagent: job ${jobId} cannot take feedback (${eligible.why})`, { why: eligible.why });
+      if (job.mergeRequest) await cleanResolve(job);
       const round = currentRound(job) + 1;
       const pendingChanges = {};
       for (const repo of job.repos) {
@@ -1738,6 +1822,8 @@ export function createSuperagent({
       if (note != null && typeof note !== 'string') throw fail('ERR_INVALID_ANSWER', 'superagent: a retry note must be text');
       const text = (note ?? '').trim();
       if (text.length > ANSWER_MAX_CHARS) throw fail('ERR_INVALID_ANSWER', `superagent: a retry note must be at most ${ANSWER_MAX_CHARS} characters`);
+      // A spend cap raised in config.json by hand applies from this Retry on.
+      if (job.detail?.why === 'budget') await config.load();
       // A resolved merge the parent has since conflicted with is resolved afresh.
       if (job.detail?.why === 'merge-failed' && job.detail.code === 'ERR_MERGE_CONFLICT' && job.mergeRequest) {
         return requestMerge(job, job.mergeRequest.branch, job.detail.error ?? null);
@@ -1924,6 +2010,22 @@ export function createSuperagent({
     return accounting.usageForJob(jobForRead(jobId));
   }
 
+  // The merge agent's resolution a ready-to-try job is waiting on, with each
+  // repo's diff (merge.js showResolution) for the user to review.
+  async function resolutionFor(jobId) {
+    const job = await requireJob(jobId);
+    const resolution = job.state === 'needs-you' && job.reason === 'ready-to-try' ? job.detail?.resolution ?? null : null;
+    if (!resolution) throw fail('ERR_INVALID_STATE', `superagent: job ${jobId} has no merge resolution to review`);
+    const repos = [];
+    for (const r of resolution.repos) {
+      const repo = job.repos.find((x) => x.id === r.repo);
+      const cwd = repo?.worktree ?? repo?.toplevel ?? repo?.origin;
+      const shown = cwd ? await showResolution({ git, cwd, commit: r.commit }) : { diff: null, truncated: false, error: `repo ${r.repo} is not in this job` };
+      repos.push({ repo: r.repo, commit: r.commit, files: r.files, ...shown });
+    }
+    return { branch: resolution.branch, summary: resolution.summary, repos };
+  }
+
   async function transcriptFor(jobId, attemptId) {
     const job = jobForRead(jobId);
     const attempt = job.attempts.find((a) => a.attemptId === attemptId);
@@ -1949,5 +2051,5 @@ export function createSuperagent({
     return listOrphanWorktrees({ git, repos, knownBranches });
   }
 
-  return { start, stop, dispose, ownsSession: runner.ownsSession, isLiveChat: runner.isLiveChat, liveOf: runner.liveOf, liveTurn, companionFor, companionForSession, decideLive, replyLive, tick, drain, createJob, listWorkflows, settings, setUserFolders, promptHistory, listJobTemplates, createJobTemplate, updateJobTemplate, deleteJobTemplate, accept, giveFeedback, answerQuestion, answerCheckpoint, handOver, retryJob, acceptRejectedResult, renameJob, setCommitTests, stopJob, listJobs, getJob, orphanWorktrees, usageForJob, transcriptFor, artifactStates, jobDir: store.jobDir };
+  return { start, stop, dispose, ownsSession: runner.ownsSession, isLiveChat: runner.isLiveChat, liveOf: runner.liveOf, liveTurn, companionFor, companionForSession, decideLive, replyLive, tick, drain, createJob, listWorkflows, settings, setUserFolders, promptHistory, listJobTemplates, createJobTemplate, updateJobTemplate, deleteJobTemplate, accept, giveFeedback, answerQuestion, answerCheckpoint, handOver, retryJob, acceptRejectedResult, renameJob, setCommitTests, stopJob, listJobs, getJob, orphanWorktrees, usageForJob, transcriptFor, resolutionFor, artifactStates, jobDir: store.jobDir };
 }

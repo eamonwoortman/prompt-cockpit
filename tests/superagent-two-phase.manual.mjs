@@ -96,6 +96,7 @@ async function main() {
 
   mkdirSync(path.dirname(configFile), { recursive: true });
   writeFileSync(configFile, JSON.stringify({
+    allowUnattendedWorkers: true,
     projects: { [repo]: { models: { 'spec-writer': { provider: 'claude', model: 'claude-sonnet-5-5', maxTurns: 15 } } } },
   }));
   const config = createSuperagentConfig({ filePath: configFile });

@@ -105,7 +105,7 @@ const availableProviders = {
 async function harness({
   nowMs = 1_000_000, providers = availableProviders, spawnImpl,
   providerProbeTimeoutMs, platform, spawnSyncImpl, killImpl,
-  setTimeoutImpl, clearTimeoutImpl, stopTickDeadlineMs, cooldowns,
+  setTimeoutImpl, clearTimeoutImpl, stopTickDeadlineMs, cooldowns, isHiddenTarget,
 } = {}) {
   const dir = await mkdtemp(path.join(tmpdir(), 'cockpit-autopilot-'));
   let clock = nowMs;
@@ -129,6 +129,7 @@ async function harness({
     ...(clearTimeoutImpl !== undefined ? { clearTimeoutImpl } : {}),
     ...(stopTickDeadlineMs !== undefined ? { stopTickDeadlineMs } : {}),
     ...(cooldowns !== undefined ? { cooldowns } : {}),
+    ...(isHiddenTarget !== undefined ? { isHiddenTarget } : {}),
   });
   return {
     dir, store, log, registry, tracker, supervisor,
@@ -153,8 +154,12 @@ async function pollUntil(predicate, { timeoutMs = 2000, message = 'condition was
   }
 }
 
+// Enabled and gate-confirmed: a new pilot starts off, and a gate needs
+// gateConfirmed (autopilot-store.js), neither of which these tests are about.
 function pilotInput(over = {}) {
   return {
+    enabled: true,
+    gateConfirmed: true,
     name: 'Nightly',
     cwd: '/repo',
     provider: 'claude',
@@ -409,6 +414,121 @@ test('the global daily spend cap is a precondition and counts every cost-bearing
     assert.equal(h.registry.created.length, 0);
     const skips = (await h.log.tail({})).filter((e) => e.event === 'skipped');
     assert.match(skips[0].reason, /spend cap/i);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('the daily spend cap also counts what runs still in flight have spent', async () => {
+  const h = await harness();
+  try {
+    await h.store.updateSettings({ dailyCostCapUsd: 1, maxConcurrentRuns: 2 });
+    await h.store.createPilot(pilotInput({ name: 'A' }));
+    await h.supervisor.tick();
+    assert.equal(h.registry.created.length, 1);
+    h.registry.get('s-1').usageAcc = { snapshot: () => ({ costUsd: 1.2, unpriced: [] }) };
+    await h.store.createPilot(pilotInput({ name: 'B' }));
+    await h.supervisor.tick();
+    assert.equal(h.registry.created.length, 1, 'B is not started while A has spent past the cap');
+    const skips = (await h.log.tail({})).filter((e) => e.event === 'skipped' && e.pilotName === 'B');
+    assert.match(skips[0].reason, /global daily spend cap reached \(\$1\.20 \/ \$1\.00\)/);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('the per-run spend cap closes a run in flight once its live cost reaches it, as timed-out', async () => {
+  const h = await harness();
+  try {
+    await h.store.updateSettings({ runCostCapUsd: 2 });
+    const p = await h.store.createPilot(pilotInput());
+    await h.supervisor.tick();
+    const row = h.registry.get('s-1');
+    row.usageAcc = { snapshot: () => ({ costUsd: 1.5, unpriced: [] }) };
+    await h.supervisor.tick();
+    assert.deepEqual(h.registry.closed, [], 'under the cap');
+    row.usageAcc = { snapshot: () => ({ costUsd: 2.5, unpriced: [] }) };
+    await h.supervisor.tick();
+    await h.supervisor.drain();
+    assert.deepEqual(h.registry.closed, ['s-1']);
+    const ended = (await h.log.tail({})).find((e) => e.event === 'timed-out');
+    assert.equal(ended.costUsd, 2.5);
+    assert.match(ended.reason, /run spend cap reached \(\$2\.50 \/ \$2\.00\)/);
+    assert.equal((await h.store.getPilot(p.id)).lastOutcome, 'timed-out');
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('a run that finished with its cost past the per-run cap is logged finished, not timed-out', async () => {
+  const h = await harness();
+  try {
+    await h.store.updateSettings({ runCostCapUsd: 1 });
+    const p = await h.store.createPilot(pilotInput());
+    await h.supervisor.tick();
+    const row = h.registry.get('s-1');
+    row.usageAcc = { snapshot: () => ({ costUsd: 1.04, unpriced: [] }) };
+    h.registry.advance('s-1', { seq: 3, result: true, state: 'idle' });
+    await h.supervisor.tick();
+    await h.supervisor.drain();
+    assert.deepEqual(h.registry.closed, ['s-1']);
+    const events = (await h.log.tail({})).map((e) => e.event);
+    assert.ok(events.includes('finished'));
+    assert.ok(!events.includes('timed-out'));
+    assert.equal((await h.store.getPilot(p.id)).lastOutcome, 'finished');
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('a close that fails at the per-run cap is retried on the next heartbeat', async () => {
+  const h = await harness();
+  try {
+    await h.store.updateSettings({ runCostCapUsd: 1 });
+    await h.store.createPilot(pilotInput());
+    await h.supervisor.tick();
+    h.registry.get('s-1').usageAcc = { snapshot: () => ({ costUsd: 1.5, unpriced: [] }) };
+    const realClose = h.registry.closeSession.bind(h.registry);
+    let failures = 1;
+    h.registry.closeSession = (id) => {
+      if (failures-- > 0) throw new Error('teardown failed');
+      return realClose(id);
+    };
+    await h.supervisor.tick();
+    assert.deepEqual(h.registry.closed, [], 'first close threw');
+    await h.supervisor.tick();
+    await h.supervisor.drain();
+    assert.deepEqual(h.registry.closed, ['s-1']);
+    const ended = (await h.log.tail({})).find((e) => e.event === 'timed-out');
+    assert.match(ended.reason, /run spend cap reached/);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('a null per-run spend cap never closes a run for its cost', async () => {
+  const h = await harness();
+  try {
+    await h.store.createPilot(pilotInput());
+    await h.supervisor.tick();
+    h.registry.get('s-1').usageAcc = { snapshot: () => ({ costUsd: 500, unpriced: [] }) };
+    await h.supervisor.tick();
+    assert.deepEqual(h.registry.closed, []);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('a pilot whose provider default account is hidden is skipped, not started', async () => {
+  const seen = [];
+  const h = await harness({ isHiddenTarget: (target) => { seen.push(target); return target.provider === 'claude'; } });
+  try {
+    await h.store.createPilot(pilotInput());
+    await h.supervisor.tick();
+    assert.equal(h.registry.created.length, 0);
+    assert.deepEqual(seen[0], { provider: 'claude', subscription: 'default' });
+    const skips = (await h.log.tail({})).filter((e) => e.event === 'skipped');
+    assert.match(skips[0].reason, /default account is hidden in Settings > Server > Accounts/);
   } finally {
     await h.cleanup();
   }

@@ -4,9 +4,33 @@ import { installDomStub } from './helpers/dom-stub.mjs';
 
 installDomStub();
 const { renderMarkdown } = await import('../public/markdown.js');
-const { linkChipLabel, linkChip, formatUsd, formatMoney, formatTokens, formatDuration, stageColorIndex, statusLabel, workflowLabel, feedbackRoundLabel, readyInputLabel } =
+const { linkChipLabel, linkChip, formatUsd, formatMoney, formatTokens, formatDuration, stageColorIndex, statusLabel, workflowLabel, feedbackRoundLabel, readyInputLabel, artifactsShownKey } =
   await import('../public/superagent-format.js');
 const { MODE_OPTIONS, pickAvailable, modeLabel } = await import('../public/superagent-mode-picker.js');
+
+test('artifactsShownKey changes when what an entry shows changes, not when a retry fails the same way', () => {
+  const entry = 'superagent:j1:7';
+  const cache = new Map([
+    [`${entry}|spec`, null],
+    [`${entry}|plan`, { text: '# Plan' }],
+    ['superagent:j1:6|spec', { error: 'gone', code: 'ERR_ARTIFACT_GONE' }],
+  ]);
+  const pending = artifactsShownKey(cache, entry);
+  assert.equal(pending, 'plan=ok,spec=pending', 'other entries are left out');
+
+  cache.set(`${entry}|spec`, { error: 'missing', code: 'ERR_ARTIFACT_MISSING', jobId: 'j1', key: 'spec' });
+  const failed = artifactsShownKey(cache, entry);
+  assert.notEqual(failed, pending);
+
+  cache.get(`${entry}|spec`).retrying = true;
+  assert.equal(artifactsShownKey(cache, entry), failed, 'a retry in flight keeps the key');
+  cache.set(`${entry}|spec`, { error: 'missing', code: 'ERR_ARTIFACT_MISSING', jobId: 'j1', key: 'spec' });
+  assert.equal(artifactsShownKey(cache, entry), failed, 'the same failure again keeps the key');
+
+  cache.set(`${entry}|spec`, { text: '# Spec' });
+  assert.equal(artifactsShownKey(cache, entry), 'plan=ok,spec=ok');
+  assert.equal(artifactsShownKey(new Map(), entry), '');
+});
 
 test('linkChipLabel takes the host and the last path segment', () => {
   assert.deepEqual(

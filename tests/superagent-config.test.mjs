@@ -75,11 +75,22 @@ test('contract validation rejects broken compositions', () => {
     ['permission mode default', (d) => { d.workerPermissionMode = 'default'; }, 'workerPermissionMode'],
     ['permission mode plan', (d) => { d.workerPermissionMode = 'plan'; }, 'workerPermissionMode'],
     ['router model off the allowlist', (d) => { d.models.router.model = 'claude-opus-5-5'; }, 'models.router.model'],
+    ['negative job spend cap', (d) => { d.budget.perJobUsd = -1; }, 'budget.perJobUsd'],
+    ['job spend cap as text', (d) => { d.budget.perJobUsd = '10'; }, 'budget.perJobUsd'],
+    ['budget not an object', (d) => { d.budget = null; }, 'budget'],
   ];
   for (const [name, mutate, expectedPath] of cases) {
     const d = defaultConfig();
     mutate(d);
     assert.ok(hasError(validateDefaults(d), expectedPath), `${name}: expected an error at ${expectedPath}`);
+  }
+});
+
+test('a job spend cap of a non-negative number or null validates', () => {
+  for (const perJobUsd of [null, 0, 12.5]) {
+    const d = defaultConfig();
+    d.budget.perJobUsd = perJobUsd;
+    assert.equal(hasError(validateDefaults(d), 'budget.perJobUsd'), false, String(perJobUsd));
   }
 });
 

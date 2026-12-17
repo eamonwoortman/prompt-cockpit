@@ -18,11 +18,11 @@ import { initHistoryPane } from '/history-pane.js';
 import { ARTIFACT_STATE, artifactErrorText, artifactFileName, artifactMimeType, createJobPane, modeBadge, renderArtifactBody, renderRouterLog } from '/superagent-job-pane.js';
 import { buildCompanionBlock, buildLiveTurnCard, replyDraftKey } from '/superagent-live-turn.js';
 import { createHandoff } from '/superagent-handoff.js';
-import { readyInputLabel, statusLabel, workflowLabel } from '/superagent-format.js';
+import { artifactsShownKey, readyInputLabel, statusLabel, workflowLabel } from '/superagent-format.js';
 import { initPaneResizers } from '/superagent-panes.js';
 import { browseStartPath, editFolders, settingsSummary, templateFormValues, templatePayload } from '/superagent-settings.js';
 import { createModePicker } from '/superagent-mode-picker.js';
-import { mergeStuckView } from '/superagent-merge-help.js';
+import { mergeResolutionView, mergeStuckView } from '/superagent-merge-help.js';
 import { ACCEPT_ATTRIBUTE, declaredKind, labelFor, refusalText, ATTACHMENT_MAX_BYTES, ATTACHMENT_MAX_COUNT } from '/attachment-rules.js';
 import { admitFiles, filesFromPaste, formatSize, insertLabel, removeLabel } from '/superagent-attachments.js';
 import { historyLabel, historyPreset, nextRecentIndex, opensRecentList, primaryBrowseStart, resolvePreset, templatePreset } from '/superagent-new-job.js';
@@ -216,6 +216,16 @@ export function initSuperagentView() {
   const extraFolders = [];
   const formError = el('div', 'sa-error');
   formError.hidden = true;
+  // The one-time opt-in to unattended workers, shown when the server refuses
+  // a create with ERR_UNATTENDED_NOT_ALLOWED; once given it is saved server-side.
+  const unattendedBox = el('div', 'sa-warning');
+  unattendedBox.hidden = true;
+  const unattendedText = el('div', null);
+  const unattendedLabel = el('label', 'sa-check');
+  const unattendedInput = el('input');
+  unattendedInput.type = 'checkbox';
+  unattendedLabel.append(unattendedInput, el('span', null, 'I understand: let Superagent workers run unattended. Asked once, then remembered.'));
+  unattendedBox.append(el('strong', null, 'Workers run unattended'), unattendedText, unattendedLabel);
   const createBtn = document.getElementById('superagentNewJobCreate');
   document.getElementById('superagentNewJobCancel').addEventListener('click', () => newJobModal.close());
   closeOnBackdropClick(newJobModal);
@@ -866,12 +876,18 @@ export function initSuperagentView() {
     workflowHint,
     workflowNotes,
     commitTestsLabel,
+    unattendedBox,
     formError,
   );
 
   form.addEventListener('submit', async (event) => {
     event.preventDefault();
     formError.hidden = true;
+    if (!unattendedBox.hidden && !unattendedInput.checked) {
+      formError.textContent = 'Tick "I understand" to let Superagent workers run unattended, or close this dialog.';
+      formError.hidden = false;
+      return;
+    }
     const primaryRepo = primaryInput.value.trim();
     const blocked = workflowBlock(primaryRepo);
     if (blocked) {
@@ -904,16 +920,24 @@ export function initSuperagentView() {
       mode: picker.value(),
       ...(encoded.length && { attachments: encoded }),
       ...(commitTestsSet ? { commitTests: commitTestsInput.checked } : commitTestsInput.checked && { commitTests: true }),
+      ...(!unattendedBox.hidden && unattendedInput.checked && { acknowledgeUnattended: true }),
     };
     try {
       const job = await postJson('/api/superagent/jobs', payload);
+      unattendedBox.hidden = true;
       resetForm();
       newJobModal.close();
       loadHistory();
       select(job.jobId);
     } catch (err) {
-      formError.textContent = errorText(err);
-      formError.hidden = false;
+      if (err.code === 'ERR_UNATTENDED_NOT_ALLOWED') {
+        unattendedText.textContent = err.message.replace(/^superagent: /, '').replace(/ Confirm once with acknowledgeUnattended: true$/, '').replace(/^./, (c) => c.toUpperCase());
+        unattendedInput.checked = false;
+        unattendedBox.hidden = false;
+      } else {
+        formError.textContent = errorText(err);
+        formError.hidden = false;
+      }
     } finally {
       createBtn.disabled = false;
     }
@@ -1451,25 +1475,34 @@ export function initSuperagentView() {
     }
   }
 
-  // Ready to try shows two artifacts inline; each is fetched once per
-  // needs-you entry, then the pane re-renders. A failed fetch is shown, then
-  // dropped by the next poll (dropFailedArtifacts) so it is tried again.
+  // Ready to try shows its artifacts inline; each is fetched once per
+  // needs-you entry, then the pane re-renders. A failed fetch stays shown and
+  // is tried again on every poll (retryFailedArtifacts); renderRight rebuilds
+  // the box only when what it shows changes (artifactsShownKey).
+  function fetchArtifact(jobId, cacheKey, key) {
+    getJson(artifactUrl(jobId, key))
+      .then((a) => ({ text: a.text, path: a.path, source: a.source }), (err) => ({ error: artifactErrorText(err), code: err?.code, jobId, key }))
+      .then((value) => {
+        artifactCache.set(cacheKey, value);
+        renderRight();
+      });
+  }
+
   function cachedArtifact(jobId, entryKey, key) {
     const cacheKey = `${entryKey}|${key}`;
     if (!artifactCache.has(cacheKey)) {
       artifactCache.set(cacheKey, null);
-      getJson(artifactUrl(jobId, key))
-        .then((a) => ({ text: a.text, path: a.path, source: a.source }), (err) => ({ error: artifactErrorText(err), code: err?.code }))
-        .then((value) => {
-          artifactCache.set(cacheKey, value);
-          renderRight();
-        });
+      fetchArtifact(jobId, cacheKey, key);
     }
     return artifactCache.get(cacheKey);
   }
 
-  function dropFailedArtifacts() {
-    for (const [cacheKey, value] of artifactCache) if (value?.error) artifactCache.delete(cacheKey);
+  function retryFailedArtifacts() {
+    for (const [cacheKey, value] of artifactCache) {
+      if (!value?.error || value.retrying) continue;
+      value.retrying = true;
+      fetchArtifact(value.jobId, cacheKey, value.key);
+    }
   }
 
   // --- Right: needs you, router, browser notifications ---
@@ -1536,6 +1569,42 @@ export function initSuperagentView() {
     notifyRow.hidden = !notifyRow.childNodes.length;
   }
 
+  // A merge agent's resolution waiting for review: the files it resolved and,
+  // on request, each repo's diff (GET .../resolution), fetched once per click.
+  function resolutionBlock(detail, resolution) {
+    const parents = [...new Set((detail.mergeOffer?.repos ?? []).map((r) => r.parent).filter(Boolean))];
+    const view = mergeResolutionView(resolution, parents);
+    const block = el('div', 'sa-resolution');
+    block.append(el('h3', 'sa-subheading', view.heading), el('div', 'sa-note', view.lead));
+    if (view.summary) block.append(preBlock(view.summary));
+    if (view.files.length) {
+      const files = el('ul', 'sa-list');
+      for (const f of view.files) files.append(el('li', null, f));
+      block.append(files);
+    }
+    const diffs = el('div');
+    const show = button(view.view.label, null, async () => {
+      show.disabled = true;
+      showError(rightError, null);
+      try {
+        const res = await getJson(`/api/superagent/jobs/${encodeURIComponent(detail.jobId)}/resolution`);
+        diffs.replaceChildren(...res.repos.flatMap((r) => [
+          el('div', 'sa-field-label', `${r.repo} · ${r.commit.slice(0, 7)}${r.truncated ? ' (cut short)' : ''}`),
+          preBlock(r.error ?? r.diff ?? ''),
+        ]));
+        show.remove();
+      } catch (err) {
+        show.disabled = false;
+        showError(rightError, err);
+      }
+    });
+    show.title = view.view.title;
+    const actions = el('div', 'sa-actions');
+    actions.append(show);
+    block.append(actions, diffs);
+    return block;
+  }
+
   function preBlock(text, className = 'sa-pre') {
     return el('pre', className, text);
   }
@@ -1593,6 +1662,8 @@ export function initSuperagentView() {
       const branches = el('ul', 'sa-list');
       for (const r of detail.repos) branches.append(branchLine(r));
       box.append(branches);
+      const resolution = needsYou.detail?.resolution;
+      if (resolution) box.append(resolutionBlock(detail, resolution));
       // The final human phase's own inputs; the brief, when there is one,
       // is shown as its assumptions section as before.
       for (const key of detail.readyInputs.filter((k) => k !== 'idea' && k !== 'brief')) {
@@ -1794,9 +1865,7 @@ export function initSuperagentView() {
     renderNotifyControl();
     renderLive();
     const needsYou = detail?.jobId === selectedId ? detail.needsYou : null;
-    const loaded = needsYou?.type === 'ready-to-try'
-      ? [...artifactCache.entries()].filter(([k, v]) => k.startsWith(`${needsYou.key}|`) && v).length
-      : 0;
+    const loaded = needsYou?.type === 'ready-to-try' ? artifactsShownKey(artifactCache, needsYou.key) : '';
     // Rebuilt only when the entry changes, so a poll never wipes a draft answer.
     const shown = needsYou ? `${needsYou.key}|${loaded}` : `none|${selectedId}|${detail ? 'loaded' : ''}|${detail?.merging ? 'merging' : ''}`;
     if (shown !== needsYouShown) {
@@ -1892,7 +1961,7 @@ export function initSuperagentView() {
         }
       }
     }
-    dropFailedArtifacts();
+    retryFailedArtifacts();
     render();
   }
 

@@ -35,6 +35,7 @@ export function createSuperagentHost({
   companionsFactory,
   stopDeadlineMs = HOST_STOP_DEADLINE_MS,
   logImpl = console.error,
+  isHiddenTarget = () => false,
 }) {
   lockFactory ??= () => {
     const lock = createOwnerLock({ file: path.join(root, 'owner.lock'), port, logImpl });
@@ -53,6 +54,7 @@ export function createSuperagentHost({
     worktreesRoot: path.join(root, 'worktrees'),
     workflowDirs: { builtin: workflowsDir(), global: path.join(root, 'workflows') },
     logImpl,
+    isHiddenTarget,
   });
   routerFactory ??= async () => {
     if (await readUserApiKeyHelper()) return createRouter({ cwd: path.join(root, 'router') });

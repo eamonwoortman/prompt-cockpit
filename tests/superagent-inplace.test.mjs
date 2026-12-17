@@ -35,7 +35,7 @@ async function harness({ git, platform = process.platform, worktreesRoot: worktr
   const repo = path.join(root, 'repo');
   const baseSha = await initRepo(repo);
   const configFile = path.join(root, 'config.json');
-  await fs.writeFile(configFile, '{}');
+  await fs.writeFile(configFile, JSON.stringify({ allowUnattendedWorkers: true }));
   const jobsRoot = path.join(root, 'jobs');
   const worktreesRoot = worktreesOverride ?? path.join(root, 'worktrees');
   let n = 0;

@@ -73,6 +73,9 @@ export function createAutopilot({
   // test can prove stop() returns within the deadline without a real delay.
   stopTickDeadlineMs = STOP_TICK_DEADLINE_MS,
   cooldowns = null,
+  // Settings > Server > Accounts (hidden-accounts.js isHiddenTarget). Pilots
+  // always run on a provider's default account.
+  isHiddenTarget = () => false,
 }) {
   // pilotId -> live run state. This map IS the concurrency lock: `sessionId`
   // checked against registry.get(), because the registry row knows whether a
@@ -365,20 +368,16 @@ export function createAutopilot({
     // 7 - rate limit, keyed by provider. Free (in-memory), so it runs before
     // the provider probe.
     if (rateLimited.has(pilot.provider)) return `${descriptor.label} is rate limited`;
-    // 8b - global daily spend cap. A precondition ONLY: it never kills a run
-    // in flight, because killing an agent mid-edit to save a few cents trades
-    // a small cost for a broken working tree. Also free - dailySpend is
-    // computed once per heartbeat in evaluate().
-    //
-    // Final fix wave, item 5: this cap is less accurate than that reads.
-    // `dailySpend` sums LOGGED, terminal-outcome entries only (autopilot-log.js's
-    // dailyCostUsd) - a run's cost is written when it finishes, not while it
-    // runs, so with maxConcurrentRuns > 1 several long runs can each spend
-    // arbitrarily much while this check still reads $0.00; the cap can be
-    // overshot by roughly maxConcurrentRuns * a full run's cost, not by one
-    // run's cost. And Codex (src/codex-session.js) has zero usage handling,
-    // so a Codex run logs costUsd: 0 with no costUnpriced flag - indistinguishable
-    // here from a real $0.00 run, not surfaced as unmeasured.
+    if (isHiddenTarget({ provider: pilot.provider, subscription: 'default' })) {
+      return `${descriptor.label}'s default account is hidden in Settings > Server > Accounts`;
+    }
+    // 8b - global daily spend cap. A precondition only: it never kills a run
+    // in flight (settings.runCostCapUsd in reviewRuns is the per-run ceiling
+    // that does). `dailySpend` is today's logged, finished runs plus what the
+    // runs still in flight have spent so far (spentTodayUsd), computed once
+    // per heartbeat in evaluate(), so concurrent runs no longer read as $0.00;
+    // the cap can still be overshot by what those runs spend after it starts
+    // a new one.
     if (settings.dailyCostCapUsd != null && dailySpend >= settings.dailyCostCapUsd) {
       return `global daily spend cap reached ($${dailySpend.toFixed(2)} / $${settings.dailyCostCapUsd.toFixed(2)})`;
     }
@@ -636,7 +635,22 @@ export function createAutopilot({
   // (src/session.js:388-397) and never reaches the registry, so any result
   // visible here is real. No row field counts results, which is why sawResult
   // lives on the supervisor's own run state instead.
-  async function reviewRuns(pilotsById) {
+  // What runs still in flight have spent so far, from each run's last usage
+  // snapshot (reviewRuns), so the daily cap sees them too.
+  function liveSpendUsd() {
+    let total = 0;
+    for (const run of runs.values()) {
+      if (typeof run.lastUsage?.costUsd === 'number') total += run.lastUsage.costUsd;
+    }
+    return total;
+  }
+
+  async function spentTodayUsd() {
+    const { costUsd } = await log.dailyCostUsd(now());
+    return costUsd + liveSpendUsd();
+  }
+
+  async function reviewRuns(pilotsById, settings = {}) {
     // Task 6 own finding: onSessionRemoved (fired synchronously by
     // closeSession below) frees `runs`' lock immediately, but recordOutcome's
     // disk write (stamping lastRunAt) happens after, via a fire-and-forget
@@ -721,6 +735,37 @@ export function createAutopilot({
         run.lastProgressAt = now();
       }
 
+      // The "at least one result" clause is load-bearing: a freshly created
+      // row is idle before the prompt lands.
+      const idle = row.state === 'idle';
+      const quiet = (row.queue || []).length === 0;
+      const completed = idle && quiet && run.sawResult;
+
+      // Per-run spend ceiling (settings.runCostCapUsd, off when null): closes
+      // the run once its live cost reaches the cap, counted as timed-out. A
+      // run that already completed is left to the completion branch below.
+      // capHit latches so a failed close is retried on the next heartbeat.
+      const runCap = settings.runCostCapUsd ?? null;
+      const spent = run.lastUsage?.costUsd;
+      if (!run.capHit && !run.intendedOutcome && !completed
+          && runCap != null && typeof spent === 'number' && spent >= runCap) {
+        run.capHit = true;
+        run.costUsd = spent;
+        run.costUnpriced = Array.isArray(run.lastUsage.unpriced) && run.lastUsage.unpriced.length > 0;
+        run.reason = `run spend cap reached ($${spent.toFixed(2)} / $${runCap.toFixed(2)})`;
+        run.intendedOutcome = 'timed-out';
+      }
+      if (run.capHit) {
+        try {
+          registry.closeSession(run.sessionId);
+        } catch (err) {
+          try {
+            logImpl(`autopilot: failed to close ${pilot.name}'s session at its spend cap, will retry next heartbeat: ${String(err?.message || err)}`);
+          } catch { /* logging must never break review of the remaining runs */ }
+        }
+        continue;
+      }
+
       // Blocked on a human: exempt from the stall backstop entirely, logged
       // once, and it KEEPS the lock. A session waiting on an approval is not
       // a runaway.
@@ -758,11 +803,8 @@ export function createAutopilot({
       if (run.blockedLogged) run.lastProgressAt = now();
       run.blockedLogged = false;
 
-      // Completion. The "at least one result" clause is load-bearing: a
-      // freshly created row is idle before the prompt lands.
-      const idle = row.state === 'idle';
-      const quiet = (row.queue || []).length === 0;
-      if (idle && quiet && run.sawResult) {
+      // Completion.
+      if (completed) {
         const usage = row.usageAcc?.snapshot?.() || {};
         run.costUsd = typeof usage.costUsd === 'number' ? usage.costUsd : null;
         run.costUnpriced = Array.isArray(usage.unpriced) && usage.unpriced.length > 0;
@@ -827,9 +869,9 @@ export function createAutopilot({
     // Cleared here, not carried over from the previous tick - see the
     // declaration comment by settledThisTick's definition.
     settledThisTick.clear();
-    await reviewRuns(pilotsById);
+    await reviewRuns(pilotsById, settings);
 
-    const { costUsd: dailySpend } = await log.dailyCostUsd(now());
+    const dailySpend = await spentTodayUsd();
     const rateLimited = rateLimitedProviders();
     const at = now();
 
@@ -1016,7 +1058,7 @@ export function createAutopilot({
     // spawning a real, billing, unsupervised session. Refuse rather than
     // silently launch something nothing will ever review.
     if (!timer) return { fired: false, reason: 'auto-pilot is not running' };
-    const { costUsd: dailySpend } = await log.dailyCostUsd(now());
+    const dailySpend = await spentTodayUsd();
     const reason = await blockingReason(pilot, settings, { dailySpend, rateLimited: rateLimitedProviders() });
     if (reason) {
       await skip(pilot, reason);

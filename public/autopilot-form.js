@@ -19,7 +19,7 @@
 // Each warning is written under the field it is about (fields.modeWarn,
 // inputPolicyWarn, gateWarn, windowWarn).
 import { PERMISSION_MODES, AUTO_ALLOW_MODES } from '/permissions.js';
-import { WEEKDAY_LABELS, formatMinuteOfDay, modeCards, upcomingRuns, describeUpcoming } from '/autopilot-format.js';
+import { WEEKDAY_LABELS, formatMinuteOfDay, modeCards, upcomingRuns, describeUpcoming, gateNeedsConfirm, gateConfirmText } from '/autopilot-format.js';
 import { nextRunAt } from '/autopilot-schedule.js';
 import { attachRecentFolders } from '/recent-folder-field.js';
 
@@ -195,7 +195,10 @@ export function initAutopilotForm({
       modeWarnings.push(`"${mode}" writes to ${fields.cwd.value || 'the project folder'} without asking, unattended, on a timer. Make sure that folder is one you are happy for an agent to change while you are not watching.`);
     }
     if (fields.gateEnabled.checked) {
-      gateWarnings.push('The run-gate command is executed as shell in the project folder before every firing.');
+      gateWarnings.push('The run-gate command is executed as shell in the project folder before every firing, outside permission modes and command checks. A new or changed command asks you to confirm it on save.');
+    }
+    if (editingId === null) {
+      modeWarnings.push('A new pilot is saved switched off: turn it on in the list once you have checked it.');
     }
     const from = minuteOfDayFromTimeInput(fields.windowFrom.value);
     const to = minuteOfDayFromTimeInput(fields.windowTo.value);
@@ -401,6 +404,10 @@ export function initAutopilotForm({
     // it produces is advisory and must not block a save.
     if (!renderWarnings()) return;
     const body = readForm();
+    if (gateNeedsConfirm(editingPilot?.gate ?? null, body.gate)) {
+      if (!window.confirm(gateConfirmText(body.gate.command, body.cwd))) return;
+      body.gateConfirmed = true;
+    }
     const url = editingId ? `/api/autopilots/${editingId}` : '/api/autopilots';
     clearError();
     try {

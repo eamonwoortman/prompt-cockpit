@@ -37,3 +37,19 @@ export function mergeStuckView(detail) {
     ],
   };
 }
+
+// What the ready-to-try box says when a merge agent resolved accept's
+// conflicts: nothing is merged until the user has reviewed the resolution and
+// accepts again with merge ticked.
+export function mergeResolutionView(resolution, parents = []) {
+  const r = resolution ?? {};
+  const branch = r.branch ?? 'the job branch';
+  const into = parents.length ? parents.join(', ') : 'the branch it started from';
+  return {
+    heading: 'Merge resolved: review it',
+    lead: `The merge agent resolved the conflicts merging ${branch} into ${into}. Nothing has been merged or pushed: review its resolution, then Accept with merge ticked to merge and push it.`,
+    summary: typeof r.summary === 'string' && r.summary.trim() ? r.summary.trim() : null,
+    files: (r.repos ?? []).flatMap((repo) => (repo.files ?? []).map((f) => `${repo.repo}: ${f}`)),
+    view: { label: 'View resolution', title: 'Show each resolution commit against git\'s own conflicted merge of its parents, so every line the agent chose or changed is visible.' },
+  };
+}

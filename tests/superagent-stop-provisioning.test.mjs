@@ -33,7 +33,7 @@ async function harness({ git } = {}) {
   const repo = path.join(root, 'repo');
   const baseSha = await initRepo(repo);
   const configFile = path.join(root, 'config.json');
-  await fs.writeFile(configFile, '{}');
+  await fs.writeFile(configFile, JSON.stringify({ allowUnattendedWorkers: true }));
   const jobsRoot = path.join(root, 'jobs');
   const worktreesRoot = path.join(root, 'worktrees');
   const logs = [];

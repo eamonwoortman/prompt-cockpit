@@ -117,10 +117,16 @@ test('notification text uses the first line, cut to 120 characters', () => {
   assert.ok(part.endsWith('…'));
   const [ready] = superagentNotifications([needing('j2', 'ready-to-try', {})]);
   assert.equal(ready.message, '"Add hello" is ready to try');
+  const [resolved] = superagentNotifications([needing('j2', 'ready-to-try', { resolution: { branch: 'feature/x', repos: [] } })]);
+  assert.equal(resolved.message, '"Add hello": the merge agent resolved the conflicts; review it before it is merged');
   const [why] = superagentNotifications([needing('j3', 'stuck', { why: 'attempt-cap' })]);
   assert.equal(why.message, '"Add hello" is stuck: attempt-cap');
   const [noWhy] = superagentNotifications([needing('j3', 'stuck', {})]);
   assert.equal(noWhy.message, '"Add hello" is stuck: stuck');
+  const [capped] = superagentNotifications([needing('j6', 'stuck', { why: 'budget', text: 'spent' })]);
+  assert.equal(capped.message, '"Add hello" stopped at its spend cap');
+  const [hidden] = superagentNotifications([needing('j7', 'stuck', { why: 'account-hidden' })]);
+  assert.equal(hidden.message, '"Add hello" is stuck: Claude\'s default account is hidden in Settings > Server > Accounts');
   const [agent] = superagentNotifications([needing('j4', 'stuck', { why: 'merge-conflict' })]);
   assert.equal(agent.message, '"Add hello" was not merged: the merge agent could not resolve the conflicts');
   const [refused] = superagentNotifications([needing('j5', 'stuck', { why: 'merge-failed', error: 'superagent: main has uncommitted changes\nmore' })]);

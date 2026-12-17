@@ -62,11 +62,11 @@ registry.addRateLimitListener(({ provider, subscription, rateLimitHit }) => {
   (rateLimitHit ? cooldowns.record(provider, rateLimitHit) : cooldowns.clear(provider))
     .catch((err) => console.error('provider cooldown write failed:', err));
 });
-const autopilot = createAutopilot({ registry, store: autopilotStore, log: autopilotLog, tracker, cooldowns });
+const autopilot = createAutopilot({ registry, store: autopilotStore, log: autopilotLog, tracker, cooldowns, isHiddenTarget });
 const isPilotOwned = (sessionId) => autopilot.status().some((run) => run.sessionId === sessionId);
 // Constructed `off`, with no side effects; wireSuperagent's init() in the
 // listen callback is what takes the lock and starts the supervisor.
-const superagentHost = createSuperagentHost({ registry, port: PORT });
+const superagentHost = createSuperagentHost({ registry, port: PORT, isHiddenTarget });
 // Either supervisor's sessions can be attached to from the bell; only the
 // superagent's are gated (a pilot's keep their current behaviour): watch only,
 // or live with an allowlist while the user chats in a live attempt.

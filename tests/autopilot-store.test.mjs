@@ -53,7 +53,7 @@ test('createPilot fills every default the spec defines', async () => {
     assert.deepEqual(pilot, {
       id: 'id-1',
       name: 'Nightly triage',
-      enabled: true,
+      enabled: false,
       cwd: 'C:\\workspace\\git\\prompt-cockpit',
       provider: 'claude',
       model: null,
@@ -170,13 +170,49 @@ test('deletePilot removes it and reports whether it existed', async () => {
   }
 });
 
+test('a new or changed gate needs gateConfirmed, which is never stored; an unchanged gate does not', async () => {
+  const { dir, store } = await makeStore();
+  try {
+    const gate = { command: 'git diff --quiet', timeoutMs: 5000 };
+    await assert.rejects(() => store.createPilot(validInput({ gate })), (err) => err.code === 'ERR_INVALID_PILOT' && /gateConfirmed: true/.test(err.message));
+    const pilot = await store.createPilot(validInput({ gate, gateConfirmed: true }));
+    assert.deepEqual(pilot.gate, gate);
+    assert.equal(Object.hasOwn(pilot, 'gateConfirmed'), false);
+    assert.equal((await store.updatePilot(pilot.id, { prompt: 'again', gate })).prompt, 'again');
+    assert.equal((await store.updatePilot(pilot.id, { gate: { ...gate, timeoutMs: 9000 } })).gate.timeoutMs, 9000);
+    await assert.rejects(() => store.updatePilot(pilot.id, { gate: { ...gate, command: 'rm -rf build' } }), (err) => err.code === 'ERR_INVALID_PILOT');
+    assert.equal((await store.updatePilot(pilot.id, { gate: { ...gate, command: 'make check' }, gateConfirmed: true })).gate.command, 'make check');
+    assert.equal((await store.updatePilot(pilot.id, { gate: null })).gate, null);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test('updateSettings validates and merges', async () => {
   const { dir, store } = await makeStore();
   try {
-    assert.deepEqual(await store.updateSettings({ dailyCostCapUsd: 25 }), { dailyCostCapUsd: 25, maxConcurrentRuns: 2 });
-    assert.deepEqual(await store.updateSettings({ dailyCostCapUsd: null }), { dailyCostCapUsd: null, maxConcurrentRuns: 2 });
+    assert.deepEqual(await store.updateSettings({ dailyCostCapUsd: 25 }), { dailyCostCapUsd: 25, runCostCapUsd: null, maxConcurrentRuns: 2 });
+    assert.deepEqual(await store.updateSettings({ dailyCostCapUsd: null }), { dailyCostCapUsd: null, runCostCapUsd: null, maxConcurrentRuns: 2 });
+    assert.deepEqual(await store.updateSettings({ runCostCapUsd: 2.5 }), { dailyCostCapUsd: null, runCostCapUsd: 2.5, maxConcurrentRuns: 2 });
     await assert.rejects(() => store.updateSettings({ maxConcurrentRuns: 0 }), (err) => err.code === 'ERR_INVALID_PILOT');
     await assert.rejects(() => store.updateSettings({ dailyCostCapUsd: -1 }), (err) => err.code === 'ERR_INVALID_PILOT');
+    await assert.rejects(() => store.updateSettings({ runCostCapUsd: -1 }), (err) => err.code === 'ERR_INVALID_PILOT');
+    await assert.rejects(() => store.updateSettings({ runCostCapUsd: 'lots' }), (err) => err.code === 'ERR_INVALID_PILOT');
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('a hand-edited invalid settings field falls back to its default alone and keeps the pilots', async () => {
+  const { dir, filePath, store } = await makeStore();
+  try {
+    const pilot = await store.createPilot(validInput({ name: 'Kept' }));
+    const raw = JSON.parse(await readFile(filePath, 'utf-8'));
+    raw.settings = { dailyCostCapUsd: 3, runCostCapUsd: '2', maxConcurrentRuns: 4 };
+    await writeFile(filePath, JSON.stringify(raw));
+    const state = await store.read();
+    assert.deepEqual(state.settings, { dailyCostCapUsd: 3, runCostCapUsd: null, maxConcurrentRuns: 4 });
+    assert.deepEqual(state.pilots.map((p) => p.id), [pilot.id]);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

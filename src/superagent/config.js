@@ -378,6 +378,11 @@ function checkScalars(d, errors) {
     errors.push({ path: 'routerMaxOutputTokens', message: `routerMaxOutputTokens must be at most ${ROUTER_MAX_OUTPUT_TOKENS_CAP}` });
   }
   if (!isPositiveInt(d.maxConcurrentSessions)) errors.push({ path: 'maxConcurrentSessions', message: 'must be a positive integer' });
+  if (!isPlainObject(d.budget)) {
+    errors.push({ path: 'budget', message: 'budget must be an object' });
+  } else if (d.budget.perJobUsd !== null && !(typeof d.budget.perJobUsd === 'number' && Number.isFinite(d.budget.perJobUsd) && d.budget.perJobUsd >= 0)) {
+    errors.push({ path: 'budget.perJobUsd', message: 'budget.perJobUsd must be a non-negative number, or null for no cap' });
+  }
   if (typeof d.commitTests !== 'boolean') errors.push({ path: 'commitTests', message: 'commitTests must be a boolean' });
   if (!Array.isArray(d.testPaths) || d.testPaths.length === 0 || !d.testPaths.every(isNonEmptyString)) {
     errors.push({ path: 'testPaths', message: 'testPaths must be a non-empty array of glob strings' });
@@ -520,6 +525,25 @@ export function createSuperagentConfig({
 
     userFolders() {
       return resolveUserFolders(fileConfig, { home, platform });
+    },
+
+    // The one-time opt-in to workers that run unattended in a non-asking
+    // permission mode (workerPermissionMode). Global, never per project.
+    unattendedAllowed() {
+      return fileConfig.allowUnattendedWorkers === true;
+    },
+
+    async allowUnattended() {
+      try {
+        await updateJson(filePath, (current) => {
+          if (!isPlainObject(current)) throw corruptError();
+          current.allowUnattendedWorkers = true;
+        });
+      } catch (err) {
+        if (err?.code) throw err;
+        throw corruptError();
+      }
+      fileConfig = { ...structuredClone(fileConfig), allowUnattendedWorkers: true };
     },
 
     planUserFolders(next) {

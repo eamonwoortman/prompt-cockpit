@@ -119,10 +119,23 @@ plus a schedule; each firing starts a *new* session in a configured folder,
 sends one stored prompt, runs under a chosen permission mode, and is
 force-closed when the work is done. Configured from the header's Auto-pilot
 pane (Pilots and Logs tabs); notifications for anything needing a human land in
-the bell beside it. A global daily spend cap and a per-pilot failure back-off
-(auto-disable after 5 consecutive failures) are the guard rails. On Claude, a
-pilot can optionally auto-answer the agent's own `AskUserQuestion` prompts by
-taking the recommended option.
+the bell beside it. A global daily spend cap (it also counts what runs still in
+flight have spent), an optional per-run spend cap that closes a run once its
+live cost reaches it (`runCostCapUsd` via `POST /api/autopilot-settings`, off
+by default; such a run is logged as timed-out with the reason), and a per-pilot
+failure back-off (auto-disable after 5 consecutive failures) are the guard
+rails. A new pilot is saved switched off; turn it on in the list once you have
+checked it. A pilot whose provider's default account is hidden in Settings >
+Server > Accounts is skipped. On Claude, a pilot can optionally auto-answer the
+agent's own `AskUserQuestion` prompts by taking the recommended option.
+
+**Run gates are shell commands.** A gate runs its command in a shell in the
+project folder before every firing, outside permission modes and command
+checks. The form asks you to confirm a new or changed gate command, showing it
+in full, and the API refuses one without `gateConfirmed: true`. That flag only
+catches a client that skipped the confirm step: anything that can read
+`~/.prompt-cockpit/operator-token` (any process running as you, an agent with
+Bash included) can still set it.
 
 ![Pilots pane](docs/autopilot/pilots.png)
 
@@ -166,7 +179,10 @@ A failed step goes to the router first; when the attempt cap is reached the job 
 - **The router needs an `apiKeyHelper`.** Without one in `~/.claude/settings.json` the router is off (the view says `Router off: no apiKeyHelper`) and failed attempts get the code-only retries. The router reads none of your settings files except that helper and the file's `env` block (so a gateway `ANTHROPIC_BASE_URL` set there applies to it too).
 - **Keep `COCKPIT_HOME` short on Windows.** A long path makes every job fail with `ERR_PATH_TOO_LONG`. Jobs and worktrees live under `<COCKPIT_HOME or home>/.prompt-cockpit/superagent`.
 - **Spend, Inspect and Retrospective.** The job pane shows a workflow timeline, per-attempt cost and tokens, and a Spend card (total, by stage, by task, and by model, with router decisions as their own rows) read from Claude's transcripts; an unpriced model shows "not available" and a partial figure "at least $X". **Inspect** on an attempt opens its transcript (a live attempt opens the watch tab). Artifacts are kept as snapshots in the job folder, so one a worker later deleted still opens, marked as such. **Retrospective** on a stage or attempt starts a normal Claude session in Cockpit's own repo with a snapshot of that run's transcripts and artifacts, to review the prompts, workflows, skills and plugins that produced it; it opens in a new tab and costs a real session.
-- **Not in the view yet:** pause/resume, spend caps and budgets, and answering a budget question. Each is listed with its later plan in `backlog.md` under "Superagent - planned for later plans".
+- **Workers run unattended, so the first job asks you once.** Workers run in a permission mode that asks nothing for Bash, file edits and other ordinary tool calls (`workerPermissionMode`, default `auto`); the job's worktree isolates git state, not the machine. Until you agree, creating a job is refused (`ERR_UNATTENDED_NOT_ALLOWED`) before any folder is touched, and the New job dialog shows the warning with an **I understand** box; ticking it and creating the job saves `allowUnattendedWorkers: true` to the superagent `config.json`, and you are not asked again.
+- **Spend cap per job.** `budget.perJobUsd` in the superagent `config.json` (`defaults` or `projects[<path>]`; `null`, the default, is no cap) limits what a job may spend: its workers' transcript spend plus its router calls, unpriced models counting as $0. A launch or router call at the cap, or a running attempt that passes it, makes the job **stuck** with `budget` (the attempt is stopped, which counts toward no cap); raise or clear the cap in `config.json` and press Retry, which rereads the file.
+- **Hidden accounts.** Workers run on Claude's default account; while it (or Claude) is hidden in Settings > Server > Accounts, every launch makes the job stuck with `account-hidden` until you show it again and press Retry.
+- **Not in the view yet:** pause/resume and editing the spend cap from the tab. Each is listed with its later plan in `backlog.md` under "Superagent - planned for later plans".
 - **Not probed with a real model in this plan.** `tests/superagent-view-fixture.manual.mjs <cockpitHome> <repoDir>` seeds six jobs into a temp home and checks that nothing would launch before you run a Cockpit on it.
 
 ## Superagent workflows and in-place folders (Plan 7)
@@ -185,7 +201,7 @@ A failed step goes to the router first; when the attempt cap is reached the job 
 
 **Starting a job.** *Recent ideas* and *Template* pre-fill the form. A template is a Markdown file with optional front matter (`name`, `title`, `workflow`, `mode`, `inPlace`, `commitTests`) in a `templates/` folder, managed from the Superagent **Settings** dialog, which also lists the folders Cockpit reads your own workflows, prompts and templates from. The idea field takes pasted or dropped images, text files and PDFs (at most 10, 10 MB each); workers open them with Read.
 
-**Accepting.** Job artifacts stay in a git-ignored ledger, not in your commits. Tests are not committed unless **Commit tests** is on (a switch on the job, changeable while it runs; if a worker's commit is rejected only because it contains test files you can allow it and accept the result). Accept can rename the branch to your project's template (`feature/<description>`, `bugfix/<ticket>-<description>`) and, with the **Merge into <parent> and push** checkbox ticked, merge it into the branch it started from; a conflict goes to a merge agent, and a push that fails keeps the job accepted with the merge and branch intact.
+**Accepting.** Job artifacts stay in a git-ignored ledger, not in your commits. Tests are not committed unless **Commit tests** is on (a switch on the job, changeable while it runs; if a worker's commit is rejected only because it contains test files you can allow it and accept the result). Accept can rename the branch to your project's template (`feature/<description>`, `bugfix/<ticket>-<description>`) and, with the **Merge into <parent> and push** checkbox ticked, merge it into the branch it started from; a push that fails keeps the job accepted with the merge and branch intact. The parent is pushed only when it matched its upstream before the merge: if it already had commits of yours that were not pushed, it is merged but not pushed (they would have gone out with the job), and the Branches card says so. A conflict goes to a merge agent; when it has resolved the conflicts the job comes back to **Ready to try** with the resolution (the files it resolved and **View resolution**, each commit against git's own conflicted re-merge, `git show --remerge-diff`), and nothing is merged or pushed until you accept again with merge ticked.
 
 **Home page.** The launcher groups past sessions by day and folder, shows each Superagent job as a card with a stage bar (your own sessions in its worktree sit inside it), lists live sessions under **Running now**, and shows `/command` messages as pills.
 

@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mergeStuckView } from '../public/superagent-merge-help.js';
+import { mergeResolutionView, mergeStuckView } from '../public/superagent-merge-help.js';
 
 const manual = [{ repo: 'primary', parent: 'main', folder: '/repo', commands: ['git merge feature/x', 'fix the conflicts, `git add` them, then `git commit --no-edit`', 'git push'] }];
 
@@ -30,4 +30,14 @@ test('a refused merge and a parent that moved get their own wording and retry la
   assert.equal(refused.lead, 'Merging feature/x into the branch it started from failed. Nothing was merged or pushed.');
   assert.deepEqual([refused.retry.label, refused.reasons, refused.manual, refused.conflicts], ['Try the merge again', ['uncommitted changes'], '', []]);
   assert.equal(mergeStuckView(null).heading, 'Merge not finished');
+});
+
+test('a resolved merge asks for a review before anything is merged or pushed', () => {
+  const view = mergeResolutionView({ branch: 'feature/x', summary: ' kept both sides ', repos: [{ repo: 'lib', commit: 'abc', files: ['a.js'] }] }, ['main']);
+  assert.equal(view.lead, 'The merge agent resolved the conflicts merging feature/x into main. Nothing has been merged or pushed: review its resolution, then Accept with merge ticked to merge and push it.');
+  assert.equal(view.summary, 'kept both sides');
+  assert.deepEqual(view.files, ['lib: a.js']);
+  assert.equal(view.view.label, 'View resolution');
+  assert.equal(mergeResolutionView({ repos: [] }).summary, null);
+  assert.match(mergeResolutionView(null).lead, /merging the job branch into the branch it started from/);
 });

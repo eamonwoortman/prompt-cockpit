@@ -8,6 +8,7 @@ import {
   describeSchedule, describeNextRun, formatRelativeTime, formatDuration,
   describeSpend, describeOutcome, formatMinuteOfDay,
   stateBadge, formatElapsed, squareKind, squareTitle, logEventBadge, groupLogsByDay,
+  gateNeedsConfirm, gateConfirmText,
 } from '../public/autopilot-format.js';
 import { LOG_EVENTS } from '../src/autopilot-log.js';
 // The same functions the browser gets at /autopilot-schedule.js, reached here
@@ -282,4 +283,17 @@ test('upcomingRuns/describeUpcoming: unreachable and non-advancing', async () =>
   assert.deepEqual(times, []);
   assert.equal(describeUpcoming(times, now), 'No run in the next 8 days: the window never opens.');
   assert.deepEqual(upcomingRuns(p, now, 4, { nextRunAt: () => now }), [now]);
+});
+
+test('a gate is confirmed when it is new or its command changed, not when only the timeout did or it was removed', () => {
+  const gate = { command: 'git diff --quiet', timeoutMs: 5000 };
+  assert.equal(gateNeedsConfirm(null, gate), true);
+  assert.equal(gateNeedsConfirm(gate, { ...gate, timeoutMs: 9000 }), false);
+  assert.equal(gateNeedsConfirm(gate, { ...gate, command: 'make check' }), true);
+  assert.equal(gateNeedsConfirm(gate, null), false);
+  assert.equal(gateNeedsConfirm(null, null), false);
+  const text = gateConfirmText('make check', '/repo');
+  assert.match(text, /\n\nmake check\n\n/);
+  assert.match(text, /It runs in \/repo, unattended and on a schedule, outside permission modes and command checks/);
+  assert.match(gateConfirmText('x', ''), /It runs in the project folder/);
 });

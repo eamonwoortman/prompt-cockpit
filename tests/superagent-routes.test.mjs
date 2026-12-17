@@ -133,6 +133,7 @@ test('POST /api/superagent/jobs passes fields through and defaults the title', a
     workflow: null,
     inPlace: [],
     attachments: [],
+    acknowledgeUnattended: false,
   }]);
 
   await api('/api/superagent/jobs', { method: 'POST', body: { idea: 'Short idea', title: '  Named  ', primaryRepo: repo } });
@@ -579,6 +580,23 @@ test('GET transcript answers the session id and cwd, 404 when missing, 409 when 
   assert.equal(ambiguous.body.code, 'ERR_TRANSCRIPT_AMBIGUOUS');
   assert.equal((await api('/api/superagent/jobs/job-1/attempts/zz/transcript')).status, 404);
   assert.equal((await api('/api/superagent/jobs/nope/attempts/a1/transcript')).status, 404);
+});
+
+test('GET resolution answers the merge agent\'s diffs, 409 when there is none to review, 404 for an unknown job', async (t) => {
+  const shown = { branch: 'feature/x', summary: 'kept both', repos: [{ repo: 'lib', commit: 'abc1234', files: ['a.js'], diff: '+both\n', truncated: false, error: null }] };
+  const supervisor = {
+    getJob: (id) => (id === 'job-1' || id === 'job-2' ? job() : undefined),
+    resolutionFor: async (jobId) => {
+      if (jobId === 'job-2') throw Object.assign(new Error('no resolution'), { code: 'ERR_INVALID_STATE' });
+      return shown;
+    },
+  };
+  const api = await serve(t, { host: fakeHost({ supervisor }) });
+  const found = await api('/api/superagent/jobs/job-1/resolution');
+  assert.deepEqual([found.status, found.body], [200, shown]);
+  const none = await api('/api/superagent/jobs/job-2/resolution');
+  assert.deepEqual([none.status, none.body.code], [409, 'ERR_INVALID_STATE']);
+  assert.equal((await api('/api/superagent/jobs/nope/resolution')).status, 404);
 });
 
 test('GET transcript goes through the host gate', async (t) => {
@@ -1029,6 +1047,27 @@ test('retrospective goes through the host gate', async (t) => {
   assert.equal(res.body.state, 'stopping');
   assert.deepEqual(w.transcriptCalls, []);
   assert.deepEqual(w.registry.created, []);
+});
+
+test('POST /api/superagent/jobs validates acknowledgeUnattended, passes it through, and answers the opt-in refusal with 400', async (t) => {
+  const calls = [];
+  const createJob = async (args) => {
+    calls.push(args);
+    if (!args.acknowledgeUnattended) throw Object.assign(new Error('superagent: workers run unattended'), { code: 'ERR_UNATTENDED_NOT_ALLOWED' });
+    return job();
+  };
+  const api = await serve(t, { host: fakeHost({ supervisor: { createJob } }) });
+  const repo = process.cwd();
+  for (const acknowledgeUnattended of ['yes', 1, null]) {
+    const res = await api('/api/superagent/jobs', { method: 'POST', body: { idea: 'x', primaryRepo: repo, acknowledgeUnattended } });
+    assert.deepEqual([res.status, res.body.code, res.body.error], [400, 'ERR_INVALID_REQUEST', 'acknowledgeUnattended must be true or false'], JSON.stringify(acknowledgeUnattended));
+  }
+  assert.deepEqual(calls, []);
+  const refused = await api('/api/superagent/jobs', { method: 'POST', body: { idea: 'x', primaryRepo: repo } });
+  assert.deepEqual([refused.status, refused.body.code], [400, 'ERR_UNATTENDED_NOT_ALLOWED']);
+  assert.equal(calls[0].acknowledgeUnattended, false);
+  assert.equal((await api('/api/superagent/jobs', { method: 'POST', body: { idea: 'x', primaryRepo: repo, acknowledgeUnattended: true } })).status, 200);
+  assert.equal(calls[1].acknowledgeUnattended, true);
 });
 
 test('POST /api/superagent/jobs validates and passes commitTests through', async (t) => {

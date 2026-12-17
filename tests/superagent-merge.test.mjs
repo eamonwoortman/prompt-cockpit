@@ -51,6 +51,8 @@ test('mergeOffer needs a parent on every repo and takes its default from the job
   const job = { mergeOnAccept: true, repos: [{ id: 'primary', parentBranch: 'main' }, { id: 'lib', parentBranch: 'dev' }] };
   assert.deepEqual(mergeOffer(job), { available: true, default: true, repos: [{ repo: 'primary', parent: 'main' }, { repo: 'lib', parent: 'dev' }], note: null });
   assert.equal(mergeOffer({ ...job, mergeOnAccept: false }).default, false);
+  const reviewing = { ...job, mergeOnAccept: false, reason: 'ready-to-try', detail: { resolution: { attemptId: 'a9', repos: [] } } };
+  assert.equal(mergeOffer(reviewing).default, true, 'a merge agent resolution under review keeps merge ticked');
   const old = mergeOffer({ mergeOnAccept: true, repos: [{ id: 'primary', parentBranch: 'main' }, { id: 'lib', parentBranch: null }] });
   assert.deepEqual([old.available, old.default], [false, false]);
   assert.match(old.note, /no parent branch was recorded for lib/);
@@ -156,6 +158,33 @@ test('pushParent pushes to the upstream, and reports a missing upstream or a fai
   assert.ok(seen[0].signal instanceof AbortSignal);
   const hung = async (args, opts) => (args[0] === 'push' ? { code: 1, stdout: '', stderr: '', aborted: true } : defaultGit(args, opts));
   assert.match((await pushParent({ git: hung, cwd: j.origin, parent: j.parent, timeoutMs: 5000 })).error, /did not finish within 5 s/);
+});
+
+test('pushParent does not push a parent that was ahead of its upstream before the merge', async () => {
+  const j = await worktreeJob();
+  const remote = await withRemote(j.origin, j.parent);
+  const published = gitIn(remote, 'rev-parse', `refs/heads/${j.parent}`);
+  const mine = await commitFile(j.origin, 'private.txt', 'not pushed yet\n');
+  const result = await mergeRepo({ git: defaultGit, repo: j.repo, branch: 'superagent/x', tempDir: j.tempDir });
+  assert.equal(result.before, mine);
+  const push = await pushParent({ git: defaultGit, cwd: j.origin, parent: j.parent, before: result.before });
+  assert.equal(push.pushed, false);
+  assert.match(push.error, new RegExp(`${j.parent} already had 1 commit not on origin/${j.parent} before the merge, so it was not pushed`));
+  assert.equal(gitIn(remote, 'rev-parse', `refs/heads/${j.parent}`), published);
+  assert.ok(has(j.origin, `refs/heads/${j.parent}`) && gitIn(j.origin, 'rev-parse', `refs/heads/${j.parent}`) === result.after);
+});
+
+test('pushParent pushes a parent that matched its upstream before the merge, and refuses when it cannot compare', async () => {
+  const j = await worktreeJob();
+  const remote = await withRemote(j.origin, j.parent);
+  const result = await mergeRepo({ git: defaultGit, repo: j.repo, branch: 'superagent/x', tempDir: j.tempDir });
+  assert.deepEqual(await pushParent({ git: defaultGit, cwd: j.origin, parent: j.parent, before: result.before }), { pushed: true, error: null });
+  assert.equal(gitIn(remote, 'rev-parse', `refs/heads/${j.parent}`), j.tip);
+
+  gitIn(j.origin, 'update-ref', '-d', `refs/remotes/origin/${j.parent}`);
+  const unknown = await pushParent({ git: defaultGit, cwd: j.origin, parent: j.parent, before: result.before });
+  assert.equal(unknown.pushed, false);
+  assert.match(unknown.error, /could not compare .* before the merge, so it was not pushed/);
 });
 
 test('removeJobBranch removes the worktree and the merged branch, and keeps an unmerged one', async () => {

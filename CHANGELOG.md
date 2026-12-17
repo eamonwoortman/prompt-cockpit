@@ -7,6 +7,9 @@ All notable changes to this project are documented here.
 - Auto-pilot: scheduled unattended sessions, with a Pilots and Logs pane, a daily spend cap and failure back-off
 - Superagent: a tab that runs a job (brainstorm, spec, plan, implement, test) through a workflow in git worktrees, with Automatic, Semi-Automatic and Guided modes, templates, attachments and merge on accept
 - Home page: sessions grouped by day and folder, job cards with stage bars, Running now, and command pills
+- Superagent: accept never pushes a parent branch that already had unpushed commits; a merge agent's resolution comes back to Ready to try for review before it is merged and pushed
+- Superagent: the first job asks for a one-time opt-in to unattended workers; an optional per-job spend cap (`budget.perJobUsd`) stops a job, and a hidden Claude default account blocks launches
+- Auto-pilot: new pilots start switched off, a new or changed run gate must be confirmed, an optional per-run spend cap, the daily cap counts runs in flight, and pilots on a hidden account are skipped
 
 ## [0.4.0]
 - Antigravity: new fourth provider (`agy acp`), with resume and transcripts,

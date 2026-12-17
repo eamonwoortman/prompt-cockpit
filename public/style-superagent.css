@@ -140,6 +140,8 @@ body.view-superagent #superagentView {
 .sa-start-from { display: flex; gap: 6px; }
 .sa-start-from select { flex: 1; min-width: 0; }
 .sa-note { font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
+.sa-warning { display: flex; flex-direction: column; gap: 6px; margin: 8px 0; padding: 8px 10px; font-size: 12px; background: var(--warn-bg); border: 1px solid var(--warn-border); border-radius: 6px; overflow-wrap: anywhere; }
+.sa-warning[hidden] { display: none; }
 .sa-marker {
   padding: 0 6px;
   border: 1px solid var(--warn);

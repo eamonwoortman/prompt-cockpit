@@ -490,16 +490,27 @@ function triageAction(job, phase, ctx, round) {
 
 // Accept's merge conflicted (job.mergeRequest): one merger attempt resolves
 // every conflicting repo, in folders the supervisor prepares at launch. Its
-// scope is the request's merge attempts not retried away. A done one finishes
-// the merge; any other consuming outcome goes stuck (merge-conflict) with no
-// automatic retry, since Retry relaunches it; an interrupted one relaunches.
-// Always a fresh start: the folders are prepared again for every attempt.
+// scope is the request's merge attempts not retried away. A done one goes
+// back to ready-to-try with its resolution for the user to review: nothing is
+// merged or pushed until a second accept. Any other consuming outcome goes
+// stuck (merge-conflict) with no automatic retry, since Retry relaunches it;
+// an interrupted one relaunches. Always a fresh start: the folders are
+// prepared again for every attempt.
 function mergeAction(job, phase, ctx) {
   const req = job.mergeRequest;
   const attempts = job.attempts.filter((a) => a.purpose === 'merge' && a.mergeRequest === req.seq && !retriedAway(a));
   if (attempts.some((a) => !a.outcome)) return { type: 'none' };
   const last = attempts.at(-1) ?? null;
-  if (last?.outcome === 'done') return { type: 'finish-merge', attemptId: last.attemptId, branch: req.branch };
+  if (last?.outcome === 'done') {
+    const files = new Map((last.merge ?? []).map((m) => [m.repo, m.files ?? []]));
+    const resolution = {
+      attemptId: last.attemptId,
+      branch: req.branch,
+      summary: last.summary ?? null,
+      repos: (last.merged ?? []).map((m) => ({ repo: m.repo, commit: m.commit, files: files.get(m.repo) ?? [] })),
+    };
+    return { type: 'needs-you', reason: 'ready-to-try', detail: { phase: phase.phase, resolution } };
+  }
   if (last && CONSUMING_OUTCOMES.has(last.outcome)) {
     return stuckAction(phase, null, 'merge-conflict', last, {
       attemptId: last.attemptId,

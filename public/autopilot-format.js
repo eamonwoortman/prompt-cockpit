@@ -309,3 +309,20 @@ export function describeUpcoming(times, atMs) {
   });
   return `Next: ${labels[0]}${labels.length > 1 ? `, then ${labels.slice(1).join(', ')}` : ''}`;
 }
+
+// A gate runs its command in a shell before every firing, outside permission
+// modes and command checks, so a new or changed command is confirmed before
+// it is saved (the server refuses one without gateConfirmed: true).
+export function gateNeedsConfirm(previousGate, nextGate) {
+  return Boolean(nextGate?.command) && nextGate.command !== (previousGate?.command ?? null);
+}
+
+export function gateConfirmText(command, cwd) {
+  return [
+    'This pilot will run this command in a shell before every firing:',
+    '',
+    command,
+    '',
+    `It runs in ${cwd || 'the project folder'}, unattended and on a schedule, outside permission modes and command checks. Save it?`,
+  ].join('\n');
+}

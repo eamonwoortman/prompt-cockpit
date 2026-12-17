@@ -17,7 +17,7 @@ import path from 'node:path';
 import { readJson, updateJson } from './json-store.js';
 import { PERMISSION_MODES } from './permissions.js';
 
-export const DEFAULT_SETTINGS = Object.freeze({ dailyCostCapUsd: 10, maxConcurrentRuns: 2 });
+export const DEFAULT_SETTINGS = Object.freeze({ dailyCostCapUsd: 10, runCostCapUsd: null, maxConcurrentRuns: 2 });
 
 // A RUNAWAY BACKSTOP, not a hang detector - see the spec's "Stale detection".
 // Progress is the event log's nextSeq advancing, and only sdk:message events
@@ -135,6 +135,14 @@ function normalizePilot(input, base = {}) {
   if (!PERMISSION_MODES.includes(mode)) throw invalid(`invalid mode: ${mode}`);
   const inputPolicy = str(merged.inputPolicy) || 'ask';
   if (!INPUT_POLICIES.includes(inputPolicy)) throw invalid(`invalid inputPolicy: ${inputPolicy}`);
+  // A gate is a shell command run on every check, outside permission modes
+  // and command checks, so a new or changed one must be confirmed. The flag
+  // is never stored. It stops a client that skipped the form's confirm step,
+  // not one that holds the operator token.
+  const gate = normalizeGate(merged.gate ?? null);
+  if (gate && gate.command !== base.gate?.command && input.gateConfirmed !== true) {
+    throw invalid('a run gate runs its command in a shell on every check, outside permission modes and command checks: confirm it with gateConfirmed: true');
+  }
   const maxTurnStallMs = merged.maxTurnStallMs ?? DEFAULT_MAX_TURN_STALL_MS;
   if (!isInt(maxTurnStallMs, MIN_MAX_TURN_STALL_MS, 24 * 60 * 60 * 1000)) {
     throw invalid(`maxTurnStallMs must be an integer between ${MIN_MAX_TURN_STALL_MS} and 86400000`);
@@ -142,7 +150,7 @@ function normalizePilot(input, base = {}) {
   return {
     id: base.id,
     name,
-    enabled: merged.enabled === undefined ? true : Boolean(merged.enabled),
+    enabled: merged.enabled === undefined ? false : Boolean(merged.enabled),
     cwd,
     provider,
     model: str(merged.model) || null,
@@ -150,7 +158,7 @@ function normalizePilot(input, base = {}) {
     mode,
     prompt,
     schedule: normalizeSchedule(merged.schedule),
-    gate: normalizeGate(merged.gate ?? null),
+    gate,
     inputPolicy,
     maxTurnStallMs,
     lastRunAt: base.lastRunAt ?? null,
@@ -159,18 +167,39 @@ function normalizePilot(input, base = {}) {
   };
 }
 
+const isCap = (cap) => cap === null || (typeof cap === 'number' && Number.isFinite(cap) && cap >= 0);
+
 function normalizeSettings(patch, base) {
   const merged = { ...base, ...patch };
   const cap = merged.dailyCostCapUsd;
-  if (cap !== null && !(typeof cap === 'number' && Number.isFinite(cap) && cap >= 0)) {
-    throw invalid('dailyCostCapUsd must be a non-negative number, or null for no cap');
-  }
+  if (!isCap(cap)) throw invalid('dailyCostCapUsd must be a non-negative number, or null for no cap');
+  const runCap = merged.runCostCapUsd ?? null;
+  if (!isCap(runCap)) throw invalid('runCostCapUsd must be a non-negative number, or null for no cap');
   if (!isInt(merged.maxConcurrentRuns, 1, 10)) throw invalid('maxConcurrentRuns must be an integer between 1 and 10');
-  return { dailyCostCapUsd: cap, maxConcurrentRuns: merged.maxConcurrentRuns };
+  return { dailyCostCapUsd: cap, runCostCapUsd: runCap, maxConcurrentRuns: merged.maxConcurrentRuns };
+}
+
+// A hand-edited settings field that fails validation falls back to its
+// default on its own: reading no pilots would make the supervisor close every
+// run in flight as belonging to a deleted pilot.
+function hydrateSettings(rawSettings) {
+  const given = rawSettings && typeof rawSettings === 'object' ? rawSettings : {};
+  try {
+    return normalizeSettings({}, { ...DEFAULT_SETTINGS, ...given });
+  } catch {
+    const settings = { ...DEFAULT_SETTINGS };
+    for (const key of Object.keys(DEFAULT_SETTINGS)) {
+      if (!(key in given)) continue;
+      try {
+        settings[key] = normalizeSettings({ [key]: given[key] }, DEFAULT_SETTINGS)[key];
+      } catch { /* keep the default */ }
+    }
+    return settings;
+  }
 }
 
 function hydrate(raw) {
-  const settings = normalizeSettings({}, { ...DEFAULT_SETTINGS, ...(raw?.settings || {}) });
+  const settings = hydrateSettings(raw?.settings);
   const pilots = Array.isArray(raw?.pilots) ? raw.pilots : [];
   return { settings, pilots };
 }
@@ -183,8 +212,6 @@ export function createAutopilotStore({ filePath = defaultAutopilotsPath(), idImp
     try {
       return hydrate(await readJson(filePath, null));
     } catch {
-      // A settings block that fails validation (hand-edited) must not make the
-      // whole store unreadable.
       return { settings: { ...DEFAULT_SETTINGS }, pilots: [] };
     }
   }

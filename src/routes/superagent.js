@@ -33,6 +33,7 @@ const BAD_REQUEST = new Set([
   'ERR_UNKNOWN_WORKFLOW', 'ERR_INVALID_WORKFLOW', 'ERR_INVALID_REQUEST', 'ERR_INVALID_BRANCH',
   'ERR_INVALID_ATTACHMENT', 'ERR_FOLDER_DIRTY', 'ERR_FOLDER_BUSY_GIT', 'ERR_FOLDER_ON_JOB_BRANCH', 'ERR_FOLDER_CHANGED',
   'ERR_FEEDBACK_UNSUPPORTED', 'ERR_INVALID_FOLDER', 'ERR_INVALID_TEMPLATE', 'ERR_MERGE_UNAVAILABLE',
+  'ERR_UNATTENDED_NOT_ALLOWED',
 ]);
 
 function statusFor(err) {
@@ -91,6 +92,9 @@ function validateCreate(body) {
   }
   if (body.inPlace !== undefined && (!Array.isArray(body.inPlace) || body.inPlace.some((p) => typeof p !== 'string'))) {
     return { code: 'ERR_INVALID_REQUEST', error: 'inPlace must be a list of folder paths' };
+  }
+  if (body.acknowledgeUnattended !== undefined && typeof body.acknowledgeUnattended !== 'boolean') {
+    return { code: 'ERR_INVALID_REQUEST', error: 'acknowledgeUnattended must be true or false' };
   }
   if (body.commitTests !== undefined && typeof body.commitTests !== 'boolean') {
     return { code: 'ERR_INVALID_REQUEST', error: 'commitTests must be true or false' };
@@ -403,6 +407,7 @@ export function registerSuperagentRoutes(router, { host, registry, readArtifactI
         inPlace: body.inPlace ?? [],
         attachments: (body.attachments ?? []).map(({ n, name, type, data }) => ({ n, name, type, bytes: Buffer.from(data, 'base64') })),
         ...(body.commitTests !== undefined && { commitTests: body.commitTests }),
+        acknowledgeUnattended: body.acknowledgeUnattended === true,
       }));
       return respondJson(res, 200, jobSummary(job));
     } catch (err) {
@@ -532,6 +537,15 @@ export function registerSuperagentRoutes(router, { host, registry, readArtifactI
       if (found?.status === 'found') return respondJson(res, 200, { claudeSessionId: found.claudeSessionId, cwd: found.cwd });
       if (found?.status === 'ambiguous') throw coded('ERR_TRANSCRIPT_AMBIGUOUS', 'more than one transcript matches this attempt');
       throw coded('ERR_TRANSCRIPT_MISSING', 'no transcript was found for this attempt');
+    } catch (err) {
+      return respondError(res, err);
+    }
+  });
+
+  router.get('/api/superagent/jobs/:id/resolution', async (req, res, url, { id }) => {
+    try {
+      await readJob(host, id);
+      return respondJson(res, 200, await host.read((supervisor) => supervisor.resolutionFor(id)));
     } catch (err) {
       return respondError(res, err);
     }

@@ -46,7 +46,10 @@ export function mergeOffer(job) {
       note: `Not merged on accept: no parent branch was recorded for ${missing.join(', ') || 'this job'} (the job was created before merge on accept existed, or started from a detached HEAD).`,
     };
   }
-  return { available: true, default: job.mergeOnAccept === true, repos, note: null };
+  // A merge agent's resolution under review came from an accept with merge
+  // ticked, so the box keeps it ticked whatever the workflow's default.
+  const reviewing = job.reason === 'ready-to-try' && !!job.detail?.resolution;
+  return { available: true, default: reviewing || job.mergeOnAccept === true, repos, note: null };
 }
 
 async function checkedOutAt({ git, cwd, branch }) {
@@ -66,7 +69,8 @@ async function refuseBusy({ git, folder, parent }) {
 }
 
 // Merges `branch` into the repo's parent, or `source` (a merge agent's
-// resolution commit, which already contains `branch`) when given. Returns what
+// resolution commit, which the caller has checked still contains `branch`)
+// when given. Returns what
 // undoMerge needs; throws ERR_MERGE_CONFLICT or ERR_MERGE_FAILED with nothing
 // left changed.
 export async function mergeRepo({ git = defaultGit, repo, branch, tempDir, source = null }) {
@@ -139,11 +143,33 @@ export async function undoMerge({ git = defaultGit, repo, result, branch }) {
   return true;
 }
 
-export async function pushParent({ git = defaultGit, cwd, parent, timeoutMs = PUSH_TIMEOUT_MS }) {
+// Commits the parent already had at `before` (its tip before the job was
+// merged) that its upstream lacks: pushing would publish them with the job.
+// Null when the comparison cannot be made.
+async function unpushedBefore({ git, cwd, parent, before }) {
+  const tracking = await git(['for-each-ref', '--format=%(upstream)', `refs/heads/${parent}`], { cwd });
+  const upstream = tracking.code === 0 ? out(tracking) : '';
+  if (!upstream) return { upstream: null, count: null };
+  const count = await git(['rev-list', '--count', `${upstream}..${before}`], { cwd });
+  return { upstream, count: count.code === 0 ? Number(out(count)) : null };
+}
+
+const shortRef = (ref) => ref.replace(/^refs\/(remotes|heads)\//, '');
+
+export async function pushParent({ git = defaultGit, cwd, parent, before = null, timeoutMs = PUSH_TIMEOUT_MS }) {
   const remote = await git(['config', '--get', `branch.${parent}.remote`], { cwd });
   const ref = await git(['config', '--get', `branch.${parent}.merge`], { cwd });
   if (remote.code !== 0 || !out(remote) || ref.code !== 0 || !out(ref)) {
     return { pushed: false, error: `${parent} has no upstream branch, so it was not pushed; push it by hand` };
+  }
+  if (before) {
+    const { upstream, count } = await unpushedBefore({ git, cwd, parent, before });
+    if (count === null) {
+      return { pushed: false, error: `could not compare ${parent} with ${upstream ? shortRef(upstream) : 'its upstream'} before the merge, so it was not pushed; push it by hand once you have checked what it would publish` };
+    }
+    if (count > 0) {
+      return { pushed: false, error: `${parent} already had ${count} commit${count === 1 ? '' : 's'} not on ${shortRef(upstream)} before the merge, so it was not pushed: they are not the job's and would have gone out with it. Push it by hand once you have checked them` };
+    }
   }
   const res = await git(['push', out(remote), `refs/heads/${parent}:${out(ref)}`], { cwd, env: PUSH_ENV, signal: AbortSignal.timeout(timeoutMs) });
   if (res.aborted) return { pushed: false, error: `git push of ${parent} did not finish within ${Math.round(timeoutMs / 1000)} s (sign-in prompts are off); push it by hand` };
@@ -258,6 +284,18 @@ export async function resolutionErrors({ git = defaultGit, setups }) {
     merged.push({ repo: s.repo, commit: head });
   }
   return { errors, merged };
+}
+
+export const RESOLUTION_DIFF_MAX_CHARS = 512 * 1024;
+
+// What a merge agent decided, for the user to review before it is merged:
+// the resolution commit against git's own conflicted re-merge of its parents,
+// so lines the agent changed beyond the conflicts show up too.
+export async function showResolution({ git = defaultGit, cwd, commit, maxChars = RESOLUTION_DIFF_MAX_CHARS }) {
+  const res = await git(['-c', 'core.quotepath=false', 'show', '--remerge-diff', '--no-color', '--no-ext-diff', '--stat', '--patch', '--format=%H%n%s', commit], { cwd });
+  if (res.code !== 0) return { diff: null, truncated: false, error: `could not show the resolution ${commit.slice(0, 7)}: ${why(res)}` };
+  const truncated = res.stdout.length > maxChars;
+  return { diff: truncated ? res.stdout.slice(0, maxChars) : res.stdout, truncated, error: null };
 }
 
 // What the user runs to merge by hand, per repo: in the folder that has the
