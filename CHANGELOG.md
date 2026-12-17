@@ -3,13 +3,34 @@
 All notable changes to this project are documented here.
 
 ## [Unreleased]
-- Antigravity: auto-continue after a rate limit is now available
 - Auto-pilot: scheduled unattended sessions, with a Pilots and Logs pane, a daily spend cap and failure back-off
 - Superagent: a tab that runs a job (brainstorm, spec, plan, implement, test) through a workflow in git worktrees, with Automatic, Semi-Automatic and Guided modes, templates, attachments and merge on accept
 - Home page: sessions grouped by day and folder, job cards with stage bars, Running now, and command pills
 - Superagent: accept never pushes a parent branch that already had unpushed commits; a merge agent's resolution comes back to Ready to try for review before it is merged and pushed
 - Superagent: the first job asks for a one-time opt-in to unattended workers; an optional per-job spend cap (`budget.perJobUsd`) stops a job, and a hidden Claude default account blocks launches
 - Auto-pilot: new pilots start switched off, a new or changed run gate must be confirmed, an optional per-run spend cap, the daily cap counts runs in flight, and pilots on a hidden account are skipped
+
+## [0.4.1]
+- Antigravity: auto-continue after a rate limit is now available, including
+  after an individual quota hit (the Resets in countdown is read from the
+  quota reply or error)
+- Antigravity: Plan usage counts requests from agy transcripts instead of
+  showing "None recorded"
+- Changes tab: files are grouped in a collapsible folder tree with rolled-up
+  edit and line totals
+- Accounts: Settings > Server can hide providers and accounts everywhere
+  (launcher, plan usage, stats, auto-chain); running sessions keep working
+- Plan usage: the request chart covers a rolling 7 days ending today, and
+  quota bars mark the even-pace position
+- Stats: a Claude projects folder shared between accounts is counted once,
+  with usage credited to the session-owner account
+- Pricing: gpt-5.6-sol and the gpt-5.6 alias updated; gpt-6.3-astra added
+- Session list: a signed-out page no longer shows "undefined sessions"
+- Windows launcher: stops orphaned servers from holding the port, replaces
+  only this repo's server, and passes its exit code through
+- Codex on Windows: the first PATH directory wins, so npm codex.cmd beats a
+  later codex.exe
+- Dependencies: Claude Agent SDK 0.3.351
 
 ## [0.4.0]
 - Antigravity: new fourth provider (`agy acp`), with resume and transcripts,
