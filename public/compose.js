@@ -68,6 +68,7 @@ export function initCompose({ textarea, sendButton, onSend, resizeHandle, stream
 
   textarea.addEventListener('keydown', (event) => {
     if (event.key === 'Enter') {
+      if (event.isComposing) return;
       if (event.shiftKey) return; // newline, let it through
       event.preventDefault();
       // Empty box + a live suggestion: Enter accepts and sends in one step

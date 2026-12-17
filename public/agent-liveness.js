@@ -7,7 +7,7 @@ const POLL_MS = 2000;
 const STALL_POLLS_BEFORE_DONE = 4; // matches detail-pane.js's AGENT_STALL_POLLS_BEFORE_STOP - same "no growth in ~8s" heuristic, so the two views can't disagree about the same subagent
 
 export function createAgentLivenessTracker({ onChange, getSubscription = () => null } = {}) {
-  const tracked = new Map(); // toolUseId -> { claudeSessionId, timer, lastMtimeMs, stallCount }
+  const tracked = new Map(); // toolUseId -> { claudeSessionId, subscription, timer, abortController, lastMtimeMs, stallCount }
 
   function notify() {
     onChange?.(tracked.size);
@@ -17,7 +17,14 @@ export function createAgentLivenessTracker({ onChange, getSubscription = () => n
   // callers don't need to guard against that themselves.
   function track(claudeSessionId, toolUseId) {
     if (!claudeSessionId || !toolUseId || tracked.has(toolUseId)) return;
-    tracked.set(toolUseId, { claudeSessionId, subscription: getSubscription(), timer: null, lastMtimeMs: null, stallCount: 0 });
+    tracked.set(toolUseId, {
+      claudeSessionId,
+      subscription: getSubscription(),
+      timer: null,
+      abortController: new AbortController(),
+      lastMtimeMs: null,
+      stallCount: 0,
+    });
     notify();
     poll(toolUseId);
   }
@@ -28,15 +35,20 @@ export function createAgentLivenessTracker({ onChange, getSubscription = () => n
     try {
       const params = new URLSearchParams();
       if (entry.subscription) params.set('subscription', entry.subscription);
-      const res = await fetch(`/api/history/${encodeURIComponent(entry.claudeSessionId)}/agent/${encodeURIComponent(toolUseId)}?${params}`);
+      const res = await fetch(`/api/history/${encodeURIComponent(entry.claudeSessionId)}/agent/${encodeURIComponent(toolUseId)}?${params}`, {
+        signal: entry.abortController.signal,
+      });
+      if (tracked.get(toolUseId) !== entry) return;
       const data = res.ok ? await res.json() : null;
+      if (tracked.get(toolUseId) !== entry) return;
       const grew = data?.mtimeMs != null && data.mtimeMs !== entry.lastMtimeMs;
       entry.lastMtimeMs = data?.mtimeMs ?? entry.lastMtimeMs;
       entry.stallCount = grew ? 0 : entry.stallCount + 1;
     } catch {
+      if (tracked.get(toolUseId) !== entry) return;
       entry.stallCount += 1; // network hiccup counts the same as "no growth" - either way, not evidence the subagent is still working
     }
-    if (!tracked.has(toolUseId)) return; // reset() ran while this fetch was in flight
+    if (tracked.get(toolUseId) !== entry) return; // reset() (and possibly re-track()) ran while this fetch was in flight
     if (entry.stallCount >= STALL_POLLS_BEFORE_DONE) {
       tracked.delete(toolUseId);
       notify();
@@ -51,6 +63,7 @@ export function createAgentLivenessTracker({ onChange, getSubscription = () => n
   function reset() {
     for (const entry of tracked.values()) {
       if (entry.timer != null) clearTimeout(entry.timer);
+      entry.abortController.abort();
     }
     tracked.clear();
     notify();

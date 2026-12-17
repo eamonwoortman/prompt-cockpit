@@ -16,20 +16,34 @@ export function initHistoryPane({ modal, body, closeButton, titleEl, exportButto
     body: document.getElementById('historyDetailPaneBody'),
   });
 
+  let openGen = 0;
+  let openAbort = null;
+
   closeButton.addEventListener('click', close);
   modal.addEventListener('click', (event) => {
     if (event.target === modal) close();
   });
   modal.addEventListener('close', () => {
+    openGen++;
+    openAbort?.abort();
+    openAbort = null;
     body.innerHTML = '';
     detailPane.reset(body);
   });
 
   function close() {
+    openGen++;
+    openAbort?.abort();
+    openAbort = null;
     if (modal.open) modal.close();
   }
 
   async function open({ sessionId, cwd, label, provider, assistantLabel, subscription }) {
+    const myGen = ++openGen;
+    openAbort?.abort();
+    const controller = new AbortController();
+    openAbort = controller;
+
     titleEl.textContent = label || sessionId;
     body.innerHTML = '<span class="tool-pending">Loading...</span>';
     detailPane.reset(body); // clear whatever the previously-viewed session (or a failed fetch) left showing before this one's data arrives
@@ -39,9 +53,11 @@ export function initHistoryPane({ modal, body, closeButton, titleEl, exportButto
     appendOperatorQuery(qs);
     if (exportButton) exportButton.href = `/api/history/${sessionId}/markdown?${qs}`;
     try {
-      const res = await fetch(`/api/history/${sessionId}?${qs}`);
+      const res = await fetch(`/api/history/${sessionId}?${qs}`, { signal: controller.signal });
+      if (myGen !== openGen) return;
       if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || res.statusText);
       const { messages } = await res.json();
+      if (myGen !== openGen) return;
       body.innerHTML = '';
       resetStreamView(body);
       // No onRewindClick, no file checkpointing, turn numbering not reliable
@@ -66,6 +82,7 @@ export function initHistoryPane({ modal, body, closeButton, titleEl, exportButto
         body.replaceChildren(empty);
       }
     } catch (err) {
+      if (myGen !== openGen || err?.name === 'AbortError') return;
       // err.message is usually just a UUID (src/routes/history.js's error
       // field), but it's still server/SDK-originated text, not a literal -
       // build this via textContent rather than innerHTML like every other
@@ -78,6 +95,8 @@ export function initHistoryPane({ modal, body, closeButton, titleEl, exportButto
       bodyText.textContent = `Could not load history: ${String((err && err.message) || err)}`;
       wrap.append(bodyText);
       body.replaceChildren(wrap);
+    } finally {
+      if (openAbort === controller) openAbort = null;
     }
   }
 

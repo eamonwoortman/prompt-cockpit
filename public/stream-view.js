@@ -74,6 +74,7 @@ function scheduleMarkdownRender(container, body, text, forceNow) {
 const seenInitByContainer = new WeakMap();
 const groupsByContainer = new WeakMap(); // container -> group[]
 const openGroupByContainer = new WeakMap(); // container -> the currently-accumulating group, if any
+const renderGenByContainer = new WeakMap(); // container -> generation bumped on resetStreamView
 // delegate-view.js takes appendBlock/closeGroup as constructor params
 // instead of importing this module back (would be a cycle). Both are
 // function declarations further down, fully hoisted before this runs.
@@ -105,6 +106,7 @@ const SILENT_SYSTEM_SUBTYPES = new Set([
 // after clearing the container) so stale block references from a previous
 // session don't linger.
 export function resetStreamView(container) {
+  renderGenByContainer.set(container, (renderGenByContainer.get(container) || 0) + 1);
   groupsByContainer.set(container, []);
   openGroupByContainer.delete(container);
   seenInitByContainer.delete(container);
@@ -130,12 +132,20 @@ const HISTORY_RENDER_CHUNK_SIZE = 150;
 // state doesn't clear early.
 export function prependHistory(container, messages, options = {}) {
   if (!groupsByContainer.has(container)) resetStreamView(container);
+  const gen = renderGenByContainer.get(container);
 
   const fragment = document.createDocumentFragment();
 
   return new Promise((resolve) => {
     let i = 0;
     function renderChunk() {
+      if (renderGenByContainer.get(container) !== gen) {
+        groupsByContainer.delete(fragment);
+        openGroupByContainer.delete(fragment);
+        resetToolCallStore(fragment);
+        resolve(false);
+        return;
+      }
       const end = Math.min(i + HISTORY_RENDER_CHUNK_SIZE, messages.length);
       for (; i < end; i++) {
         // Forced true regardless of what the caller passed - this whole
@@ -153,8 +163,15 @@ export function prependHistory(container, messages, options = {}) {
     renderChunk();
 
     function finish() {
+      if (renderGenByContainer.get(container) !== gen) {
+        groupsByContainer.delete(fragment);
+        openGroupByContainer.delete(fragment);
+        resetToolCallStore(fragment);
+        resolve(false);
+        return;
+      }
       insertRenderedHistory(container, fragment);
-      resolve();
+      resolve(true);
     }
   });
 }
@@ -198,7 +215,7 @@ function insertRenderedHistory(container, fragment) {
 // timestamp field at all). history-pane.js passes no receivedAtMs, so a
 // transcript with no recorded timestamp shows none rather than a
 // fabricated "just now".
-export function renderMessage(container, message, { onRewindClick, hasFileCheckpointing = true, turnIndexUnreliable = false, turnPointIndex = null, assistantLabel = 'Claude', rewindLabel, receivedAtMs = null, historical = false, onSelectToolCall, onOpenAgentTab, onToolCallStarted, onToolResultArrived, onShowDelegatedTrace } = {}) {
+export function renderMessage(container, message, { onRewindClick, hasFileCheckpointing = true, turnIndexUnreliable = false, turnPointIndex = null, assistantLabel = 'Claude', rewindLabel, receivedAtMs = null, historical = false, onSelectToolCall, onOpenAgentTab, onToolCallStarted, onToolResultArrived, onToolOutput, onShowDelegatedTrace } = {}) {
   if (!groupsByContainer.has(container)) resetStreamView(container);
 
   const parsed = message.timestamp ? Date.parse(message.timestamp) : NaN;
@@ -208,7 +225,7 @@ export function renderMessage(container, message, { onRewindClick, hasFileCheckp
   // tells appendToolCallRow/renderUser's tool_result handler whether
   // Date.now() is a real per-block timestamp (live) or meaningless
   // ("whenever this batch render loop happened to run").
-  const toolOpts = { historical, onSelectToolCall, onOpenAgentTab, onToolCallStarted, onToolResultArrived };
+  const toolOpts = { historical, onSelectToolCall, onOpenAgentTab, onToolCallStarted, onToolResultArrived, onToolOutput };
 
   switch (message.type) {
     case 'system':
@@ -337,7 +354,7 @@ function appendToolCallRow(container, block, usageInfo, parent, turnPointIndex, 
   const wrap = document.createElement('div');
   wrap.className = 'msg tool-row tool-row-pending';
   wrap.setAttribute('role', 'button');
-  wrap.tabIndex = -1;
+  wrap.tabIndex = 0;
   wrap.dataset.toolKind = classifyTool(block.name);
   wrap.dataset.toolCallId = block.id;
   if (turnPointIndex != null) wrap.dataset.turnPoint = String(turnPointIndex);
@@ -377,7 +394,7 @@ function appendToolCallRow(container, block, usageInfo, parent, turnPointIndex, 
   // in the detail pane's Agent tab instead of the normal tabs, which never
   // have its live tool calls.
   if (block.name === 'Agent') wrap.classList.add('tool-row-agent');
-  wrap.addEventListener('click', (e) => {
+  const activateRow = (e) => {
     e.stopPropagation(); // don't also toggle the enclosing group
     if (block.name === 'Agent' && toolOpts.onOpenAgentTab) {
       toolOpts.onOpenAgentTab(block);
@@ -385,6 +402,12 @@ function appendToolCallRow(container, block, usageInfo, parent, turnPointIndex, 
     }
     const liveContainer = wrap.closest('#stream') || wrap.closest('#historyBody');
     toolOpts.onSelectToolCall?.(liveContainer || container, block.id);
+  };
+  wrap.addEventListener('click', activateRow);
+  wrap.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter' && e.key !== ' ') return;
+    e.preventDefault();
+    activateRow(e);
   });
 
   const record = createToolCallRecord(container, {
@@ -802,6 +825,8 @@ function openGroup(container, firedAtMs = null) {
 
   const wrap = document.createElement('div');
   wrap.className = 'msg group collapsible';
+  wrap.setAttribute('role', 'button');
+  wrap.tabIndex = 0;
   wrap.setAttribute('aria-expanded', 'true');
   const roleRow = document.createElement('div');
   roleRow.className = 'role';
@@ -836,6 +861,12 @@ function openGroup(container, firedAtMs = null) {
   wrap.classList.add('expanded'); // groups open by default
   wrap._group = group; // lets updateToolCallRow reach the group from a row
   wrap.addEventListener('click', () => setGroupExpanded(group, !group.expanded));
+  wrap.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter' && e.key !== ' ') return;
+    if (e.target && e.target !== wrap && e.target.closest?.('.tool-row')) return;
+    e.preventDefault();
+    setGroupExpanded(group, !group.expanded);
+  });
 
   openGroupByContainer.set(container, group);
   const list = groupsByContainer.get(container) || [];

@@ -83,6 +83,9 @@ export function initChainUi({
   let optionsKey = '';
   let list = [];
   let options = [];
+  let currentAction = 'none';
+  let logGen = 0;
+  let lastSessionId;
 
   permissionSelect.innerHTML = '';
   for (const [value, label] of PERMISSION_LABELS) {
@@ -95,6 +98,7 @@ export function initChainUi({
   function showError(message) {
     errorEl.textContent = message || '';
     errorEl.hidden = !message;
+    if (!message) errorEl.dataset.fromSummary = '';
   }
 
   function fill(select, opts) {
@@ -188,17 +192,24 @@ export function initChainUi({
     showError('');
     const rateLimitAction = actionSelect.value;
     if ((rateLimitAction === 'ask' || rateLimitAction === 'chain') && list.length === 0) {
+      actionSelect.value = currentAction || 'none';
+      awayRow.hidden = actionSelect.value !== 'chain';
       showError('Add at least one account to the chain list first.');
       return;
     }
-    const res = await post('chain-policy', { rateLimitAction, chainList: list, chainOptions: currentOptions() });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({}));
-      showError(`Could not save: ${err.error || res.statusText}`);
-      return;
+    try {
+      const res = await post('chain-policy', { rateLimitAction, chainList: list, chainOptions: currentOptions() });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        showError(`Could not save: ${err.error || res.statusText}`);
+        return;
+      }
+      currentAction = rateLimitAction;
+      const result = await res.json().catch(() => ({}));
+      if (result.persisted === false) showError('Applied to this session only: could not save it for the folder.');
+    } catch (err) {
+      showError(`Could not save: ${(err && err.message) || err}`);
     }
-    const result = await res.json().catch(() => ({}));
-    if (result.persisted === false) showError('Applied to this session only: could not save it for the folder.');
   }
 
   async function chainNow(targetValue) {
@@ -218,6 +229,8 @@ export function initChainUi({
       const { newSession } = await res.json();
       chainMenu.hidden = true;
       if (newSession) onChained(newSession);
+    } catch (err) {
+      showError(`Chain failed: ${(err && err.message) || err}`);
     } finally {
       busy = false;
       chainGoBtn.disabled = false;
@@ -226,6 +239,7 @@ export function initChainUi({
   }
 
   async function loadLog() {
+    const myGen = ++logGen;
     logEl.hidden = false;
     logEl.innerHTML = '';
     const li = document.createElement('li');
@@ -234,7 +248,9 @@ export function initChainUi({
     logEl.append(li);
     try {
       const res = await get('chain-log');
+      if (myGen !== logGen) return;
       const { entries } = await res.json();
+      if (myGen !== logGen) return;
       logEl.innerHTML = '';
       if (!entries?.length) {
         li.textContent = 'Nothing yet: no rate limit or chain has been recorded in this folder.';
@@ -248,6 +264,7 @@ export function initChainUi({
         logEl.append(row);
       }
     } catch {
+      if (myGen !== logGen) return;
       logEl.innerHTML = '';
       li.textContent = 'Could not read the chain log.';
       logEl.append(li);
@@ -281,11 +298,21 @@ export function initChainUi({
   // Idempotent: runs on every session summary, so a choice changed in another
   // tab (or an offer raised server-side) shows up here without a refresh.
   function render(next, { supportsRateLimits }) {
+    const nextId = next?.id ?? null;
+    if (nextId !== lastSessionId) {
+      lastSessionId = nextId;
+      logGen++;
+      logEl.hidden = true;
+      logEl.innerHTML = '';
+      if (errorEl.dataset.fromSummary !== '1') showError('');
+    }
     session = next;
     refreshTargets();
     settingsRows.hidden = !supportsRateLimits;
     const active = document.activeElement;
-    if (active !== actionSelect) actionSelect.value = next.autoContinue ? 'wait' : (next.rateLimitAction || 'none');
+    const serverAction = next.autoContinue ? 'wait' : (next.rateLimitAction || 'none');
+    currentAction = serverAction;
+    if (active !== actionSelect) actionSelect.value = serverAction;
     if (active !== listEl && !listEl.contains(active)) {
       list = Array.isArray(next.chainList) ? next.chainList.map((t) => ({ ...t })) : [];
       renderList();

@@ -29,12 +29,11 @@
         <path class="app-logo-panels" d="M9 34h8m14 0h8"/>
       </svg>
     </h1>
-    <button type="button" id="sessionLabel"></button>
+    <button type="button" id="sessionLabel" class="session-chrome"></button>
     <span id="sessionLabelError" class="mcp-error" hidden></span>
     <span id="modelBadge" class="model-badge session-chrome" hidden title="Model / reasoning effort / thinking budget in use"></span>
     <span id="rateLimitBanner" class="rate-limit-banner session-chrome" hidden></span>
     <button type="button" id="chainOfferBtn" class="btn session-chrome" hidden title="Continue this session's work in a new session on your chain target"></button>
-    <span id="chainError" class="mcp-error" hidden></span>
     <div class="spacer"></div>
     <label id="autoContinueLabel" class="session-chrome" hidden title="When the plan usage limit rejects a turn, automatically send Continue once it resets">
       <input type="checkbox" id="autoContinueBtn" /> Auto-continue
@@ -378,7 +377,7 @@
           <button type="button" class="settings-tab" data-settings-tab="display" role="tab" aria-selected="false" title="Display and thinking settings">Display</button>
           <button type="button" class="settings-tab" data-settings-tab="mcp" role="tab" aria-selected="false" title="MCP server settings">MCP</button>
           <button type="button" class="settings-tab" data-settings-tab="plugins" role="tab" aria-selected="false" title="Plugin settings">Plugins</button>
-          <button type="button" class="settings-tab" data-settings-tab="stats" role="tab" aria-selected="false" title="Local usage stats across Claude, Grok, and Codex sessions">Stats</button>
+          <button type="button" class="settings-tab" data-settings-tab="stats" role="tab" aria-selected="false" title="Local usage stats across Claude, Grok, Codex, and Antigravity sessions">Stats</button>
           <button type="button" id="settingsPlanUsageTab" class="settings-tab" data-settings-tab="plan-usage" role="tab" aria-selected="false" aria-controls="settingsPlanUsage">Plan usage</button>
         </div>
 
@@ -479,6 +478,7 @@
               <ul id="chainLogEl" class="settings-list" hidden></ul>
             </div>
           </div>
+          <div id="chainError" class="mcp-error" hidden></div>
           <div class="settings-row">
             <span>Diagnostics</span>
             <button type="button" id="reportStuckBtn" class="btn session-chrome" title="Copy a diagnostic snapshot of the live session state (for reporting a stuck spinner or similar)">🐛 Report state</button>
@@ -661,7 +661,7 @@
               <button type="button" class="btn" data-stats-view="activity" aria-controls="statsActivity" aria-pressed="true">Activity</button>
               <button type="button" class="btn" data-stats-view="cost" aria-controls="statsCost" aria-pressed="false">Cost by model</button>
             </div>
-            <p class="mcp-note">Based on local Claude, Grok, and Codex session files. Codex can include thread activity when token records are unavailable.</p>
+            <p class="mcp-note">Based on local Claude, Grok, Codex, and Antigravity session files. Codex can include thread activity when token records are unavailable.</p>
             <p id="statsStatus" role="status" hidden></p>
             <section id="statsActivity" aria-label="Activity"></section>
             <section id="statsCost" aria-label="Cost by model" hidden></section>

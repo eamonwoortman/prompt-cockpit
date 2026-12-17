@@ -113,9 +113,21 @@ export function initDetailPane({ panel, headerLabel, followLiveBtn, tabButtons, 
   // Explicit click on a row - always pins, whether the row clicked is the
   // live one or a historical one. Re-clicking the already-pinned row is a
   // harmless no-op (same record, re-renders identically).
+  function makeKeyboardClickable(el, onClick) {
+    el.tabIndex = 0;
+    el.setAttribute('role', 'button');
+    el.addEventListener('click', onClick);
+    el.addEventListener('keydown', (event) => {
+      if (event.key !== 'Enter' && event.key !== ' ') return;
+      event.preventDefault();
+      el.click();
+    });
+  }
+
   function selectToolCall(container, id) {
     const record = getToolCallRecord(container, id);
     if (!record) return;
+    stopAgentPoll();
     textView = null; // clicking a tool row always exits text mode, if it was showing
     pinnedId = id;
     currentContainer = container;
@@ -527,7 +539,7 @@ export function initDetailPane({ panel, headerLabel, followLiveBtn, tabButtons, 
         if (showEdits) cell(tr, String(s.edits));
         cell(tr, s.counted ? `+${s.added}` : '', 'changes-add');
         cell(tr, s.counted ? `-${s.removed}` : '', 'changes-del');
-        tr.addEventListener('click', () => {
+        makeKeyboardClickable(tr, () => {
           if (collapsedChangeDirs.has(dir.key)) collapsedChangeDirs.delete(dir.key);
           else collapsedChangeDirs.add(dir.key);
           render();
@@ -542,7 +554,7 @@ export function initDetailPane({ panel, headerLabel, followLiveBtn, tabButtons, 
         if (showEdits) cell(tr, String(row.edits));
         cell(tr, row.counted ? `+${row.added}` : '-', 'changes-add');
         cell(tr, row.counted ? `-${row.removed}` : '-', 'changes-del');
-        tr.addEventListener('click', row.onClick);
+        makeKeyboardClickable(tr, row.onClick);
       }
     };
     emit(root, 0);
@@ -766,7 +778,7 @@ export function initDetailPane({ panel, headerLabel, followLiveBtn, tabButtons, 
     statusEl.className = 'agent-status';
     statusEl.textContent = 'connecting…';
     statusEl.title = 'Click to resume auto-refresh once stopped';
-    statusEl.addEventListener('click', () => {
+    makeKeyboardClickable(statusEl, () => {
       if (!agent || agent.pollId !== pollId || !agent.stopped) return;
       agent.stopped = false;
       agent.stallCount = 0;
@@ -782,7 +794,7 @@ export function initDetailPane({ panel, headerLabel, followLiveBtn, tabButtons, 
     agent = {
       claudeSessionId, toolUseId, label: label || '', subscription: getSubscription(),
       renderedCount: 0, lastMtimeMs: null, stallCount: 0, stopped: false,
-      timer: null, pollId, statusEl, streamEl, container,
+      timer: null, abortController: null, pollId, statusEl, streamEl, container,
     };
     if (agentTabButton) agentTabButton.hidden = false;
     setActiveTab('agent');
@@ -790,28 +802,35 @@ export function initDetailPane({ panel, headerLabel, followLiveBtn, tabButtons, 
   }
 
   async function agentPoll(pollId) {
-    if (!agent || agent.pollId !== pollId) return; // superseded by a newer showAgent() call
+    if (!agent || agent.pollId !== pollId || agent.stopped) return; // superseded by a newer showAgent() call or stopped
     if (!agent.claudeSessionId || !agent.toolUseId) {
       agent.statusEl.textContent = 'missing session/tool id';
       return;
     }
+    if (agent.abortController) agent.abortController.abort();
+    const controller = new AbortController();
+    agent.abortController = controller;
     let data;
     try {
       const params = new URLSearchParams();
       if (agent.subscription) params.set('subscription', agent.subscription);
-      const res = await fetch(`/api/history/${encodeURIComponent(agent.claudeSessionId)}/agent/${encodeURIComponent(agent.toolUseId)}?${params}`);
+      const res = await fetch(`/api/history/${encodeURIComponent(agent.claudeSessionId)}/agent/${encodeURIComponent(agent.toolUseId)}?${params}`, {
+        signal: controller.signal,
+      });
       if (!res.ok) {
         const errBody = await res.json().catch(() => ({}));
         throw new Error(errBody.error || res.statusText);
       }
       data = await res.json();
     } catch (err) {
-      if (!agent || agent.pollId !== pollId) return; // showAgent() moved on while this fetch was in flight
+      if (!agent || agent.pollId !== pollId || agent.stopped || controller.signal.aborted) return; // showAgent() moved on or stopped while this fetch was in flight
       agent.statusEl.textContent = `error: ${err.message || err}`;
       scheduleAgentPoll(pollId);
       return;
+    } finally {
+      if (agent && agent.abortController === controller) agent.abortController = null;
     }
-    if (!agent || agent.pollId !== pollId) return;
+    if (!agent || agent.pollId !== pollId || agent.stopped || controller.signal.aborted) return;
 
     if (data.meta) {
       const desc = data.meta.description || data.meta.agentType || 'Agent';
@@ -853,8 +872,17 @@ export function initDetailPane({ panel, headerLabel, followLiveBtn, tabButtons, 
   }
 
   function stopAgentPoll() {
-    if (agent && agent.timer != null) clearTimeout(agent.timer);
-    if (agent) agent.timer = null;
+    if (!agent) return;
+    if (agent.timer != null) clearTimeout(agent.timer);
+    agent.timer = null;
+    if (agent.abortController) {
+      agent.abortController.abort();
+      agent.abortController = null;
+    }
+    if (!agent.stopped) {
+      agent.stopped = true;
+      agent.statusEl.textContent = `${agent.renderedCount} message${agent.renderedCount === 1 ? '' : 's'} · paused - click to resume`;
+    }
   }
 
   // Local helper, distinct from stream-view.js's exported isScrolledToBottom
@@ -891,6 +919,7 @@ export function initDetailPane({ panel, headerLabel, followLiveBtn, tabButtons, 
     enabled = next;
     panel.classList.toggle('enabled', enabled);
     if (enabled) render();
+    else stopAgentPoll();
     syncOffset();
   }
 

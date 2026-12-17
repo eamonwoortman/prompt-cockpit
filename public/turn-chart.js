@@ -340,6 +340,7 @@ export function initTurnChart({ panel, svg, axisEl, axisRightEl, initialAxisPosi
     enabled = next;
     panel.hidden = !enabled;
     if (enabled) render();
+    else selectIndex(null);
   }
 
   // Generalized from the old xToFrac (which only ever measured against

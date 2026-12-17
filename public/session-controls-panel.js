@@ -61,9 +61,13 @@ export function initSessionControlsPanel({
     }
   });
 
+  let refreshGen = 0;
+
   async function refreshPermissionRulesList() {
-    permissionRulesListEl.innerHTML = '';
+    const myGen = ++refreshGen;
     const result = await getPermissionRules().catch(() => null); // offline/blocked - list just stays empty until the next open, not fatal
+    if (myGen !== refreshGen) return;
+    permissionRulesListEl.innerHTML = '';
     if (!result) return;
     for (const rule of result.allow || []) {
       const li = document.createElement('li');

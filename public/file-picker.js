@@ -23,6 +23,8 @@ export function initFilePicker({ textarea, dropdown, getSessionId, getSessionTok
   let activeFolderIndex = 0; // which virtualFolders entry the right pane is showing
   let rightActiveIndex = -1; // keyboard-highlighted row within the right pane
   let atStart = -1; // index of the `@` that opened the current query
+  let fetchGen = 0;
+  let fetchAbort = null;
 
   let pasteStart = 0; // caret position just before the latest paste
 
@@ -65,21 +67,37 @@ export function initFilePicker({ textarea, dropdown, getSessionId, getSessionTok
   async function fetchSuggestions(query) {
     const id = getSessionId();
     if (!id) return;
+    const myGen = ++fetchGen;
+    fetchAbort?.abort();
+    const controller = new AbortController();
+    fetchAbort = controller;
+
     const customFolders = getCustomFolders ? getCustomFolders() : [];
-    virtualFolders = [LOCAL_FOLDER, ...customFolders.map((f) => ({ label: f.label, icon: '📂', source: f.id }))];
-    if (activeFolderIndex >= virtualFolders.length) activeFolderIndex = 0; // a folder got removed mid-session
+    const nextVirtualFolders = [LOCAL_FOLDER, ...customFolders.map((f) => ({ label: f.label, icon: '📂', source: f.id }))];
     const params = new URLSearchParams({ q: query });
     if (customFolders.length > 0) {
       params.set('folders', JSON.stringify(customFolders.map((f) => ({ id: f.id, path: f.path }))));
     }
-    const res = await fetch(`/api/sessions/${id}/file-suggestions?${params}`, {
-      headers: { authorization: `Bearer ${getSessionToken()}` },
-    });
-    if (!res.ok) return close();
-    allResults = await res.json();
-    rightActiveIndex = currentRightItems().length > 0 ? 0 : -1;
-    open();
-    render();
+    try {
+      const res = await fetch(`/api/sessions/${id}/file-suggestions?${params}`, {
+        headers: { authorization: `Bearer ${getSessionToken()}` },
+        signal: controller.signal,
+      });
+      if (myGen !== fetchGen) return;
+      if (!res.ok) return close();
+      const results = await res.json();
+      if (myGen !== fetchGen) return;
+      virtualFolders = nextVirtualFolders;
+      if (activeFolderIndex >= virtualFolders.length) activeFolderIndex = 0; // a folder got removed mid-session
+      allResults = results;
+      rightActiveIndex = currentRightItems().length > 0 ? 0 : -1;
+      open();
+      render();
+    } catch {
+      // Aborted or network error - ignore so stale/aborted fetches never reopen or clobber newer results
+    } finally {
+      if (fetchAbort === controller) fetchAbort = null;
+    }
   }
 
   function open() {
@@ -199,6 +217,9 @@ export function initFilePicker({ textarea, dropdown, getSessionId, getSessionTok
 
   function close() {
     clearTimeout(debounceTimer); // a pending search would reopen the dropdown
+    fetchGen++;
+    fetchAbort?.abort();
+    fetchAbort = null;
     isOpen = false;
     dropdown.classList.remove('show');
     foldersEl.innerHTML = '';

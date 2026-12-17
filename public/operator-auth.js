@@ -49,9 +49,23 @@ export function appendOperatorQuery(searchParams) {
 
 const origFetch = window.fetch.bind(window);
 window.fetch = function patchFetch(input, init = {}) {
-  const url = typeof input === 'string' ? input : input && input.url;
-  if (url && url.includes('/api/')) {
-    const headers = new Headers(init.headers || {});
+  const url = typeof input === 'string'
+    ? input
+    : (typeof URL !== 'undefined' && input instanceof URL ? input.href : input && input.url);
+  let isSameOriginApi = false;
+  if (url) {
+    try {
+      const origin = typeof location !== 'undefined' && location?.origin ? location.origin : 'http://localhost';
+      const parsed = new URL(url, origin);
+      isSameOriginApi = parsed.origin === origin && parsed.pathname.startsWith('/api/');
+    } catch {
+      isSameOriginApi = false;
+    }
+  }
+  if (isSameOriginApi) {
+    const headers = new Headers(
+      init?.headers || (typeof Request !== 'undefined' && input instanceof Request ? input.headers : undefined),
+    );
     const token = getOperatorToken();
     if (token && !headers.has('X-Cockpit-Operator')) headers.set('X-Cockpit-Operator', token);
     init = { ...init, headers };

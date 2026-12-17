@@ -53,3 +53,50 @@ test('resolveOperatorToken mints and writes when the file is missing', () => {
   assert.equal(writes.length, 1);
   assert.match(writes[0].data, new RegExp(`^${minted}\\n$`));
 });
+
+test('patchFetch attaches X-Cockpit-Operator only to same-origin /api/ URLs and preserves Request headers', async () => {
+  const fetchCalls = [];
+  const storage = new Map([['cockpit:operatorToken', 'secret-op-token']]);
+  globalThis.location = { href: 'http://localhost:3000/', origin: 'http://localhost:3000' };
+  globalThis.localStorage = {
+    getItem: (k) => storage.get(k) ?? null,
+    setItem: (k, v) => storage.set(k, String(v)),
+    removeItem: (k) => storage.delete(k),
+  };
+  globalThis.history = { replaceState() {} };
+  globalThis.window = {
+    fetch: async (input, init) => {
+      fetchCalls.push({ input, init });
+      return { ok: true };
+    },
+  };
+
+  await import(`../public/operator-auth.js?test=${Date.now()}`);
+
+  // 1. Same-origin relative /api/ URL gets token
+  await window.fetch('/api/sessions');
+  assert.equal(new Headers(fetchCalls.at(-1).init.headers).get('X-Cockpit-Operator'), 'secret-op-token');
+
+  // 2. Same-origin absolute /api/ URL gets token
+  await window.fetch('http://localhost:3000/api/history/abc/markdown?provider=claude');
+  assert.equal(new Headers(fetchCalls.at(-1).init.headers).get('X-Cockpit-Operator'), 'secret-op-token');
+
+  // 3. Cross-origin URL containing /api/ must NOT receive token
+  await window.fetch('https://evil.example/api/sessions');
+  assert.equal(fetchCalls.at(-1).init.headers, undefined);
+
+  // 4. Same-origin non-/api/ path containing /api/ must NOT receive token
+  await window.fetch('/docs/api/readme.md');
+  assert.equal(fetchCalls.at(-1).init.headers, undefined);
+
+  // 5. Request object preserves existing headers when init.headers is omitted
+  const req = new Request('http://localhost:3000/api/sessions/1/mode', {
+    method: 'POST',
+    headers: { 'X-Custom': 'keep-me', 'Content-Type': 'application/json' },
+  });
+  await window.fetch(req);
+  const merged = new Headers(fetchCalls.at(-1).init.headers);
+  assert.equal(merged.get('X-Custom'), 'keep-me');
+  assert.equal(merged.get('Content-Type'), 'application/json');
+  assert.equal(merged.get('X-Cockpit-Operator'), 'secret-op-token');
+});

@@ -8,6 +8,7 @@ export function initApprovalPanel({
   approvalDetail,
   approveBtn,
   rejectBtn,
+  alwaysAllowBtn,
   alwaysAllowScope,
   alwaysAllowToolName,
   planReviewControls,
@@ -30,7 +31,42 @@ export function initApprovalPanel({
   let pendingApprovalRequestId = null;
   let pendingApprovalToolName = null; // gates planReviewControls/rejectBtn's label - only ExitPlanMode gets the plan-review treatment
   let pendingApprovalKind = null;
+  let questionSubmitBtn = null;
+  let questionSkipBtn = null;
+  let bannerErrorEl = null;
   const approvalQueue = [];
+
+  function ensureBannerErrorEl() {
+    if (bannerErrorEl) return bannerErrorEl;
+    if (!approvalBanner || typeof document === 'undefined') return null;
+    bannerErrorEl = document.createElement('p');
+    bannerErrorEl.className = 'mcp-error';
+    bannerErrorEl.hidden = true;
+    approvalBanner.append(bannerErrorEl);
+    return bannerErrorEl;
+  }
+
+  function clearErrors() {
+    if (gitPushErrorEl) {
+      gitPushErrorEl.hidden = true;
+      gitPushErrorEl.textContent = '';
+    }
+    if (bannerErrorEl) {
+      bannerErrorEl.hidden = true;
+      bannerErrorEl.textContent = '';
+    }
+  }
+
+  function activeActionButtons(isGitPush) {
+    const candidates = isGitPush
+      ? [gitPushAllowBtn, gitPushBlockBtn]
+      : (!questionForm?.hidden ? [questionSubmitBtn, questionSkipBtn] : [approveBtn, rejectBtn, alwaysAllowBtn]);
+    return candidates.filter(Boolean);
+  }
+
+  function setButtonsDisabled(buttons, disabled) {
+    for (const btn of buttons) btn.disabled = disabled;
+  }
 
   function updateApprovalQueueCount() {
     if (!approvalQueueCountEl) return;
@@ -55,6 +91,7 @@ export function initApprovalPanel({
   function renderBanner(request) {
     pendingApprovalRequestId = request.requestId;
     pendingApprovalKind = request.approvalKind || null;
+    clearErrors();
 
     if (pendingApprovalKind === 'git-push' && gitPushModal) {
       approvalBanner.hidden = true;
@@ -65,10 +102,6 @@ export function initApprovalPanel({
       // The same dialog serves the other command checks.
       if (gitPushTitleEl) gitPushTitleEl.textContent = request.heading || 'Confirm Git push';
       if (gitPushMessageEl) gitPushMessageEl.textContent = request.message || '';
-      if (gitPushErrorEl) {
-        gitPushErrorEl.hidden = true;
-        gitPushErrorEl.textContent = '';
-      }
       if (!gitPushModal.open) gitPushModal.showModal();
       tabChrome.setNeedsAttention(true);
       updateApprovalQueueCount();
@@ -93,6 +126,8 @@ export function initApprovalPanel({
     }
     questionForm.hidden = true;
     questionForm.innerHTML = '';
+    questionSubmitBtn = null;
+    questionSkipBtn = null;
     approvalPlain.hidden = false;
     alwaysAllowScope.value = ''; // never carry a stale scope into a different tool's request
     alwaysAllowToolName.textContent = request.toolName;
@@ -224,6 +259,8 @@ export function initApprovalPanel({
 
     actions.append(submitBtn, skipBtn);
     questionForm.append(actions);
+    questionSubmitBtn = submitBtn;
+    questionSkipBtn = skipBtn;
   }
 
   // One-off per action, not a mode change. `updatedInput` carries
@@ -232,33 +269,30 @@ export function initApprovalPanel({
   // before the SDK sees it. `message` carries the plan review's "request
   // changes" reason; server.js defaults it when omitted.
   async function sendDecision(decision, updatedInput, alwaysAllow, message) {
-    if (!pendingApprovalRequestId) return;
+    if (!pendingApprovalRequestId) return false;
     const requestId = pendingApprovalRequestId;
     const isGitPush = pendingApprovalKind === 'git-push';
-    if (isGitPush) {
-      if (gitPushAllowBtn) gitPushAllowBtn.disabled = true;
-      if (gitPushBlockBtn) gitPushBlockBtn.disabled = true;
-    }
+    const actionButtons = activeActionButtons(isGitPush);
+    clearErrors();
+    setButtonsDisabled(actionButtons, true);
     try {
       const response = await postDecision({ requestId, decision, updatedInput, alwaysAllow, message });
-      if (isGitPush && response?.ok === false) {
+      if (response?.ok === false) {
         const body = await response.json().catch(() => ({}));
         throw new Error(body.error || `server returned ${response.status}`);
       }
     } catch (err) {
-      if (!isGitPush) throw err;
-      if (gitPushErrorEl) {
-        gitPushErrorEl.textContent = `Couldn't send your choice: ${err.message || err}`;
-        gitPushErrorEl.hidden = false;
+      const errorEl = isGitPush ? gitPushErrorEl : ensureBannerErrorEl();
+      if (errorEl) {
+        errorEl.textContent = `Couldn't send your choice: ${err?.message || err}`;
+        errorEl.hidden = false;
       }
-      return;
+      return false;
     } finally {
-      if (isGitPush) {
-        if (gitPushAllowBtn) gitPushAllowBtn.disabled = false;
-        if (gitPushBlockBtn) gitPushBlockBtn.disabled = false;
-      }
+      setButtonsDisabled(actionButtons, false);
     }
     remove(requestId);
+    return true;
   }
 
   function formatApprovalDetail(request) {
@@ -290,10 +324,13 @@ export function initApprovalPanel({
       updateApprovalQueueCount();
       return;
     }
+    clearErrors();
     approvalBanner.hidden = true;
     if (pendingApprovalKind === 'git-push' && gitPushModal?.open) gitPushModal.close();
     questionForm.hidden = true;
     questionForm.innerHTML = '';
+    questionSubmitBtn = null;
+    questionSkipBtn = null;
     alwaysAllowScope.value = '';
     planReviewControls.hidden = true;
     pendingApprovalRequestId = null;
@@ -308,13 +345,13 @@ export function initApprovalPanel({
     // is cleared once the request is gone, and reading it after the await
     // would race a fast-arriving next approval request for a different tool.
     const note = pendingApprovalToolName === 'ExitPlanMode' ? planNoteText.value.trim() : '';
-    sendDecision('allow', undefined, alwaysAllowScope.value || undefined).then(() => {
+    sendDecision('allow', undefined, alwaysAllowScope.value || undefined).then((sent) => {
       // Plan review's "append more before approving" - queued as
       // a real follow-up turn right after approving (same ws 'input' path
       // compose.js uses, so it lands in the visible queue if a turn's already
       // running), since an `allow` PermissionResult has no message field of
       // its own for the model to see - there's nowhere else for this to ride.
-      if (note) sendFollowUpInput(note);
+      if (sent && note) sendFollowUpInput(note);
     });
   });
 
@@ -347,10 +384,13 @@ export function initApprovalPanel({
     pendingApprovalRequestId = null;
     pendingApprovalToolName = null;
     pendingApprovalKind = null;
+    clearErrors();
     approvalBanner.hidden = true;
     if (gitPushModal?.open) gitPushModal.close();
     questionForm.hidden = true;
     questionForm.innerHTML = '';
+    questionSubmitBtn = null;
+    questionSkipBtn = null;
     updateApprovalQueueCount();
   }
 
