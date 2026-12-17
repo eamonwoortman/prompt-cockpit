@@ -12,6 +12,7 @@ import { WebSocketServer } from 'ws';
 
 import * as registry from './session-registry.js';
 import { chainRunner } from './chain.js';
+import { isHiddenTarget } from './hidden-accounts.js';
 import { createRouter } from './router.js';
 import { registerSessionRoutes, seedSessionDefaults } from './routes/sessions.js';
 import { registerHistoryRoutes } from './routes/history.js';
@@ -218,6 +219,7 @@ wss.on('connection', (ws, req, id, since) => {
 });
 
 registry.setChainRunner(chainRunner); // chain.js imports the registry, so it is injected rather than imported back
+registry.setHiddenTargetCheck(isHiddenTarget);
 
 export { server, PORT, HOST, seedSessionDefaults, shutdown, tracker, autopilot, cooldowns, superagentHost };
 

@@ -20,6 +20,13 @@ import {
   pickPermissionOption,
 } from '../src/antigravity-messages.js';
 import { costForUsage } from '../src/usage.js';
+import { getProvider } from '../src/provider-registry.js';
+
+test('antigravity sessions can re-read quota, which auto-continue needs for the reset time', () => {
+  const provider = getProvider('antigravity');
+  assert.equal(provider.supportsLiveAccountLimits({}), true);
+  assert.equal(typeof provider.readAccountLimits, 'function');
+});
 
 const NO_INSTALL = {
   pathVar: '',

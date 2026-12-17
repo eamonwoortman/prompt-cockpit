@@ -57,6 +57,20 @@ export function looksLikeRateLimit(text) {
   return typeof text === 'string' && LIMIT_PHRASES.test(text);
 }
 
+// Antigravity's quota message carries its own countdown, seen in its real logs:
+// "Individual quota reached. ... Resets in 2h19m1s." It can arrive as ordinary
+// reply text on a turn that succeeds. Anchored at the start, so a reply that
+// only quotes the message does not count.
+const QUOTA_COUNTDOWN = /^\s*(?:RESOURCE_EXHAUSTED \(code 429\):\s*)?Individual quota reached\b[\s\S]{0,200}?\bResets in (?=\d)(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?/;
+
+export function quotaCountdownMs(text) {
+  const match = typeof text === 'string' && QUOTA_COUNTDOWN.exec(text);
+  if (!match) return null;
+  const [hours, minutes, seconds] = match.slice(1).map((part) => Number(part || 0));
+  const ms = ((hours * 60 + minutes) * 60 + seconds) * 1000;
+  return ms > 0 ? ms : null;
+}
+
 // Codex reports the cause structurally (TurnError.codexErrorInfo, from its
 // generated app-server schema). The account-level ones count; a context
 // window overflow or a per-session budget does not, since another account

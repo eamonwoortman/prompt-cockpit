@@ -23,11 +23,12 @@ export function buildTargetOptions(catalog) {
   const options = [];
   for (const provider of catalog.list()) {
     const subs = provider.launch?.subscriptions;
+    const flag = (hidden) => (hidden ? { hidden: true } : {});
     if (Array.isArray(subs) && subs.length) {
       // Same account ids the server stores (Claude's own is 'default').
-      for (const sub of subs) options.push({ value: encodeTarget({ provider: provider.id, subscription: sub.id }), label: subs.length > 1 ? `${provider.label} (${sub.label})` : provider.label });
+      for (const sub of subs) options.push({ value: encodeTarget({ provider: provider.id, subscription: sub.id }), label: subs.length > 1 ? `${provider.label} (${sub.label})` : provider.label, ...flag(provider.hidden || sub.hidden) });
     } else {
-      options.push({ value: encodeTarget({ provider: provider.id, subscription: null }), label: provider.label });
+      options.push({ value: encodeTarget({ provider: provider.id, subscription: null }), label: provider.label, ...flag(provider.hidden) });
     }
   }
   return options;
@@ -117,11 +118,14 @@ export function initChainUi({
   // constantly, and tearing down a select the user has open loses their pick.
   function refreshTargets() {
     options = buildTargetOptions(getCatalog());
-    const key = options.map((o) => `${o.value}|${o.label}`).join('\n');
+    const key = options.map((o) => `${o.value}|${o.label}|${o.hidden ? 'hidden' : ''}`).join('\n');
     if (key === optionsKey) return;
     optionsKey = key;
-    fill(addSelect, options);
-    fill(chainMenuSelect, options);
+    // Hidden accounts stay in `options` so saved list entries and the log keep their labels.
+    const offered = options.filter((o) => !o.hidden);
+    fill(addSelect, offered);
+    fill(chainMenuSelect, offered);
+    renderList();
   }
 
   function renderList() {
@@ -139,7 +143,8 @@ export function initChainUi({
       li.className = 'custom-folder-row';
       const name = document.createElement('span');
       name.className = 'cmd-name';
-      name.textContent = `${index + 1}. ${labelFor(target)}${encodeTarget(target) === ownKey ? '  (this session)' : ''}`;
+      const hidden = options.find((o) => o.value === encodeTarget(target))?.hidden;
+      name.textContent = `${index + 1}. ${labelFor(target)}${encodeTarget(target) === ownKey ? '  (this session)' : ''}${hidden ? '  (hidden, skipped)' : ''}`;
       li.append(name);
       for (const [text, title, handler, disabled] of [
         ['↑', 'Move up', () => move(index, -1), index === 0],

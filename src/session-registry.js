@@ -29,7 +29,7 @@ import { contextPayload } from './context-usage.js';
 import { getProvider, parseProvider } from './provider-registry.js';
 import { createDelegation } from './delegation.js';
 import { accountUsageCache } from './account-usage-cache.js';
-import { nextTargets, ownTarget, normalizeChainOptions, looksLikeRateLimit, isRateLimitFailure } from './chain-policy.js';
+import { nextTargets, ownTarget, normalizeChainOptions, looksLikeRateLimit, isRateLimitFailure, quotaCountdownMs } from './chain-policy.js';
 import { describeSessionError } from './session-error.js';
 import { appendChainLog } from './chain-log.js';
 import * as presence from './presence.js';
@@ -606,7 +606,7 @@ export function toSummary(row) {
     rateLimitAction: row.rateLimitAction,
     chainList: row.chainList,
     chainOptions: row.chainOptions,
-    chainNext: nextTargets(row.chainList, ownTarget(row), row.chainedFrom?.visited)[0] || null,
+    chainNext: chainCandidates(row)[0] || null,
     chainedFrom: row.chainedFrom ? { id: row.chainedFrom.id, name: row.chainedFrom.name, providerLabel: row.chainedFrom.providerLabel } : null,
     chainOffer: row.chainOffer,
     chainError: row.chainError,
@@ -807,6 +807,17 @@ export function setChainRunner(fn) {
   chainRunner = fn;
 }
 
+// Whether a chain target was hidden in Settings > Server > Accounts. Injected
+// like the runner (server.js), so tests never read the user's settings file.
+let isHiddenTarget = () => false;
+export function setHiddenTargetCheck(fn) {
+  isHiddenTarget = fn;
+}
+
+function chainCandidates(row) {
+  return nextTargets(row.chainList, ownTarget(row), row.chainedFrom?.visited).filter((t) => !isHiddenTarget(t));
+}
+
 // Starts a session on `target` ({ provider, subscription? }), or on the next
 // account in the chain list when none is given, carrying this row's
 // conversation as a text summary. The source row is left untouched (open,
@@ -815,8 +826,9 @@ export async function chainSession(idOrRow, target, { trigger = 'manual' } = {})
   const row = typeof idOrRow === 'string' ? sessions.get(idOrRow) : idOrRow;
   if (!row) throw new Error(`unknown session: ${idOrRow}`);
   if (!chainRunner) throw new Error('chaining is not available');
-  const to = target || nextTargets(row.chainList, ownTarget(row), row.chainedFrom?.visited)[0];
+  const to = target || chainCandidates(row)[0];
   if (!to) throw new Error('no further account in the chain list');
+  if (isHiddenTarget(to)) throw new Error('that account is hidden in Settings > Server > Accounts');
   // One chain at a time per row: two tabs (or the ask-me button racing a
   // manual chain) must not each start a target session.
   if (row.chaining) throw new Error('a chain is already in progress for this session');
@@ -857,7 +869,7 @@ async function autoChain(idOrRow) {
   row.autoChaining = true;
   clearChainWatch(row);
   try {
-    const candidates = nextTargets(row.chainList, ownTarget(row), row.chainedFrom?.visited);
+    const candidates = chainCandidates(row);
     let lastError = null;
     for (const candidate of candidates) {
       try {
@@ -916,7 +928,7 @@ function onRateLimitHit(id, { detail } = {}) {
   notifyRateLimit(id, row);
   if (row.chainedTo || !row.chainList.length) return;
   if (row.rateLimitAction !== 'ask' && row.rateLimitAction !== 'chain') return;
-  if (!nextTargets(row.chainList, ownTarget(row), row.chainedFrom?.visited).length) {
+  if (!chainCandidates(row).length) {
     row.chainError = 'The chain list is used up: no further account to chain to.';
     logChain(row, { event: 'chain-stopped', detail: row.chainError });
     return;
@@ -953,6 +965,9 @@ export function markPresence() {
 }
 export function setAway(value) {
   presence.setForcedAway(value);
+  broadcastAllSummaries();
+}
+export function broadcastAllSummaries() {
   for (const id of sessions.keys()) broadcastSummary(id);
 }
 
@@ -1169,8 +1184,20 @@ function handleMessage(id, message) {
         onRateLimitHit(id, { detail: block.text });
         broadcastSummary(id);
       }
+      const countdown = row.provider !== 'claude' ? quotaCountdownMs(block.text) : null;
+      if (countdown != null) {
+        // The message can repeat (one per failed subagent): report it once.
+        const known = row.rateLimitHit?.rateLimitType === 'quota_text';
+        row.rateLimitHit = { resetsAt: Date.now() + countdown + AUTO_CONTINUE_BUFFER_MS, rateLimitType: 'quota_text' };
+        row.quotaTextThisTurn = true;
+        if (!known) onRateLimitHit(id, { detail: block.text });
+        else if (row.autoContinue) scheduleAutoContinue(id);
+        broadcastSummary(id);
+      }
     }
   }
+  // A new turn's echo (the only message carrying turnIndex) starts fresh.
+  if (message.type === 'user' && message.turnIndex != null) row.quotaTextThisTurn = false;
   // Grok and Codex have no rate-limit event like Claude's. Codex's failed turn
   // carries a structured cause (codex_error_info, read from its protocol
   // schema); anything else is matched on the error text (chain-policy.js's
@@ -1179,11 +1206,13 @@ function handleMessage(id, message) {
   if (row.provider !== 'claude' && message.type === 'result') {
     const text = message.is_error ? String(message.error || message.result || '') : '';
     if (isRateLimitFailure({ code: message.codex_error_info, text })) {
-      const reset = exhaustedWindowReset(row.rateLimits);
+      const countdown = quotaCountdownMs(text);
+      const reset = countdown != null ? Date.now() + countdown : exhaustedWindowReset(row.rateLimits);
       row.rateLimitHit = { resetsAt: reset ? reset + AUTO_CONTINUE_BUFFER_MS : null, rateLimitType: 'provider_error_text' };
       onRateLimitHit(id, { detail: message.codex_error_info ? `${message.codex_error_info}: ${text}` : text });
       broadcastSummary(id);
-    } else if (!message.is_error && row.rateLimitHit?.rateLimitType === 'provider_error_text') {
+    } else if (!message.is_error && (row.rateLimitHit?.rateLimitType === 'provider_error_text'
+      || (row.rateLimitHit?.rateLimitType === 'quota_text' && !row.quotaTextThisTurn))) {
       row.rateLimitHit = null;
       row.chainOffer = false;
       clearAutoContinueTimer(row);

@@ -311,6 +311,25 @@ test('a Codex turn fetches native account rate limits and broadcasts the shared 
   assert.equal(startSessionImpl.codexRateLimitsCalls, 1);
 });
 
+test('an Antigravity quota reply schedules Continue even though the turn succeeds', async (t) => {
+  registry._reset();
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const impl = fakeStartSession();
+  const row = registry.createSession({ cwd: '/tmp', provider: 'antigravity', autoContinue: true, startSessionImpl: impl });
+  const reply = (text) => impl.emitMessage({ type: 'assistant', message: { content: [{ type: 'text', text }] } });
+
+  reply('The log said "Individual quota reached. Resets in 2h19m1s."');
+  assert.equal(row.rateLimitHit, null);
+
+  reply('\n Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 2h19m1s.');
+  impl.emitMessage({ type: 'result', num_turns: 1 });
+  const wait = (2 * 3600 + 19 * 60 + 1) * 1000 + 60_000;
+  assert.equal(row.rateLimitHit.resetsAt, Date.now() + wait);
+
+  t.mock.timers.tick(wait);
+  assert.equal(row.rateLimitHit, null);
+});
+
 test('Codex auto-continue schedules when quota arrives after a rejected turn', async () => {
   registry._reset();
   let resolveLimits;

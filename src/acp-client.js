@@ -16,9 +16,11 @@ export function unwrapWindowsShim(command, {
   if (typeof command !== 'string' || !command) return null;
   const lower = command.toLowerCase();
   if (!lower.endsWith('.cmd') && !lower.endsWith('.bat')) return null;
-  const dir = path.win32.dirname(command);
+  // Follow the style of the path given, so a real file resolves on any OS.
+  const pathImpl = command.startsWith('/') ? path.posix : path.win32;
+  const dir = pathImpl.dirname(command);
   for (const exeName of siblingExeNames) {
-    const sibling = path.win32.join(dir, exeName);
+    const sibling = pathImpl.join(dir, exeName);
     if (existsSyncImpl(sibling)) return { command: sibling, prefixArgs: [] };
   }
 
@@ -29,8 +31,8 @@ export function unwrapWindowsShim(command, {
     return null;
   }
   const resolved = text
-    .replace(/%~dp0\\?/gi, `${dir}${path.win32.sep}`)
-    .replace(/%dp0%\\?/gi, `${dir}${path.win32.sep}`);
+    .replace(/%~dp0\\?/gi, `${dir}${pathImpl.sep}`)
+    .replace(/%dp0%\\?/gi, `${dir}${pathImpl.sep}`);
   const jsMatch = resolved.match(/"([^"\r\n]+\.js)"/i);
   if (jsMatch && existsSyncImpl(jsMatch[1])) {
     return { command: nodeBin, prefixArgs: [jsMatch[1]] };

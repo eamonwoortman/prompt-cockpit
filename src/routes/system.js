@@ -9,7 +9,7 @@ import { listDirectory } from '../session-launcher.js';
 import { readJsonBody, respondJson } from '../http-utils.js';
 import { availableProviders } from '../provider-availability.js';
 import { providerDetails, getProvider, resolveProviderSubscription } from '../provider-registry.js';
-import { getHandshakeSecret, regenerateHandshakeSecret, memorySnapshot } from '../session-registry.js';
+import { getHandshakeSecret, regenerateHandshakeSecret, memorySnapshot, broadcastAllSummaries } from '../session-registry.js';
 import { computeGlobalStats } from '../global-stats.js';
 import { fetchAccountLimits } from '../account-limits.js';
 import { accountUsageCache } from '../account-usage-cache.js';
@@ -18,6 +18,7 @@ import { updateChecker, UPDATE_CHECK_TOOLS } from '../update-check.js';
 import { readGitGuardSettings, readGitGuardSettingsState, setGitGuardSettings, GIT_GUARD_MODES } from '../git-commit-guard.js';
 import { readPullGuardEnabled, setPullGuardEnabled } from '../git-pull-guard.js';
 import { listCommandRules, setCommandRuleEnabled } from '../command-rules.js';
+import { readHiddenAccounts, setHiddenAccounts, markHidden, hasVisibleTarget } from '../hidden-accounts.js';
 
 export function registerSystemRoutes(router) {
   router.get('/api/command-rules', async (req, res) => {
@@ -34,6 +35,24 @@ export function registerSystemRoutes(router) {
       if (typeof enabled !== 'boolean') return respondJson(res, 400, { error: 'enabled must be a boolean' });
       await setCommandRuleEnabled(id, enabled);
       return respondJson(res, 200, { id, enabled });
+    } catch (err) {
+      return respondJson(res, 500, { error: String(err.message || err) });
+    }
+  });
+
+  router.post('/api/hidden-accounts', async (req, res) => {
+    try {
+      const { hidden } = await readJsonBody(req);
+      if (!Array.isArray(hidden) || !hidden.every((entry) => typeof entry === 'string')) {
+        return respondJson(res, 400, { error: 'hidden must be an array of strings' });
+      }
+      const details = (await availableProviders()).map(providerDetails);
+      if (!hasVisibleTarget(details, hidden)) {
+        return respondJson(res, 400, { error: 'at least one account must stay visible' });
+      }
+      const saved = await setHiddenAccounts(hidden);
+      broadcastAllSummaries(); // open sessions recompute their next chain target
+      return respondJson(res, 200, { hidden: saved });
     } catch (err) {
       return respondJson(res, 500, { error: String(err.message || err) });
     }
@@ -129,7 +148,9 @@ export function registerSystemRoutes(router) {
     const providers = await availableProviders();
     return respondJson(res, 200, {
       providers,
-      providerDetails: providers.map(providerDetails),
+      // Hidden entries are flagged, not removed: a session already running
+      // on one still needs its provider's details.
+      providerDetails: markHidden(providers.map(providerDetails), await readHiddenAccounts()),
     });
   });
 

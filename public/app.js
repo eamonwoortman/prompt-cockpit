@@ -36,7 +36,7 @@ import { createPromptHistoryStore, fuzzyScore } from '/prompt-history.js';
 import { initHistorySearch } from '/history-search.js';
 import { PERMISSION_MODES } from '/permissions.js';
 import { thinkingRulesFor, offBlockedReason, effortBlockedByOffReason } from '/thinking-rules.js';
-import { createProviderCatalog, supportedEffortsForModel } from '/provider-catalog.js';
+import { createProviderCatalog, supportedEffortsForModel, visibleAccounts, visibleProviders } from '/provider-catalog.js';
 import { createAgentLivenessTracker } from '/agent-liveness.js';
 import { groupHome } from '/home-list.js';
 import { appendSessionTitle, renderHomeList } from '/home-view.js';
@@ -134,7 +134,7 @@ const planUsagePanel = initPlanUsagePanel({
   checked: document.getElementById('planUsageChecked'),
   body: document.getElementById('planUsageBody'),
   report: document.getElementById('planUsageClaudeReport'),
-  getAccounts: () => providerCatalog.list().flatMap((provider) => targetAccounts(provider.id).map((account) => ({
+  getAccounts: () => visibleProviders(providerCatalog.list()).flatMap((provider) => targetAccounts(provider.id).map((account) => ({
     provider, account, key: targetValue(provider.id, account.id),
   }))),
   getCurrentAccount: () => sessionId ? targetValue(currentProvider, currentSubscription) : null,
@@ -1217,6 +1217,7 @@ const settings = initSettings({
     refreshGitGuardMode();
     refreshPullGuard();
     refreshCommandRules();
+    refreshAccountVisibility();
     if (!sessionId) return;
     refreshSettingsEffortCatalog();
     mcpPanel.refresh(); // read-only status GET, safe to re-run every open
@@ -1820,6 +1821,56 @@ async function refreshCommandRules() {
   }));
 }
 
+// One checkbox per provider, or per account for a provider with several.
+// Checked means shown; the server keeps the unchecked ones.
+const accountVisibilityListEl = document.getElementById('accountVisibilityList');
+async function refreshAccountVisibility() {
+  const res = await fetch('/api/providers').catch(() => null);
+  if (!res?.ok) return;
+  const targets = createProviderCatalog(await res.json()).list().flatMap((provider) => {
+    const subscriptions = provider.launch?.subscriptions;
+    if (!subscriptions || subscriptions.length < 2) return [{ key: provider.id, label: provider.label, shown: !provider.hidden }];
+    return subscriptions.map((account) => ({
+      key: `${provider.id}:${account.id}`,
+      label: `${provider.label} - ${account.label}`,
+      shown: !provider.hidden && !account.hidden,
+    }));
+  });
+  accountVisibilityListEl.replaceChildren(...targets.map((target) => {
+    const row = document.createElement('label');
+    row.className = 'settings-row';
+    const box = document.createElement('input');
+    box.type = 'checkbox';
+    box.checked = target.shown;
+    box.dataset.key = target.key;
+    box.addEventListener('change', saveAccountVisibility);
+    const name = document.createElement('span');
+    name.textContent = target.label;
+    row.append(box, name);
+    return row;
+  }));
+}
+
+async function saveAccountVisibility() {
+  const boxes = [...accountVisibilityListEl.querySelectorAll('input')];
+  const hidden = boxes.filter((box) => !box.checked).map((box) => box.dataset.key);
+  for (const box of boxes) box.disabled = true;
+  const res = await fetch('/api/hidden-accounts', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ hidden }),
+  }).catch(() => null);
+  if (!res?.ok) {
+    const body = await res?.json().catch(() => null);
+    showNotice(body?.error ? `Could not change accounts: ${body.error}` : 'Could not change accounts');
+  }
+  await refreshAccountVisibility();
+  if (!res?.ok) return;
+  await applyAvailableProviders();
+  chainUi.refreshTargets();
+  globalStatsPanel.ensureLoaded(true);
+}
+
 function showCopyToast(x, y) {
   copyToast.style.left = `${x + 8}px`;
   copyToast.style.top = `${y - 8}px`;
@@ -2189,7 +2240,7 @@ function selectedSubscription() {
 // with a single account (or none) is just its own name.
 function targetAccounts(provider) {
   const subscriptions = launchConfig(provider).subscriptions;
-  return subscriptions?.length ? subscriptions : [{ id: '', label: providerCatalog.label(provider) }];
+  return subscriptions?.length ? visibleAccounts(subscriptions) : [{ id: '', label: providerCatalog.label(provider) }];
 }
 
 function targetLabel(provider, account) {
@@ -2202,7 +2253,7 @@ function fillStartTargets() {
   let remembered;
   try { remembered = localStorage.getItem('cockpit:startTarget'); } catch { /* storage unavailable */ }
   startTargetSelect.innerHTML = '';
-  for (const provider of providerCatalog.list()) {
+  for (const provider of visibleProviders(providerCatalog.list())) {
     for (const account of targetAccounts(provider.id)) {
       const option = document.createElement('option');
       option.value = targetValue(provider.id, account.id);
@@ -2225,12 +2276,22 @@ function fillStartTargets() {
 // One limits poller per provider that reports account usage; each rewrites
 // its own options' labels in the shared dropdown.
 function refreshTargetLimits() {
-  for (const provider of providerCatalog.list()) {
+  const visible = visibleProviders(providerCatalog.list());
+  for (const [id, poller] of targetLimits) {
+    if (visible.some((provider) => provider.id === id)) continue;
+    poller.destroy();
+    targetLimits.delete(id);
+  }
+  for (const provider of visible) {
     if (!launchConfig(provider.id).accountLimits) continue;
     if (!targetLimits.has(provider.id)) {
       targetLimits.set(provider.id, initSubscriptionLimits({
         selectEl: startTargetSelect,
-        getProvider: () => providerCatalog.get(provider.id),
+        getProvider: () => {
+          const current = providerCatalog.get(provider.id);
+          const subscriptions = current?.launch?.subscriptions;
+          return subscriptions ? { ...current, launch: { ...current.launch, subscriptions: visibleAccounts(subscriptions) } } : current;
+        },
         optionValue: (owner, account) => targetValue(owner.id, account.id),
         optionLabel: targetLabel,
         shouldRefresh: () => document.body.dataset.screen === 'launcher' && !document.hidden,

@@ -197,16 +197,17 @@ function renderHeatmap(stats, weeksShown) {
   const intensity = document.createElement('span');
   intensity.className = 'stats-heatmap-intensity';
   intensity.innerHTML = '<span>Less</span>' + [0, 1, 2, 3, 4].map((l) => `<div class="stats-heatmap-cell level-${l}"></div>`).join('') + '<span>More</span>';
-  legend.append(renderProviderLegend(), intensity);
+  legend.append(renderProviderLegend(stats.hiddenProviders), intensity);
   wrap.append(scroller, legend);
 
   return wrap;
 }
 
-function renderProviderLegend() {
+function renderProviderLegend(hidden = []) {
   const providers = document.createElement('span');
   providers.className = 'stats-provider-legend';
   for (const { id, label } of STATS_PROVIDERS) {
+    if (hidden.includes(id)) continue;
     const item = document.createElement('span');
     item.className = 'stats-provider-item';
     const swatch = document.createElement('span');
@@ -515,6 +516,7 @@ function renderWeekCostSection() {
       const list = document.createElement('div');
       list.className = 'stats-week-cost';
       for (const { id, label } of STATS_PROVIDERS) {
+        if (stats.hiddenProviders?.includes(id)) continue;
         const row = document.createElement('div');
         row.className = 'settings-row';
         const name = document.createElement('span');

@@ -90,6 +90,20 @@ export function createProviderCatalog(payload) {
   return { add, get, has, list, label, validate };
 }
 
+// The providers to offer in the launcher and Plan usage: hidden providers and
+// accounts dropped, along with a provider whose accounts are all hidden. If
+// that would leave nothing (a hand-edited settings file), show everything.
+export function visibleProviders(providers) {
+  const visible = providers.filter((provider) => !provider.hidden
+    && (!provider.launch?.subscriptions?.length || provider.launch.subscriptions.some((account) => !account.hidden)));
+  return visible.length ? visible : providers;
+}
+
+export function visibleAccounts(subscriptions) {
+  const visible = subscriptions.filter((account) => !account.hidden);
+  return visible.length ? visible : subscriptions;
+}
+
 // Dynamic providers can advertise a narrower effort ladder per model. Keep
 // the browser-side selection logic in this small pure helper so an older or
 // incomplete catalog still falls back to the provider's advertised superset.
