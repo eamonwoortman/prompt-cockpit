@@ -550,6 +550,25 @@ test('GET /api/sessions/:id/file-suggestions and file-size return suggestions an
   assert.equal(malformedFolders.status, 200);
   assert.ok(malformedFolders.json().some((item) => item.path.endsWith('alpha.js')));
 
+  const invalidFolderEntries = await dispatch(
+    'GET',
+    `/api/sessions/${row.id}/file-suggestions?q=alpha&folders=${encodeURIComponent(JSON.stringify([
+      null,
+      'str',
+      { id: 'bad-type', path: 123 },
+      { id: 'relative', path: '../outside' },
+      { id: 'file', path: path.join(fsProj, 'src', 'alpha.js') },
+      { id: 'missing', path: path.join(rootDir, 'missing-dir') },
+      { id: 'screens', path: extraDir },
+    ]))}`,
+    { token: row.token },
+  );
+  assert.equal(invalidFolderEntries.status, 200);
+  const invalidEntriesList = invalidFolderEntries.json();
+  assert.ok(invalidEntriesList.some((item) => item.source === 'cwd' && item.path.endsWith('alpha.js')));
+  assert.ok(invalidEntriesList.some((item) => item.source === 'screens' && item.path.endsWith('capture-alpha.png')));
+  assert.ok(invalidEntriesList.every((item) => item.source === 'cwd' || item.source === 'screens'));
+
   const validSize = await dispatch(
     'GET',
     `/api/sessions/${row.id}/file-size?path=${encodeURIComponent('src/alpha.js')}`,

@@ -7,6 +7,7 @@ import { readdir, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
+import { isValidCwd } from './session-launcher.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -24,6 +25,32 @@ const EXTRA_FOLDER_MAX_ENTRIES_SCANNED = 2000;
 // of how many a user has configured - a request-smuggled or just very long
 // folders list shouldn't be able to turn one keystroke into dozens of walks.
 const MAX_EXTRA_FOLDERS = 20;
+
+function isPlainObject(value) {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+/**
+ * Validate a single `extraFolders` entry: must be a plain object with a
+ * non-empty string `id` and an absolute, existing directory string `path`.
+ */
+export function isValidExtraFolder(folder) {
+  if (!isPlainObject(folder)) return false;
+  if (typeof folder.id !== 'string' || !folder.id.trim()) return false;
+  if (typeof folder.path !== 'string' || !folder.path || folder.path.includes('\0')) return false;
+  if (!path.isAbsolute(folder.path)) return false;
+  return isValidCwd(folder.path);
+}
+
+/**
+ * Filter and cap `extraFolders` to at most `MAX_EXTRA_FOLDERS` valid entries.
+ */
+export function normalizeExtraFolders(extraFolders) {
+  if (!Array.isArray(extraFolders)) return [];
+  return extraFolders.slice(0, MAX_EXTRA_FOLDERS).filter(isValidExtraFolder);
+}
 
 /**
  * @param cwd, queryText, extraFolders - search root, partial filename
@@ -87,9 +114,8 @@ export async function fileSuggestions(cwd, queryText, extraFolders) {
   const results = [];
   await walk(cwd, cwd, results, MAX_RESULTS, MAX_ENTRIES_SCANNED, { count: 0 }, 'cwd');
 
-  const folders = (Array.isArray(extraFolders) ? extraFolders : []).slice(0, MAX_EXTRA_FOLDERS);
+  const folders = normalizeExtraFolders(extraFolders);
   for (const folder of folders) {
-    if (!folder || !folder.path || !folder.id) continue;
     // Skip if already inside cwd, unless it's nested under a dir the cwd
     // walk prunes (dot-dirs, IGNORED_DIRS) - e.g. `<cwd>/build/artifacts` -
     // since that was never actually visited despite being "inside cwd".

@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { countWithinTokenBudget, countRealUserTurns, isRealUserTurn, fetchSessionHistory } from '../src/session-history.js';
-import { resolveTurnUuid } from '../src/rewind.js';
+import { forkConversation, resolveTurnUuid } from '../src/rewind.js';
 import { useTestSubscriptionSettings } from './helpers/subscription-settings.mjs';
 
 useTestSubscriptionSettings();
@@ -96,4 +96,12 @@ test('fetchSessionHistory and resolveTurnUuid do not truncate transcripts beyond
 
   const resolvedUuid = await resolveTurnUuid(sessionId, undefined, totalTurns);
   assert.equal(resolvedUuid, lastTurnUuid);
+});
+
+test('resolveTurnUuid and forkConversation reject unsafe session IDs', async () => {
+  const unsafeIds = ['', '..', '.', '../secret', `nested${path.sep}id`, 'a/b', 'x'.repeat(129), null, 123];
+  for (const unsafeId of unsafeIds) {
+    await assert.rejects(() => resolveTurnUuid(unsafeId, '/tmp', 1), /invalid session id/);
+    await assert.rejects(() => forkConversation(unsafeId, 'msg-1', '/tmp'), /invalid session id/);
+  }
 });

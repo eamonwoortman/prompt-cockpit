@@ -12,7 +12,7 @@ import { readGitGuardSettings, updateGitGuardSettings, InvalidGitGuardError } fr
 import { setSessionDefaults } from '../session-defaults.js';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { fileSuggestions, workspaceDiff } from '../sdk-adapter.js';
+import { fileSuggestions, normalizeExtraFolders, workspaceDiff } from '../sdk-adapter.js';
 import { respondJson, readJsonBody, extractToken, InvalidJsonError, BodyTooLargeError } from '../http-utils.js';
 import { readRawBody, saveUpload, UploadTooLargeError, TooManyUploadsError, UploadTimeoutError, UploadPathError } from '../uploads.js';
 import { seedSessionDefaults } from './sessions.js';
@@ -528,7 +528,7 @@ const ACTIONS = {
     if (foldersParam) {
       try {
         const parsed = JSON.parse(foldersParam);
-        if (Array.isArray(parsed)) extraFolders = parsed;
+        if (Array.isArray(parsed)) extraFolders = normalizeExtraFolders(parsed);
       } catch {
         // ignore - fileSuggestions treats [] the same as "none configured"
       }

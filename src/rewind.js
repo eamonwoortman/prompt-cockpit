@@ -4,7 +4,12 @@
 // new cockpit session) so this module stays a thin, testable wrapper
 // around the SDK calls.
 import { claudeStorageOperation } from './claude-session-storage.js';
+import { isSafeSessionId } from './safe-id.js';
 import { isRealUserTurn } from './session-history.js';
+
+function assertSafeSessionId(claudeSessionId) {
+  if (!isSafeSessionId(claudeSessionId)) throw new Error(`invalid session id: ${claudeSessionId}`);
+}
 
 /**
  * Resolve a client-visible 1-based `turnIndex` to the uuid the CLI
@@ -12,6 +17,7 @@ import { isRealUserTurn } from './session-history.js';
  * requested). Must match session.js's turnCounter seeding, or the
  * count drifts off by one. */
 export async function resolveTurnUuid(claudeSessionId, cwd, turnIndex, subscription) {
+  assertSafeSessionId(claudeSessionId);
   const messages = await claudeStorageOperation('messages', claudeSessionId, { dir: cwd }, subscription);
   const realUserTurns = messages.filter(isRealUserTurn);
   const target = realUserTurns[turnIndex - 1];
@@ -25,6 +31,7 @@ export async function resolveTurnUuid(claudeSessionId, cwd, turnIndex, subscript
  * Claude session id to resume elsewhere.
  */
 export async function forkConversation(claudeSessionId, userMessageId, cwd, subscription) {
+  assertSafeSessionId(claudeSessionId);
   return claudeStorageOperation('fork', claudeSessionId, { dir: cwd, upToMessageId: userMessageId }, subscription);
 }
 
