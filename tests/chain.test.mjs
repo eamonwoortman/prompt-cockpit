@@ -181,10 +181,18 @@ test('a Codex failed turn with a usage-limit cause counts even when the message 
   assert.equal(row.chainOffer, true);
 });
 
-test('a Claude error result is never read as a rate limit (it has its own detection)', async () => {
-  const { row, impl } = await chainRow({ rateLimitAction: 'ask' });
+test('a Claude error result or crash error is never read as a rate limit (rateLimitEvents capability owns detection)', async () => {
+  away();
+  const { row, impl, cwd } = await chainRow({ rateLimitAction: 'chain' });
+  let ran = 0;
+  registry.setChainRunner(async () => { ran += 1; return { id: 'n', token: 't', mode: 'default' }; });
   impl.emitMessage({ type: 'result', subtype: 'error', is_error: true, error: 'rate limit in some tool output' });
   assert.equal(row.rateLimitHit, null);
+  impl.emitError(new Error('429 rate limit exceeded'));
+  await tick();
+  assert.equal(ran, 0);
+  const log = await readChainLog(cwd);
+  assert.equal(log.some((e) => e.event === 'limit-hit'), false);
 });
 
 test('a failed auto-chain surfaces chainError and leaves the session usable', async () => {

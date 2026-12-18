@@ -1041,7 +1041,8 @@ function handleMessage(id, message) {
   // actually rejected or un-rejected. 'rejected' is the only status that
   // blocks a turn - the other statuses clear whatever hit was recorded,
   // since a limit can lift between events without us doing anything.
-  if (message.type === 'rate_limit_event' && message.rate_limit_info) {
+  const { capabilities } = getProvider(row.provider);
+  if (capabilities.rateLimitEvents && message.type === 'rate_limit_event' && message.rate_limit_info) {
     const info = message.rate_limit_info;
     if (info.status === 'rejected') {
       // SDKRateLimitInfo.resetsAt is epoch *seconds* (confirmed against a
@@ -1072,7 +1073,7 @@ function handleMessage(id, message) {
         onRateLimitHit(id, { detail: block.text });
         broadcastSummary(id);
       }
-      const countdown = row.provider !== 'claude' ? quotaCountdownMs(block.text) : null;
+      const countdown = !capabilities.rateLimitEvents ? quotaCountdownMs(block.text) : null;
       if (countdown != null) {
         // The message can repeat (one per failed subagent): report it once.
         const known = row.rateLimitHit?.rateLimitType === 'quota_text';
@@ -1091,7 +1092,7 @@ function handleMessage(id, message) {
   // schema); anything else is matched on the error text (chain-policy.js's
   // phrase list, still unverified for Grok - the raw text goes to the chain
   // log). A later successful result lifts a hit recorded this way.
-  if (row.provider !== 'claude' && message.type === 'result') {
+  if (!capabilities.rateLimitEvents && message.type === 'result') {
     const text = message.is_error ? String(message.error || message.result || '') : '';
     if (isRateLimitFailure({ code: message.codex_error_info, text })) {
       const countdown = quotaCountdownMs(text);
@@ -1579,11 +1580,12 @@ function handleError(id, err) {
   // and broadcast a ghost 'running' state.
   clearAutoContinueTimer(row);
   clearChainWatch(row);
-  // A Grok prompt failure ends the row here. If it was a rate limit and the
-  // user is away with automatic chaining on, hand the work on before the row
-  // disappears (a present user just sees the error; the row is dead, so there
-  // is nothing left to offer a button on).
-  if (row.provider !== 'claude' && looksLikeRateLimit(String((err && err.message) || err))) {
+  // Providers without native rate_limit_event can end the row on a prompt
+  // failure whose error text signals a rate limit. If the user is away with
+  // automatic chaining on, hand the work on before the row disappears (a
+  // present user just sees the error; the row is dead, so there is nothing
+  // left to offer a button on).
+  if (!getProvider(row.provider).capabilities.rateLimitEvents && looksLikeRateLimit(String((err && err.message) || err))) {
     const detail = String((err && err.message) || err);
     logChain(row, { event: 'limit-hit', detail });
     if (row.rateLimitAction === 'chain' && !row.chainedTo && presence.isAway(row.chainOptions.awayMinutes)) autoChain(row);

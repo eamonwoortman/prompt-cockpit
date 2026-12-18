@@ -310,6 +310,22 @@ test('an Antigravity quota reply schedules Continue even though the turn succeed
   assert.equal(row.rateLimitHit, null);
 });
 
+test('providers with rateLimitEvents ignore quota countdown text and providers without it ignore rate_limit_event', () => {
+  registry._reset();
+  const claudeImpl = fakeStartSession();
+  const claudeRow = registry.createSession({ cwd: '/tmp', provider: 'claude', startSessionImpl: claudeImpl });
+  claudeImpl.emitMessage({
+    type: 'assistant',
+    message: { content: [{ type: 'text', text: '\n Individual quota reached. Resets in 2h19m1s.' }] },
+  });
+  assert.equal(claudeRow.rateLimitHit, null);
+
+  const grokImpl = fakeStartSession();
+  const grokRow = registry.createSession({ cwd: '/tmp', provider: 'grok', startSessionImpl: grokImpl });
+  grokImpl.emitMessage({ type: 'rate_limit_event', rate_limit_info: { status: 'rejected', resetsAt: Math.floor(Date.now() / 1000) + 60 } });
+  assert.equal(grokRow.rateLimitHit, null);
+});
+
 test('Codex auto-continue schedules when quota arrives after a rejected turn', async () => {
   registry._reset();
   let resolveLimits;
@@ -747,11 +763,13 @@ test('createSession defaults provider to claude; grok disables file checkpointin
   assert.equal(claudeCaps.effort, true);
   assert.equal(claudeCaps.autoContinue, true);
   assert.equal(claudeCaps.mcpToggle, true);
+  assert.equal(claudeCaps.rateLimitEvents, true);
   assert.equal(grokCaps.fileRewind, false);
   assert.equal(grokCaps.thinkingBudget, false);
   assert.equal(grokCaps.effort, true);
   assert.equal(grokCaps.autoContinue, false);
   assert.equal(grokCaps.mcpToggle, true);
+  assert.equal(grokCaps.rateLimitEvents, false);
 });
 
 test('rewind() on grok forks a new session and leaves the original running', async () => {

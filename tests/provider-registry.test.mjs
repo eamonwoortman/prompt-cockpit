@@ -59,6 +59,9 @@ test('descriptors own launch, history, and capability metadata', () => {
   assert.equal(claude.capabilities.projectPersistentApprovals, true);
   assert.equal(grok.capabilities.projectPersistentApprovals, false);
   assert.equal(codex.capabilities.projectPersistentApprovals, false);
+  assert.equal(claude.capabilities.rateLimitEvents, true);
+  assert.equal(grok.capabilities.rateLimitEvents, false);
+  assert.equal(codex.capabilities.rateLimitEvents, false);
 
   assert.deepEqual(providerDetails('grok'), {
     id: 'grok',
@@ -91,6 +94,7 @@ test('descriptors own launch, history, and capability metadata', () => {
   assert.equal(antigravity.capabilities.conversationFork, false);
   assert.equal(antigravity.capabilities.autoContinue, true);
   assert.equal(antigravity.capabilities.projectPersistentApprovals, false);
+  assert.equal(antigravity.capabilities.rateLimitEvents, false);
   assert.deepEqual(providerDetails('antigravity').launch, {
     efforts: antigravity.efforts,
     dynamicModels: true,
