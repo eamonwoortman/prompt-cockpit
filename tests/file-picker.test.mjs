@@ -342,8 +342,8 @@ test('history-pane: switching sessions or closing aborts and discards stale resu
 
   const pane = initHistoryPane({ modal, body, closeButton, titleEl, exportButton });
 
-  const p1 = pane.open({ sessionId: 's1', label: 'Session 1' });
-  const p2 = pane.open({ sessionId: 's2', label: 'Session 2' });
+  const p1 = pane.open({ sessionId: 's1', cwd: '/repo', label: 'Session 1' });
+  const p2 = pane.open({ sessionId: 's2', cwd: '/repo', label: 'Session 2' });
   assert.equal(calls.length, 2);
   assert.equal(calls[0].signal.aborted, true);
   assert.equal(calls[1].signal.aborted, false);
@@ -359,7 +359,7 @@ test('history-pane: switching sessions or closing aborts and discards stale resu
   assert.equal(body.textContent, '(empty transcript)');
 
   // Open s3 then close before it finishes; late resolution must not populate closed body
-  const p3 = pane.open({ sessionId: 's3', label: 'Session 3' });
+  const p3 = pane.open({ sessionId: 's3', cwd: '/repo', label: 'Session 3' });
   assert.equal(calls.length, 3);
   pane.close();
   assert.equal(calls[2].signal.aborted, true);
