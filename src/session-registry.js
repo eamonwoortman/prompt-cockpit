@@ -371,6 +371,21 @@ export function closeSession(id) {
   return true;
 }
 
+// Closes every active session (used on server shutdown so spawned provider
+// subprocesses are torn down instead of orphaned).
+export function closeAllSessions() {
+  let closed = 0;
+  for (const id of [...sessions.keys()]) {
+    try {
+      if (closeSession(id)) closed += 1;
+    } catch {
+      // Best-effort per-session teardown: one throwing handle must not strand others.
+      sessions.delete(id);
+    }
+  }
+  return closed;
+}
+
 // Test-only: drop all rows so test files don't leak state into each other
 // via this module's singleton map.
 export function _reset() {

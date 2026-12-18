@@ -25,6 +25,7 @@ import { checkOperatorToken, getOperatorToken } from './operator-auth.js';
 import { BodyTooLargeError, MAX_BODY_BYTES } from './http-utils.js';
 import { listClaudeModels } from './claude-models.js';
 import { updateReport } from './update-check.js';
+import { closeCodexAppServerManager } from './codex-app-server.js';
 
 const HOST = '127.0.0.1';
 const PORT = Number(process.env.PORT) || 4317;
@@ -239,6 +240,92 @@ wss.on('connection', (ws, req, id, since) => {
 registry.setChainRunner(chainRunner); // chain.js imports the registry, so it is injected rather than imported back
 registry.setHiddenTargetCheck(isHiddenTarget);
 
+const SHUTDOWN_TIMEOUT_MS = 3000;
+
+/**
+ * Builds an idempotent shutdown handler that closes active sessions, shared
+ * provider managers, WebSocket clients, and the HTTP server before exiting,
+ * with an unref'd safety timer so a wedged connection cannot hang shutdown.
+ */
+export function createShutdownHandler({
+  closeSessions = registry.closeAllSessions,
+  closeManagers = () => closeCodexAppServerManager(),
+  wss: wsServer = wss,
+  server: httpServer = server,
+  exit = (code) => process.exit(code),
+  timeoutMs = SHUTDOWN_TIMEOUT_MS,
+  onBeforeExit = null,
+} = {}) {
+  let shuttingDown = false;
+  let exitTimer = null;
+
+  function finish(code = 0) {
+    if (exitTimer) {
+      clearTimeout(exitTimer);
+      exitTimer = null;
+    }
+    try {
+      onBeforeExit?.();
+    } catch {
+      // Best-effort cleanup (e.g. restoring TTY raw mode) before exiting.
+    }
+    exit(code);
+  }
+
+  return function shutdown() {
+    if (shuttingDown) return false;
+    shuttingDown = true;
+
+    exitTimer = setTimeout(() => {
+      finish(0);
+    }, timeoutMs);
+    exitTimer.unref?.();
+
+    try {
+      closeSessions?.();
+    } catch (err) {
+      console.error('Error closing sessions during shutdown:', err);
+    }
+
+    try {
+      closeManagers?.();
+    } catch (err) {
+      console.error('Error closing provider managers during shutdown:', err);
+    }
+
+    if (wsServer?.clients) {
+      for (const client of wsServer.clients) {
+        try {
+          if (typeof client.terminate === 'function') client.terminate();
+          else client.close?.();
+        } catch {
+          // Socket may already be closed.
+        }
+      }
+    }
+    try {
+      wsServer?.close?.(() => {});
+    } catch {
+      // Best-effort ws server close.
+    }
+
+    if (!httpServer || typeof httpServer.close !== 'function') {
+      finish(0);
+      return true;
+    }
+
+    try {
+      httpServer.close(() => {
+        finish(0);
+      });
+      httpServer.closeAllConnections?.();
+    } catch {
+      finish(0);
+    }
+    return true;
+  };
+}
+
 export { server, PORT, HOST, seedSessionDefaults };
 
 // Only auto-listen when run directly (`node src/server.js`), not when
@@ -260,6 +347,17 @@ function copyToClipboard(text) {
 }
 
 if (isMain) {
+  const shutdown = createShutdownHandler({
+    onBeforeExit: () => {
+      if (process.stdin.isTTY) {
+        process.stdin.setRawMode?.(false);
+        process.stdin.pause?.();
+      }
+    },
+  });
+  process.on('SIGINT', () => shutdown());
+  process.on('SIGTERM', () => shutdown());
+
   // Warms listClaudeModels()'s in-memory cache at process start instead of
   // on the first browser tab's launcher open - it spawns a throwaway CLI
   // process (see claude-models.js), so this moves that one-time latency to
@@ -285,7 +383,8 @@ if (isMain) {
       process.stdin.resume();
       process.stdin.on('keypress', (str, key) => {
         if (key && key.ctrl && key.name === 'c') {
-          process.exit(0);
+          shutdown();
+          return;
         }
         if (str === 'v' && !checking) {
           checking = true;

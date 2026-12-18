@@ -463,7 +463,11 @@ export function getCodexAppServerManager(options) {
   return defaultManager;
 }
 
-export function _resetCodexAppServerManager() {
+export function closeCodexAppServerManager() {
   defaultManager?.close();
   defaultManager = null;
+}
+
+export function _resetCodexAppServerManager() {
+  closeCodexAppServerManager();
 }
