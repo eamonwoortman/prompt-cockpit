@@ -389,6 +389,55 @@ test('GET/POST /api/git-guard, /api/pull-guard, and /api/command-rules validate 
     configured: true,
   });
 
+  registry._reset();
+  const secondProject = path.join(rootDir, 'second-project');
+  await mkdir(secondProject, { recursive: true });
+  const { row: sessionOne } = makeLiveSession({ cwd: projectDir });
+  const { row: sessionTwo } = makeLiveSession({ cwd: secondProject });
+
+  const unauthSessionGuard = await dispatch('POST', `/api/sessions/${sessionOne.id}/git-guard`, {
+    body: { mode: 'off' },
+  });
+  assert.equal(unauthSessionGuard.status, 401);
+
+  const sessionGet = await dispatch('GET', `/api/sessions/${sessionOne.id}/git-guard`, {
+    token: sessionOne.token,
+  });
+  assert.equal(sessionGet.status, 200);
+  assert.deepEqual(sessionGet.json(), {
+    mode: 'commit',
+    validateCommitMessage: true,
+    scope: 'global',
+  });
+
+  const badSessionGuard = await dispatch('POST', `/api/sessions/${sessionOne.id}/git-guard`, {
+    token: sessionOne.token,
+    body: { mode: 'bad-mode' },
+  });
+  assert.equal(badSessionGuard.status, 400);
+
+  const sessionPost = await dispatch('POST', `/api/sessions/${sessionOne.id}/git-guard`, {
+    token: sessionOne.token,
+    body: { mode: 'off', validateCommitMessage: false },
+  });
+  assert.equal(sessionPost.status, 200);
+  assert.deepEqual(sessionPost.json(), {
+    mode: 'off',
+    validateCommitMessage: false,
+    scope: 'global',
+  });
+
+  // Global policy updated by sessionOne is reflected in /api/git-guard and sessionTwo.
+  assert.deepEqual((await dispatch('GET', '/api/git-guard')).json(), {
+    mode: 'off',
+    validateCommitMessage: false,
+    configured: true,
+  });
+  assert.deepEqual(
+    (await dispatch('GET', `/api/sessions/${sessionTwo.id}/git-guard`, { token: sessionTwo.token })).json(),
+    { mode: 'off', validateCommitMessage: false, scope: 'global' },
+  );
+
   const initialPull = await dispatch('GET', '/api/pull-guard');
   assert.equal(initialPull.status, 200);
   assert.deepEqual(initialPull.json(), { enabled: true });

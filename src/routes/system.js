@@ -15,7 +15,7 @@ import { fetchAccountLimits } from '../account-limits.js';
 import { accountUsageCache } from '../account-usage-cache.js';
 import { resolveClaudeSubscription } from '../claude-subscriptions.js';
 import { updateChecker, UPDATE_CHECK_TOOLS } from '../update-check.js';
-import { readGitGuardSettings, readGitGuardSettingsState, setGitGuardSettings, GIT_GUARD_MODES } from '../git-commit-guard.js';
+import { readGitGuardSettingsState, updateGitGuardSettings, InvalidGitGuardError } from '../git-commit-guard.js';
 import { readPullGuardEnabled, setPullGuardEnabled } from '../git-pull-guard.js';
 import { listCommandRules, setCommandRuleEnabled } from '../command-rules.js';
 import { readHiddenAccounts, setHiddenAccounts, markHidden, hasVisibleTarget } from '../hidden-accounts.js';
@@ -94,24 +94,10 @@ export function registerSystemRoutes(router) {
 
   router.post('/api/git-guard', async (req, res) => {
     try {
-      let body;
-    try {
-      body = await readJsonBody(req);
+      const body = await readJsonBody(req);
+      return respondJson(res, 200, await updateGitGuardSettings(body));
     } catch (err) {
-      if (err instanceof InvalidJsonError) return respondJson(res, 400, { error: err.message });
-      throw err;
-    }
-      const current = await readGitGuardSettings();
-      const mode = body.mode ?? current.mode;
-      const validateCommitMessage = body.validateCommitMessage ?? current.validateCommitMessage;
-      if (!GIT_GUARD_MODES.includes(mode)) {
-        return respondJson(res, 400, { error: `mode must be one of ${GIT_GUARD_MODES.join(', ')}` });
-      }
-      if (typeof validateCommitMessage !== 'boolean') {
-        return respondJson(res, 400, { error: 'validateCommitMessage must be a boolean' });
-      }
-      return respondJson(res, 200, await setGitGuardSettings(null, { mode, validateCommitMessage }));
-    } catch (err) {
+      if (err instanceof InvalidGitGuardError) return respondJson(res, 400, { error: err.message });
       return handleRouteError(res, err);
     }
   });

@@ -8,7 +8,7 @@ import { PERMISSION_MODES } from '../permissions.js';
 import { readAllowRules, addAllowRule, removeAllowRule, formatRule } from '../permission-rules.js';
 import { setSessionTitle } from '../session-titles.js';
 import { setPluginEnabled, readEnabledPlugins } from '../plugin-settings.js';
-import { readGitGuardSettings, setGitGuardSettings, GIT_GUARD_MODES } from '../git-commit-guard.js';
+import { readGitGuardSettings, updateGitGuardSettings, InvalidGitGuardError } from '../git-commit-guard.js';
 import { setSessionDefaults } from '../session-defaults.js';
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -193,21 +193,24 @@ const ACTIONS = {
     return { enabled: Boolean(body.enabled) };
   },
 
-  'GET git-guard': async ({ row }) => readGitGuardSettings(row.cwd),
+  // Git commit guard is Cockpit-wide (stored in ~/.prompt-cockpit/settings.json).
+  // GET passes row.cwd solely for one-time migration of legacy per-project
+  // .claude/settings.local.json; POST updates the global server setting
+  // directly (never per-session/per-cwd) and returns `scope: 'global'`.
+  'GET git-guard': async ({ row }) => ({
+    ...(await readGitGuardSettings(row.cwd)),
+    scope: 'global',
+  }),
 
   'POST git-guard': async ({ row, req }) => {
     const body = await readJsonBody(req);
-    const current = await readGitGuardSettings(row.cwd);
-    const mode = body.mode ?? current.mode;
-    const validateCommitMessage = body.validateCommitMessage ?? current.validateCommitMessage;
-    if (!GIT_GUARD_MODES.includes(mode)) {
-      throw new RouteError(400, { error: `mode must be one of ${GIT_GUARD_MODES.join(', ')}` });
+    try {
+      const saved = await updateGitGuardSettings(body, { legacyCwd: row.cwd });
+      return { ...saved, scope: 'global' };
+    } catch (err) {
+      if (err instanceof InvalidGitGuardError) throw new RouteError(400, { error: err.message });
+      throw err;
     }
-    if (typeof validateCommitMessage !== 'boolean') {
-      throw new RouteError(400, { error: 'validateCommitMessage must be a boolean' });
-    }
-    await setGitGuardSettings(row.cwd, { mode, validateCommitMessage });
-    return { mode, validateCommitMessage };
   },
 
   // Pastes a handshake value onto THIS row -

@@ -6,7 +6,12 @@ import path from 'node:path';
 import {
   commandHasGitPush,
   commandTripsGuard,
+  InvalidGitGuardError,
+  readGitGuardSettingsState,
+  setGitGuardMode,
+  setGitGuardSettings,
   unwrapShellCommand,
+  updateGitGuardSettings,
   validateCommitCommand,
   validateScopedCommitMessage,
   GIT_GUARD_MODES,
@@ -203,6 +208,55 @@ test('commit command validator rejects non-regular or oversized -F message files
     assert.equal(hugeResult.valid, false);
     assert.match(hugeResult.reason, /exceeds 1 MB/);
   } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('setGitGuardSettings, setGitGuardMode, and updateGitGuardSettings persist globally and validate inputs', async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'prompt-cockpit-guard-settings-'));
+  const prevSettingsFile = process.env.COCKPIT_SETTINGS_FILE;
+  process.env.COCKPIT_SETTINGS_FILE = path.join(dir, 'settings.json');
+  try {
+    assert.deepEqual(await readGitGuardSettingsState(), {
+      mode: 'all',
+      validateCommitMessage: false,
+      configured: false,
+    });
+
+    await assert.rejects(
+      () => setGitGuardSettings({ mode: 'bogus', validateCommitMessage: false }),
+      InvalidGitGuardError,
+    );
+    await assert.rejects(
+      () => setGitGuardSettings({ mode: 'commit', validateCommitMessage: 'yes' }),
+      InvalidGitGuardError,
+    );
+    await assert.rejects(
+      () => setGitGuardMode('bogus'),
+      InvalidGitGuardError,
+    );
+
+    const saved = await setGitGuardSettings({ mode: 'commit', validateCommitMessage: true });
+    assert.deepEqual(saved, { mode: 'commit', validateCommitMessage: true });
+    assert.deepEqual(await readGitGuardSettingsState(), {
+      mode: 'commit',
+      validateCommitMessage: true,
+      configured: true,
+    });
+
+    const modeOnly = await setGitGuardMode('off');
+    assert.deepEqual(modeOnly, { mode: 'off', validateCommitMessage: true });
+
+    const patched = await updateGitGuardSettings({ validateCommitMessage: false });
+    assert.deepEqual(patched, { mode: 'off', validateCommitMessage: false });
+
+    await assert.rejects(
+      () => updateGitGuardSettings({ mode: 'invalid' }),
+      InvalidGitGuardError,
+    );
+  } finally {
+    if (prevSettingsFile === undefined) delete process.env.COCKPIT_SETTINGS_FILE;
+    else process.env.COCKPIT_SETTINGS_FILE = prevSettingsFile;
     await rm(dir, { recursive: true, force: true });
   }
 });

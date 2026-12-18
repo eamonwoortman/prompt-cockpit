@@ -225,7 +225,7 @@ test('codex-session enforces command-rules, git-pull-guard, and git-commit-guard
   assert.deepEqual(attrRes, { handled: true, result: { decision: 'decline' } });
   assert.ok(messages.some((m) => /AI attribution text/.test(m.decision_reason)));
 
-  await setGitGuardSettings(null, { mode: 'commit', validateCommitMessage: true });
+  await setGitGuardSettings({ mode: 'commit', validateCommitMessage: true });
   const badMsgRes = await manager.requestFromServer('item/commandExecution/requestApproval', {
     threadId: 'thread-guard-1',
     turnId: 'turn-guard-1',
@@ -287,7 +287,7 @@ test('grok-session enforces command-rules, git-pull-guard, and git-commit-guard'
   assert.deepEqual(commitBlocked, { outcome: { outcome: 'selected', optionId: 'reject-once' } });
   assert.ok(messages.some((m) => /AI attribution text/.test(m.decision_reason)));
 
-  await setGitGuardSettings(null, { mode: 'off', validateCommitMessage: false });
+  await setGitGuardSettings({ mode: 'off', validateCommitMessage: false });
   const commitAllowed = await askCmd('git commit -m "chore: save\n\nGenerated with Grok"', 'tc-commit-2');
   assert.deepEqual(commitAllowed, { outcome: { outcome: 'selected', optionId: 'allow-once' } });
 
@@ -351,7 +351,7 @@ test('antigravity-session enforces command-rules, git-pull-guard, and git-commit
   assert.deepEqual(attrBlocked, { outcome: { outcome: 'selected', optionId: 'reject-once' } });
   assert.ok(messages.some((m) => /AI attribution text/.test(m.decision_reason)));
 
-  await setGitGuardSettings(null, { mode: 'commit', validateCommitMessage: true });
+  await setGitGuardSettings({ mode: 'commit', validateCommitMessage: true });
   const badMsgBlocked = await askCmd('git commit -m "missing scope"', 'agy-commit-2');
   assert.deepEqual(badMsgBlocked, { outcome: { outcome: 'selected', optionId: 'reject-once' } });
 

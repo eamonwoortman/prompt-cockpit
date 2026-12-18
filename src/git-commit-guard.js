@@ -14,6 +14,8 @@ import { readServerSettings, updateServerSettings } from './server-settings.js';
 export const GIT_GUARD_MODES = ['commit', 'all', 'off'];
 const DEFAULT_MODE = 'all';
 
+export class InvalidGitGuardError extends Error {}
+
 function normalizeGitGuardSettings(guard = {}) {
   return {
     mode: GIT_GUARD_MODES.includes(guard.mode) ? guard.mode : DEFAULT_MODE,
@@ -21,14 +23,19 @@ function normalizeGitGuardSettings(guard = {}) {
   };
 }
 
-export async function readGitGuardSettingsState(cwd) {
+/**
+ * Read the Cockpit-wide git guard settings from `~/.prompt-cockpit/settings.json`.
+ * `legacyCwd` is only consulted once for migrating an older per-project
+ * `.claude/settings.local.json` when no server-wide setting exists yet.
+ */
+export async function readGitGuardSettingsState(legacyCwd) {
   const settings = await readServerSettings();
   if (settings.gitCommitGuard) {
     return { ...normalizeGitGuardSettings(settings.gitCommitGuard), configured: true };
   }
 
-  if (cwd) {
-    const legacySettings = await readSettingsFile(cwd);
+  if (legacyCwd) {
+    const legacySettings = await readSettingsFile(legacyCwd);
     if (legacySettings.gitCommitGuard) {
       const migrated = normalizeGitGuardSettings(legacySettings.gitCommitGuard);
       const saved = await updateServerSettings((current) => {
@@ -41,34 +48,65 @@ export async function readGitGuardSettingsState(cwd) {
   return { ...normalizeGitGuardSettings(), configured: false };
 }
 
-export async function readGitGuardSettings(cwd) {
-  const { mode, validateCommitMessage } = await readGitGuardSettingsState(cwd);
+/**
+ * Read the Cockpit-wide `{ mode, validateCommitMessage }` policy.
+ * `legacyCwd` is only used for one-time legacy per-project import.
+ */
+export async function readGitGuardSettings(legacyCwd) {
+  const { mode, validateCommitMessage } = await readGitGuardSettingsState(legacyCwd);
   return { mode, validateCommitMessage };
 }
 
-export async function readGitGuardMode(cwd) {
-  return (await readGitGuardSettings(cwd)).mode;
+/**
+ * Read the Cockpit-wide attribution guard mode.
+ * `legacyCwd` is only used for one-time legacy per-project import.
+ */
+export async function readGitGuardMode(legacyCwd) {
+  return (await readGitGuardSettings(legacyCwd)).mode;
 }
 
-export async function setGitGuardMode(cwd, mode) {
-  if (!GIT_GUARD_MODES.includes(mode)) throw new Error(`invalid gitCommitGuard mode: ${mode}`);
+/**
+ * Persist the Cockpit-wide attribution guard `mode` in server settings.
+ */
+export async function setGitGuardMode(mode) {
+  if (!GIT_GUARD_MODES.includes(mode)) throw new InvalidGitGuardError(`invalid gitCommitGuard mode: ${mode}`);
   return updateServerSettings((settings) => {
-    settings.gitCommitGuard = { ...(settings.gitCommitGuard || {}), mode };
+    settings.gitCommitGuard = normalizeGitGuardSettings({ ...(settings.gitCommitGuard || {}), mode });
     return settings.gitCommitGuard;
   });
 }
 
-export async function setGitGuardSettings(cwd, { mode, validateCommitMessage }) {
-  if (!GIT_GUARD_MODES.includes(mode)) throw new Error(`invalid gitCommitGuard mode: ${mode}`);
-  if (typeof validateCommitMessage !== 'boolean') throw new Error('validateCommitMessage must be a boolean');
+/**
+ * Persist the Cockpit-wide `{ mode, validateCommitMessage }` policy in server settings.
+ */
+export async function setGitGuardSettings({ mode, validateCommitMessage }) {
+  if (!GIT_GUARD_MODES.includes(mode)) throw new InvalidGitGuardError(`invalid gitCommitGuard mode: ${mode}`);
+  if (typeof validateCommitMessage !== 'boolean') throw new InvalidGitGuardError('validateCommitMessage must be a boolean');
   return updateServerSettings((settings) => {
-    settings.gitCommitGuard = {
+    settings.gitCommitGuard = normalizeGitGuardSettings({
       ...(settings.gitCommitGuard || {}),
       mode,
       validateCommitMessage,
-    };
+    });
     return settings.gitCommitGuard;
   });
+}
+
+/**
+ * Validate and apply a partial or full update to the Cockpit-wide git guard settings.
+ * `legacyCwd` is only used for one-time legacy migration when reading defaults.
+ */
+export async function updateGitGuardSettings(patch = {}, { legacyCwd } = {}) {
+  const current = await readGitGuardSettings(legacyCwd);
+  const mode = patch.mode ?? current.mode;
+  const validateCommitMessage = patch.validateCommitMessage ?? current.validateCommitMessage;
+  if (!GIT_GUARD_MODES.includes(mode)) {
+    throw new InvalidGitGuardError(`mode must be one of ${GIT_GUARD_MODES.join(', ')}`);
+  }
+  if (typeof validateCommitMessage !== 'boolean') {
+    throw new InvalidGitGuardError('validateCommitMessage must be a boolean');
+  }
+  return setGitGuardSettings({ mode, validateCommitMessage });
 }
 
 // 'commit' mode's command-shape check: a `git commit` (message trailer) or
