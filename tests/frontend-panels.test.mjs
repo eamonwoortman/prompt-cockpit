@@ -1821,3 +1821,85 @@ test('plan-usage-panel clears sticky weekFailed flag after subsequent stats succ
   assert.doesNotMatch(body.textContent, /Could not load/);
   assert.match(body.textContent, /None recorded/);
 });
+
+test('history-pane skips fetch when cwd is missing and exports markdown via fetch + Blob without ?op=', async (t) => {
+  const prevFetch = globalThis.fetch;
+  const prevCreateObjectURL = globalThis.URL.createObjectURL;
+  const prevRevokeObjectURL = globalThis.URL.revokeObjectURL;
+  const prevSetTimeout = globalThis.setTimeout;
+  const prevBody = globalThis.document.body;
+  const prevGetById = globalThis.document.getElementById;
+
+  const createdLinks = [];
+  let revokedUrl = null;
+  const fetchedUrls = [];
+  globalThis.URL.createObjectURL = () => 'blob:history-export-1';
+  globalThis.URL.revokeObjectURL = (u) => { revokedUrl = u; };
+  globalThis.setTimeout = (fn) => { fn(); return 1; };
+  globalThis.document.body = {
+    append(node) { createdLinks.push(node); },
+  };
+  const paneNodes = {
+    historyDetailPane: el('div'),
+    historyDetailPaneLabel: el('span'),
+    historyDetailPaneFollowLiveBtn: el('button'),
+    historyDetailPaneBody: el('div'),
+  };
+  globalThis.document.getElementById = (id) => paneNodes[id] || null;
+  globalThis.fetch = async (url) => {
+    fetchedUrls.push(String(url));
+    if (String(url).includes('/markdown')) {
+      return {
+        ok: true,
+        headers: { get: () => 'attachment; filename="hist-1.md"' },
+        blob: async () => new Blob(['# Transcript']),
+      };
+    }
+    return { ok: true, json: async () => ({ messages: [] }) };
+  };
+  t.after(() => {
+    globalThis.fetch = prevFetch;
+    globalThis.URL.createObjectURL = prevCreateObjectURL;
+    globalThis.URL.revokeObjectURL = prevRevokeObjectURL;
+    globalThis.setTimeout = prevSetTimeout;
+    globalThis.document.body = prevBody;
+    globalThis.document.getElementById = prevGetById;
+  });
+
+  const { initHistoryPane } = await import('../public/history-pane.js');
+  const modal = el('dialog');
+  modal.open = false;
+  modal.showModal = () => { modal.open = true; };
+  modal.close = () => { modal.open = false; };
+  modal.querySelectorAll = () => [];
+  const body = el('div');
+  const closeButton = el('button');
+  const titleEl = el('span');
+  const exportButton = el('button');
+
+  const pane = initHistoryPane({ modal, body, closeButton, titleEl, exportButton });
+  assert.equal(exportButton.disabled, true);
+
+  // 1. Missing cwd shows error immediately without calling /api/history/.
+  await pane.open({ sessionId: 's-no-cwd', cwd: null, label: 'Orphan', provider: 'claude' });
+  assert.equal(fetchedUrls.length, 0);
+  assert.equal(exportButton.disabled, true);
+  assert.match(body.textContent, /no recorded working directory/);
+
+  // 2. Valid cwd fetches history and exports via fetch + Blob without ?op=.
+  await pane.open({ sessionId: 's/1', cwd: '/repo', label: 'Session 1', provider: 'claude' });
+  assert.equal(fetchedUrls.length, 1);
+  assert.match(fetchedUrls[0], /^\/api\/history\/s%2F1\?/);
+  assert.doesNotMatch(fetchedUrls[0], /[?&]op=/);
+  assert.equal(exportButton.disabled, false);
+  assert.equal(exportButton.attrs.href, undefined);
+
+  await exportButton.dispatch('click', { preventDefault() {} });
+  assert.equal(fetchedUrls.length, 2);
+  assert.match(fetchedUrls[1], /^\/api\/history\/s%2F1\/markdown\?/);
+  assert.doesNotMatch(fetchedUrls[1], /[?&]op=/);
+  assert.equal(createdLinks.length, 1);
+  assert.equal(createdLinks[0].attrs.href, 'blob:history-export-1');
+  assert.equal(createdLinks[0].download, 'hist-1.md');
+  assert.equal(revokedUrl, 'blob:history-export-1');
+});

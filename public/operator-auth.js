@@ -1,8 +1,8 @@
 // Browser half of the process-level operator token. Captures `?op=` from
 // the console URL (server.js prints it on listen), stores it in
-// localStorage, and attaches `X-Cockpit-Operator` to every /api/ fetch.
-// Navigation downloads (export .md) and the websocket still need `op=`
-// in the query string - browsers cannot set that header on those.
+// localStorage, and attaches `X-Cockpit-Operator` to every /api/ fetch
+// (including markdown exports). Only the websocket still needs `op=` in
+// the query string - browsers cannot set custom headers on WS upgrades.
 const STORAGE_KEY = 'cockpit:operatorToken';
 
 function captureFromUrl() {
@@ -29,7 +29,7 @@ export function getOperatorToken() {
 }
 
 // Not exported - only initOperatorGate's submit handler (below, in this
-// file) calls it; every other module goes through appendOperatorQuery/the
+// file) calls it; every other module goes through getOperatorToken()/the
 // patched fetch instead of setting the token directly.
 function setOperatorToken(value) {
   const trimmed = (value || '').trim();
@@ -39,12 +39,6 @@ function setOperatorToken(value) {
   } catch {
     // private mode
   }
-}
-
-export function appendOperatorQuery(searchParams) {
-  const token = getOperatorToken();
-  if (token) searchParams.set('op', token);
-  return searchParams;
 }
 
 const origFetch = window.fetch.bind(window);

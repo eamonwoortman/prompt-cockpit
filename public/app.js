@@ -2334,13 +2334,16 @@ async function loadResumable() {
       info.append(time);
     }
     info.addEventListener('click', () => startSession({ cwd: s.cwd, resume: s.sessionId, provider, subscription: s.subscription || subscription }));
+    const hasCwd = typeof s.cwd === 'string' && s.cwd.trim().length > 0;
     const renameBtn = document.createElement('button');
     renameBtn.type = 'button';
     renameBtn.className = 'btn renameResumeBtn';
     renameBtn.textContent = '✎';
-    renameBtn.title = 'Rename this session';
+    renameBtn.disabled = !hasCwd;
+    renameBtn.title = hasCwd ? 'Rename this session' : 'Unavailable: session has no recorded working directory';
     renameBtn.addEventListener('click', async (event) => {
       event.stopPropagation();
+      if (!hasCwd) return;
       const next = prompt('Rename this session:', s.title || '');
       if (next === null) return;
       try {
@@ -2358,9 +2361,13 @@ async function loadResumable() {
     viewBtn.type = 'button';
     viewBtn.className = 'btn viewHistoryBtn';
     viewBtn.textContent = 'View';
-    viewBtn.title = 'Read-only transcript, no live session started';
+    viewBtn.disabled = !hasCwd;
+    viewBtn.title = hasCwd
+      ? 'Read-only transcript, no live session started'
+      : 'Unavailable: session has no recorded working directory';
     viewBtn.addEventListener('click', (event) => {
       event.stopPropagation();
+      if (!hasCwd) return;
       historyPane.open({
         sessionId: s.sessionId,
         cwd: s.cwd,

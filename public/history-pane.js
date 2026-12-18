@@ -4,7 +4,6 @@
 // #stream/#detailPane pair in app.js). tool-call-store.js's WeakMap
 // keying keeps this modal isolated from whatever's showing in #stream.
 import { renderMessage, resetStreamView } from '/stream-view.js';
-import { appendOperatorQuery } from '/operator-auth.js';
 import { initDetailPane } from '/detail-pane.js';
 
 export function initHistoryPane({ modal, body, closeButton, titleEl, exportButton }) {
@@ -18,6 +17,58 @@ export function initHistoryPane({ modal, body, closeButton, titleEl, exportButto
 
   let openGen = 0;
   let openAbort = null;
+  let currentExport = null;
+
+  function renderError(message) {
+    const wrap = document.createElement('span');
+    wrap.className = 'msg error';
+    const bodyText = document.createElement('span');
+    bodyText.className = 'body';
+    bodyText.textContent = message;
+    wrap.append(bodyText);
+    body.replaceChildren(wrap);
+  }
+
+  function setExportTarget(target) {
+    currentExport = target;
+    if (exportButton) exportButton.disabled = !target;
+  }
+
+  if (exportButton) {
+    exportButton.disabled = true;
+    exportButton.addEventListener('click', async (event) => {
+      event.preventDefault();
+      const target = currentExport;
+      if (!target) return;
+      const qs = new URLSearchParams({ cwd: target.cwd, provider: target.provider });
+      if (target.subscription) qs.set('subscription', target.subscription);
+      const url = `/api/history/${encodeURIComponent(target.sessionId)}/markdown?${qs}`;
+      exportButton.disabled = true;
+      try {
+        const res = await fetch(url);
+        if (!res.ok) {
+          const err = await res.json().catch(() => ({}));
+          throw new Error(err.error || res.statusText);
+        }
+        const blob = await res.blob();
+        const disposition = res.headers?.get?.('content-disposition') || '';
+        const match = /filename="([^"]+)"/.exec(disposition);
+        const filename = match ? match[1] : `session-${target.sessionId}.md`;
+        const objectUrl = URL.createObjectURL(blob);
+        const link = document.createElement('a');
+        link.href = objectUrl;
+        link.download = filename;
+        document.body.append(link);
+        link.click();
+        link.remove();
+        setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+      } catch (err) {
+        renderError(`Could not export transcript: ${String((err && err.message) || err)}`);
+      } finally {
+        exportButton.disabled = !currentExport;
+      }
+    });
+  }
 
   closeButton.addEventListener('click', close);
   modal.addEventListener('click', (event) => {
@@ -27,6 +78,7 @@ export function initHistoryPane({ modal, body, closeButton, titleEl, exportButto
     openGen++;
     openAbort?.abort();
     openAbort = null;
+    setExportTarget(null);
     body.innerHTML = '';
     detailPane.reset(body);
   });
@@ -35,6 +87,7 @@ export function initHistoryPane({ modal, body, closeButton, titleEl, exportButto
     openGen++;
     openAbort?.abort();
     openAbort = null;
+    setExportTarget(null);
     if (modal.open) modal.close();
   }
 
@@ -48,12 +101,19 @@ export function initHistoryPane({ modal, body, closeButton, titleEl, exportButto
     body.innerHTML = '<span class="tool-pending">Loading...</span>';
     detailPane.reset(body); // clear whatever the previously-viewed session (or a failed fetch) left showing before this one's data arrives
     if (!modal.open) modal.showModal();
-    const qs = new URLSearchParams({ cwd: cwd || '', provider: provider || 'claude' });
+    const trimmedCwd = typeof cwd === 'string' ? cwd.trim() : '';
+    if (!trimmedCwd) {
+      setExportTarget(null);
+      openAbort = null;
+      renderError('Could not load history: session has no recorded working directory');
+      return;
+    }
+    const resolvedProvider = provider || 'claude';
+    const qs = new URLSearchParams({ cwd: trimmedCwd, provider: resolvedProvider });
     if (subscription) qs.set('subscription', subscription);
-    appendOperatorQuery(qs);
-    if (exportButton) exportButton.href = `/api/history/${sessionId}/markdown?${qs}`;
+    setExportTarget({ sessionId, cwd: trimmedCwd, provider: resolvedProvider, subscription });
     try {
-      const res = await fetch(`/api/history/${sessionId}?${qs}`, { signal: controller.signal });
+      const res = await fetch(`/api/history/${encodeURIComponent(sessionId)}?${qs}`, { signal: controller.signal });
       if (myGen !== openGen) return;
       if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || res.statusText);
       const { messages } = await res.json();
@@ -88,13 +148,7 @@ export function initHistoryPane({ modal, body, closeButton, titleEl, exportButto
       // build this via textContent rather than innerHTML like every other
       // error block (stream-view.js's appendBlock) instead of being the one
       // innerHTML-with-untrusted-text spot in the renderer.
-      const wrap = document.createElement('span');
-      wrap.className = 'msg error';
-      const bodyText = document.createElement('span');
-      bodyText.className = 'body';
-      bodyText.textContent = `Could not load history: ${String((err && err.message) || err)}`;
-      wrap.append(bodyText);
-      body.replaceChildren(wrap);
+      renderError(`Could not load history: ${String((err && err.message) || err)}`);
     } finally {
       if (openAbort === controller) openAbort = null;
     }
