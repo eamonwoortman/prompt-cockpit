@@ -94,19 +94,32 @@ export async function setGitGuardSettings({ mode, validateCommitMessage }) {
 
 /**
  * Validate and apply a partial or full update to the Cockpit-wide git guard settings.
- * `legacyCwd` is only used for one-time legacy migration when reading defaults.
+ * Merges inside `updateServerSettings` so concurrent partial updates do not clobber
+ * each other. `legacyCwd` is only used for one-time legacy migration when no server
+ * setting exists yet.
  */
 export async function updateGitGuardSettings(patch = {}, { legacyCwd } = {}) {
-  const current = await readGitGuardSettings(legacyCwd);
-  const mode = patch.mode ?? current.mode;
-  const validateCommitMessage = patch.validateCommitMessage ?? current.validateCommitMessage;
-  if (!GIT_GUARD_MODES.includes(mode)) {
+  if (patch.mode !== undefined && !GIT_GUARD_MODES.includes(patch.mode)) {
     throw new InvalidGitGuardError(`mode must be one of ${GIT_GUARD_MODES.join(', ')}`);
   }
-  if (typeof validateCommitMessage !== 'boolean') {
+  if (patch.validateCommitMessage !== undefined && typeof patch.validateCommitMessage !== 'boolean') {
     throw new InvalidGitGuardError('validateCommitMessage must be a boolean');
   }
-  return setGitGuardSettings({ mode, validateCommitMessage });
+  let legacyGuard = null;
+  if (legacyCwd) {
+    const serverSettings = await readServerSettings();
+    if (!serverSettings.gitCommitGuard) {
+      legacyGuard = (await readSettingsFile(legacyCwd)).gitCommitGuard || null;
+    }
+  }
+  return updateServerSettings((settings) => {
+    const base = normalizeGitGuardSettings(settings.gitCommitGuard || legacyGuard || {});
+    settings.gitCommitGuard = normalizeGitGuardSettings({
+      mode: patch.mode ?? base.mode,
+      validateCommitMessage: patch.validateCommitMessage ?? base.validateCommitMessage,
+    });
+    return settings.gitCommitGuard;
+  });
 }
 
 // 'commit' mode's command-shape check: a `git commit` (message trailer) or

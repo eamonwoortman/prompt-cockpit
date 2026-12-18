@@ -250,6 +250,17 @@ test('setGitGuardSettings, setGitGuardMode, and updateGitGuardSettings persist g
     const patched = await updateGitGuardSettings({ validateCommitMessage: false });
     assert.deepEqual(patched, { mode: 'off', validateCommitMessage: false });
 
+    // Concurrent partial updates must merge inside updateServerSettings without losing either field.
+    await Promise.all([
+      updateGitGuardSettings({ mode: 'commit' }),
+      updateGitGuardSettings({ validateCommitMessage: true }),
+    ]);
+    assert.deepEqual(await readGitGuardSettingsState(), {
+      mode: 'commit',
+      validateCommitMessage: true,
+      configured: true,
+    });
+
     await assert.rejects(
       () => updateGitGuardSettings({ mode: 'invalid' }),
       InvalidGitGuardError,
