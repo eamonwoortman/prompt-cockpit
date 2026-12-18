@@ -10,6 +10,18 @@ export function createAccountUsageCache({ now = () => Date.now(), timeoutMs = 20
     return entries.get(key);
   }
 
+  async function runWithTimeout(fn) {
+    let timer;
+    try {
+      return await Promise.race([
+        Promise.resolve().then(() => fn()),
+        new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new Error('Account usage lookup timed out')), timeoutMs);
+        }),
+      ]);
+    } finally { clearTimeout(timer); }
+  }
+
   async function fetch(key, read, { refresh = false } = {}) {
     const entry = entryFor(key);
     if (entry.pending) return entry.pending;
@@ -18,20 +30,19 @@ export function createAccountUsageCache({ now = () => Date.now(), timeoutMs = 20
       throw entry.error;
     }
     entry.pending = Promise.resolve().then(async () => {
-      let timer;
+      // Launcher refreshes reuse an active session's CLI instead of
+      // spawning a throwaway one. A turn uses its own completed query.
+      const activeRead = !refresh && Array.from(entry.readers).at(-1);
+      if (!activeRead) return runWithTimeout(read);
       try {
-        return await Promise.race([
-          Promise.resolve().then(() => {
-            // Launcher refreshes reuse an active session's CLI instead of
-            // spawning a throwaway one. A turn uses its own completed query.
-            const activeRead = !refresh && Array.from(entry.readers).at(-1);
-            return (activeRead || read)();
-          }),
-          new Promise((_, reject) => {
-            timer = setTimeout(() => reject(new Error('Account usage lookup timed out')), timeoutMs);
-          }),
-        ]);
-      } finally { clearTimeout(timer); }
+        return await runWithTimeout(activeRead);
+      } catch (error) {
+        // Drop the failing live reader so subsequent refreshes do not keep
+        // hitting a dying session, then fall back to the caller's read.
+        entry.readers.delete(activeRead);
+        if (typeof read !== 'function') throw error;
+        return runWithTimeout(read);
+      }
     }).then((rateLimits) => {
       entry.result = { rateLimits, fetchedAtMs: now() };
       entry.error = null;
