@@ -151,6 +151,7 @@ const detailPane = initDetailPane({
   initialWidth: persistedTurnChartPrefs.detailPaneWidth,
   onWidthChange: (width) => patchSettings({ detailPaneWidth: width }),
   tasksToggleBtn: taskPanelToggleBtn,
+  offsetTarget: document.documentElement,
   getSubscription: () => currentSubscription,
   onAddDiffToPrompt: (text) => compose.appendText(text),
   loadDiff: async (mode) => {

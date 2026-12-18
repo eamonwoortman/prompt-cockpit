@@ -41,7 +41,7 @@ const AGENT_POLL_MS = 2000;
 // session's own tool_result. Clicking the status line resumes it.
 const AGENT_STALL_POLLS_BEFORE_STOP = 4;
 
-export function initDetailPane({ panel, headerLabel, followLiveBtn, tabButtons, body, resizeHandle, initialWidth, onWidthChange, tasksToggleBtn, getSubscription = () => null, loadDiff = null, onAddDiffToPrompt = null }) {
+export function initDetailPane({ panel, headerLabel, followLiveBtn, tabButtons, body, resizeHandle, initialWidth, onWidthChange, tasksToggleBtn, offsetTarget = null, getSubscription = () => null, loadDiff = null, onAddDiffToPrompt = null }) {
   let enabled = true;
   let currentContainer = null;
   let pinnedId = null; // set by an explicit row click; cleared by followLive() or reset()
@@ -82,14 +82,18 @@ export function initDetailPane({ panel, headerLabel, followLiveBtn, tabButtons, 
   // otherwise beat that breakpoint's `width: 100%` rule and break the layout.
   const isNarrowLayout = () => window.matchMedia('(max-width: 900px)').matches;
 
-  // Keeps --detail-pane-offset (style.css) equal to the pane's real
-  // on-screen width so #approvalBanner/#compose stop at #stream's right
-  // edge instead of running full width underneath the docked pane. 0
-  // whenever the pane isn't taking up horizontal space: disabled, or the
-  // narrow-viewport breakpoint stacked it below #stream instead.
+  // Keeps --detail-pane-offset (style-approval.css) equal to the pane's
+  // real on-screen width when an offsetTarget is provided (the live
+  // pane passes document.documentElement) so #approvalBanner stops at
+  // #stream's right edge instead of running full width underneath the
+  // docked pane. 0 whenever the pane isn't taking up horizontal space:
+  // disabled, or the narrow-viewport breakpoint stacked it below #stream
+  // instead. Secondary panes like #historyDetailPane omit offsetTarget
+  // so they cannot overwrite the live pane's offset.
   function syncOffset() {
+    if (!offsetTarget) return;
     const offset = enabled && !isNarrowLayout() ? panel.getBoundingClientRect().width : 0;
-    document.documentElement.style.setProperty('--detail-pane-offset', `${offset}px`);
+    offsetTarget.style.setProperty('--detail-pane-offset', `${offset}px`);
   }
 
   // Sets the persisted width (if any) synchronously, before the first
@@ -99,15 +103,17 @@ export function initDetailPane({ panel, headerLabel, followLiveBtn, tabButtons, 
   // it sees the real initial width, not the pre-resize CSS default.
   initResizablePanel({ panel, handle: resizeHandle, minWidthPx: MIN_WIDTH_PX, initialWidth, onWidthChange, isNarrowLayout });
 
-  syncOffset();
-  window.addEventListener('resize', syncOffset);
-  // The explicit syncOffset() calls above only cover timing gaps caught in
-  // the wild - anything slipping through them would leave the offset stale.
-  // A ResizeObserver needs no call site: it fires on any real size change.
-  // Kept alongside the explicit calls, since those also encode the
-  // isNarrowLayout() 0-when-stacked case a bare resize can't.
-  if (typeof ResizeObserver !== 'undefined') {
-    new ResizeObserver(syncOffset).observe(panel);
+  if (offsetTarget) {
+    syncOffset();
+    window.addEventListener('resize', syncOffset);
+    // The explicit syncOffset() calls above only cover timing gaps caught in
+    // the wild - anything slipping through them would leave the offset stale.
+    // A ResizeObserver needs no call site: it fires on any real size change.
+    // Kept alongside the explicit calls, since those also encode the
+    // isNarrowLayout() 0-when-stacked case a bare resize can't.
+    if (typeof ResizeObserver !== 'undefined') {
+      new ResizeObserver(syncOffset).observe(panel);
+    }
   }
 
   // Explicit click on a row - always pins, whether the row clicked is the

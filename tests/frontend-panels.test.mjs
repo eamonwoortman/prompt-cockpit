@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { registerHooks } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { installDomStub } from './helpers/dom-stub.mjs';
@@ -595,4 +595,142 @@ test('chain-ui encodes/decodes targets, renders state, edits chain list, chains 
   logEntries = [];
   await refs.logBtn.click();
   assert.match(refs.logEl.children[0].textContent, /Nothing yet/);
+});
+
+test('detail-pane scopes --detail-pane-offset to live pane so #historyDetailPane does not overwrite it', async (t) => {
+  const prevWindow = globalThis.window;
+  const prevFetch = globalThis.fetch;
+  const prevGetElementById = globalThis.document.getElementById;
+  const prevDocumentElement = globalThis.document.documentElement;
+  const prevResizeObserver = globalThis.ResizeObserver;
+
+  const windowResizeListeners = [];
+  const observedPanels = [];
+  const docProps = new Map();
+  const docEl = {
+    style: {
+      setProperty: (name, value) => docProps.set(name, value),
+      getPropertyValue: (name) => docProps.get(name) ?? '',
+    },
+  };
+
+  function makePaneEl(width = 0) {
+    const node = el('div');
+    const classes = new Set();
+    let currentWidth = width;
+    node.classList = {
+      add: (...names) => names.forEach((n) => classes.add(n)),
+      remove: (...names) => names.forEach((n) => classes.delete(n)),
+      toggle: (name, force) => {
+        const next = force === undefined ? !classes.has(name) : Boolean(force);
+        if (next) classes.add(name);
+        else classes.delete(name);
+        return next;
+      },
+      contains: (name) => classes.has(name),
+    };
+    node.setAttribute = (k, v) => { node.attrs[k] = String(v); };
+    node.replaceChildren = (...children) => { node.children = children; };
+    node.getBoundingClientRect = () => ({ width: currentWidth, height: 400 });
+    node.setWidth = (w) => { currentWidth = w; };
+    return node;
+  }
+
+  function makeTabButtons() {
+    return ['summary', 'payload', 'result', 'timing'].map((tab) => {
+      const btn = makePaneEl();
+      btn.dataset.tab = tab;
+      return btn;
+    });
+  }
+
+  const historyElements = {
+    historyDetailPane: makePaneEl(380),
+    historyDetailPaneLabel: makePaneEl(),
+    historyDetailPaneFollowLiveBtn: makePaneEl(),
+    historyDetailPaneBody: makePaneEl(),
+  };
+
+  globalThis.window = {
+    fetch: async () => ({ ok: true, json: async () => ({ messages: [] }) }),
+    matchMedia: () => ({ matches: false }),
+    addEventListener: (type, fn) => {
+      if (type === 'resize') windowResizeListeners.push(fn);
+    },
+  };
+  globalThis.fetch = globalThis.window.fetch;
+  globalThis.document.documentElement = docEl;
+  globalThis.document.getElementById = (id) => historyElements[id] || null;
+  globalThis.ResizeObserver = class {
+    constructor(cb) { this.cb = cb; }
+    observe(target) { observedPanels.push({ target, cb: this.cb }); }
+  };
+
+  t.after(() => {
+    globalThis.window = prevWindow;
+    globalThis.fetch = prevFetch;
+    globalThis.document.getElementById = prevGetElementById;
+    globalThis.document.documentElement = prevDocumentElement;
+    globalThis.ResizeObserver = prevResizeObserver;
+  });
+
+  const { initDetailPane } = await import('../public/detail-pane.js');
+  const { initHistoryPane } = await import('../public/history-pane.js');
+
+  const livePanel = makePaneEl(420);
+  const livePane = initDetailPane({
+    panel: livePanel,
+    headerLabel: makePaneEl(),
+    followLiveBtn: makePaneEl(),
+    tabButtons: makeTabButtons(),
+    body: makePaneEl(),
+    offsetTarget: docEl,
+  });
+
+  assert.equal(docEl.style.getPropertyValue('--detail-pane-offset'), '420px');
+  assert.equal(observedPanels.length, 1);
+  assert.equal(observedPanels[0].target, livePanel);
+  assert.equal(windowResizeListeners.length, 1);
+
+  const modal = makePaneEl();
+  modal.querySelectorAll = () => makeTabButtons();
+  modal.close = () => {
+    if (!modal.open) return;
+    modal.open = false;
+    modal.dispatch('close');
+  };
+  const historyBody = makePaneEl();
+  const historyPane = initHistoryPane({
+    modal,
+    body: historyBody,
+    closeButton: makePaneEl(),
+    titleEl: makePaneEl(),
+    exportButton: makePaneEl(),
+  });
+
+  // #historyDetailPane must neither overwrite --detail-pane-offset nor attach global resize observers.
+  assert.equal(docEl.style.getPropertyValue('--detail-pane-offset'), '420px');
+  assert.equal(observedPanels.length, 1);
+  assert.equal(windowResizeListeners.length, 1);
+
+  // Opening and closing History (with a different pane width) leaves live offset intact.
+  historyElements.historyDetailPane.setWidth(290);
+  await historyPane.open({ sessionId: 'hist-1', label: 'Past session' });
+  for (const fn of windowResizeListeners) fn();
+  assert.equal(docEl.style.getPropertyValue('--detail-pane-offset'), '420px');
+  historyPane.close();
+  assert.equal(docEl.style.getPropertyValue('--detail-pane-offset'), '420px');
+
+  // Live pane still updates --detail-pane-offset on toggle and resize.
+  livePane.setEnabled(false);
+  assert.equal(docEl.style.getPropertyValue('--detail-pane-offset'), '0px');
+  livePane.setEnabled(true);
+  assert.equal(docEl.style.getPropertyValue('--detail-pane-offset'), '420px');
+  livePanel.setWidth(500);
+  observedPanels[0].cb();
+  assert.equal(docEl.style.getPropertyValue('--detail-pane-offset'), '500px');
+
+  // Confirm app.js wires the live pane to document.documentElement.
+  const appSource = readFileSync(new URL('../public/app.js', import.meta.url), 'utf8');
+  assert.match(appSource, /initDetailPane\(\{[\s\S]*?offsetTarget:\s*document\.documentElement/);
 });
