@@ -58,6 +58,7 @@ export function initDetailPane({ panel, headerLabel, followLiveBtn, tabButtons, 
   const tasksTabButton = tabButtons.find((b) => b.dataset.tab === 'tasks') || null;
   const changesTabButton = tabButtons.find((b) => b.dataset.tab === 'changes') || null;
   const agentTabButton = tabButtons.find((b) => b.dataset.tab === 'agent') || null;
+  const isToolTab = (tab) => tab !== 'changes' && tab !== 'tasks' && tab !== 'agent';
 
   // Agent tab state - set by showAgent(), polled independently of the
   // tool-call live-follow machinery above (a subagent's transcript is a
@@ -103,6 +104,7 @@ export function initDetailPane({ panel, headerLabel, followLiveBtn, tabButtons, 
   // it sees the real initial width, not the pre-resize CSS default.
   initResizablePanel({ panel, handle: resizeHandle, minWidthPx: MIN_WIDTH_PX, initialWidth, onWidthChange, isNarrowLayout });
 
+  let resizeObserver = null;
   if (offsetTarget) {
     syncOffset();
     window.addEventListener('resize', syncOffset);
@@ -112,7 +114,8 @@ export function initDetailPane({ panel, headerLabel, followLiveBtn, tabButtons, 
     // Kept alongside the explicit calls, since those also encode the
     // isNarrowLayout() 0-when-stacked case a bare resize can't.
     if (typeof ResizeObserver !== 'undefined') {
-      new ResizeObserver(syncOffset).observe(panel);
+      resizeObserver = new ResizeObserver(syncOffset);
+      resizeObserver.observe(panel);
     }
   }
 
@@ -140,9 +143,9 @@ export function initDetailPane({ panel, headerLabel, followLiveBtn, tabButtons, 
     currentRecord = record;
     highlightRow(record);
     // An explicit click on a tool-call row is a direct request to see it -
-    // bring the pane back from Tasks/Agent if that's what it was showing,
-    // same reasoning as clearing textView above.
-    if (activeTab === 'tasks' || activeTab === 'agent' || activeTab === 'changes') { setActiveTab('summary'); return; }
+    // bring the pane back from Tasks/Agent/Changes if that's what it was
+    // showing, same reasoning as clearing textView above.
+    if (!isToolTab(activeTab)) { setActiveTab('summary'); return; }
     render();
   }
 
@@ -157,8 +160,24 @@ export function initDetailPane({ panel, headerLabel, followLiveBtn, tabButtons, 
     currentRecord = null;
     textView = { id, label, text };
     updateLiveIndicator();
-    if (activeTab === 'tasks' || activeTab === 'agent' || activeTab === 'changes') { setActiveTab('summary'); return; }
+    if (!isToolTab(activeTab)) { setActiveTab('summary'); return; }
     render();
+  }
+
+  function isBodyFocused() {
+    const active = document.activeElement;
+    return Boolean(active && typeof body.contains === 'function' && body.contains(active));
+  }
+
+  function shouldAutoRefreshSessionChanges() {
+    return changesSource === 'session' && changesFile == null && !isBodyFocused();
+  }
+
+  function renderChangesInPlace() {
+    if (!enabled || textView || activeTab !== 'changes') return;
+    const prevScrollTop = body.scrollTop;
+    renderChangesTab();
+    if (prevScrollTop != null) body.scrollTop = prevScrollTop;
   }
 
   // Called by stream-view.js the moment a new tool_use row is created.
@@ -167,26 +186,40 @@ export function initDetailPane({ panel, headerLabel, followLiveBtn, tabButtons, 
   // the point of pinning.
   function onToolCallStarted(container, record) {
     currentContainer = container;
+    const hasFileChange = summarizeFileChange(record.name, record.input).length > 0;
     // Revealed on the first file edit and never re-hidden, like Tasks; it
-    // does not take focus, only re-renders if it is already showing.
-    if (changesTabButton && summarizeFileChange(record.name, record.input).length) {
+    // does not take focus, and only updates the session-files summary table
+    // when the user is not interacting with a file diff or focused inside body.
+    if (changesTabButton && hasFileChange) {
       changesTabButton.hidden = false;
-      if (activeTab === 'changes') render();
     }
     if (pinnedId != null) {
       updateLiveIndicator();
-      return;
+    } else {
+      currentRecord = record;
+      highlightRow(record);
+      if (isToolTab(activeTab)) render();
     }
-    currentRecord = record;
-    highlightRow(record);
-    render();
+    if (activeTab === 'changes' && hasFileChange && shouldAutoRefreshSessionChanges()) {
+      renderChangesInPlace();
+    }
   }
 
   // Called by stream-view.js when a tool_result lands - refreshes the pane
   // only if it's currently showing that exact record (so duration/result
-  // text update live without stealing focus from a pinned different row).
+  // text update live without stealing focus from a pinned different row), or
+  // if a file-editing call failed while viewing the idle session Changes table.
   function onToolResultArrived(container, id) {
-    if (activeTab === 'changes' || (currentRecord && currentRecord.id === id)) render();
+    if (currentRecord && currentRecord.id === id && isToolTab(activeTab)) {
+      render();
+      return;
+    }
+    if (activeTab === 'changes' && container === currentContainer && shouldAutoRefreshSessionChanges()) {
+      const record = getToolCallRecord(container, id);
+      if (record && record.status === 'error' && summarizeFileChange(record.name, record.input).length > 0) {
+        renderChangesInPlace();
+      }
+    }
   }
 
   // Streamed output for a running command: refresh only when the Result tab
@@ -196,12 +229,19 @@ export function initDetailPane({ panel, headerLabel, followLiveBtn, tabButtons, 
   }
 
   function followLive() {
+    stopAgentPoll();
     pinnedId = null;
     textView = null;
     const record = currentContainer ? getMostRecentToolCallRecord(currentContainer) : null;
     if (record) {
       currentRecord = record;
       highlightRow(record);
+    } else {
+      updateLiveIndicator();
+    }
+    if (!isToolTab(activeTab)) {
+      setActiveTab('summary');
+      return;
     }
     render();
   }
@@ -437,6 +477,11 @@ export function initDetailPane({ panel, headerLabel, followLiveBtn, tabButtons, 
   function fetchGitDiff() {
     const mode = changesSource;
     const gen = ++gitDiffGen;
+    if (!loadDiff) {
+      gitDiff = { mode, files: [], error: 'Workspace diff is unavailable.' };
+      if (activeTab === 'changes') render();
+      return;
+    }
     gitDiff = null;
     loadDiff(mode).then((data) => {
       if (gen !== gitDiffGen) return;
@@ -548,7 +593,7 @@ export function initDetailPane({ panel, headerLabel, followLiveBtn, tabButtons, 
         makeKeyboardClickable(tr, () => {
           if (collapsedChangeDirs.has(dir.key)) collapsedChangeDirs.delete(dir.key);
           else collapsedChangeDirs.add(dir.key);
-          render();
+          renderChangesInPlace();
         });
         if (open) emit(dir, depth + 1);
       }
@@ -959,6 +1004,15 @@ export function initDetailPane({ panel, headerLabel, followLiveBtn, tabButtons, 
     renderEmpty();
   }
 
+  function destroy() {
+    stopAgentPoll();
+    if (offsetTarget) {
+      window.removeEventListener?.('resize', syncOffset);
+      resizeObserver?.disconnect();
+      resizeObserver = null;
+    }
+  }
+
   renderEmpty();
 
   return {
@@ -974,12 +1028,13 @@ export function initDetailPane({ panel, headerLabel, followLiveBtn, tabButtons, 
     setTasks,
     showTasks,
     showWorkspaceDiff() {
-      changesTabButton.hidden = false;
-      changesSource = 'unstaged';
+      if (changesTabButton) changesTabButton.hidden = false;
+      changesSource = loadDiff ? 'unstaged' : 'session';
       changesFile = null;
       setActiveTab('changes');
     },
     showAgent,
+    destroy,
     isEnabled: () => enabled,
     // Exposed for app.js: setEnabled()'s own syncOffset() fires before
     // #streamWrap is flipped back to display:flex, so it measures a

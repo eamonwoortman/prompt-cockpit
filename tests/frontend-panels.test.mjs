@@ -60,6 +60,14 @@ function enhanceElement(el) {
     },
     configurable: true,
   });
+  Object.defineProperty(el, 'textContent', {
+    get() { return this.children.map((c) => (c.textContent !== undefined ? c.textContent : '')).join(''); },
+    set(v) {
+      const s = String(v ?? '');
+      this.children = s ? [globalThis.document.createTextNode(s)] : [];
+    },
+    configurable: true,
+  });
 
   if (el.tag === 'select') {
     Object.defineProperty(el, 'value', {
@@ -79,8 +87,80 @@ function enhanceElement(el) {
   el.hidden = false;
   el.title = '';
   el.open = false;
+  el.scrollTop = 0;
+  el.scrollHeight = 400;
+  el.clientHeight = 200;
   el.showModal = () => { el.open = true; };
   el.close = () => { el.open = false; };
+  el.setAttribute = (k, v) => { el.attrs[k] = String(v); };
+  el.getAttribute = (k) => (k in el.attrs ? el.attrs[k] : null);
+  Object.defineProperty(el, 'firstElementChild', {
+    get() { return (el.children || []).find((c) => c && typeof c === 'object' && 'tag' in c) || null; },
+    configurable: true,
+  });
+  const classSet = () => new Set(String(el.attrs.class || '').split(/\s+/).filter(Boolean));
+  const syncClasses = (set) => {
+    if (set.size) el.attrs.class = [...set].join(' ');
+    else delete el.attrs.class;
+  };
+  el.classList = {
+    add: (...names) => {
+      const s = classSet();
+      names.forEach((n) => s.add(n));
+      syncClasses(s);
+    },
+    remove: (...names) => {
+      const s = classSet();
+      names.forEach((n) => s.delete(n));
+      syncClasses(s);
+    },
+    toggle: (name, force) => {
+      const s = classSet();
+      const next = force === undefined ? !s.has(name) : Boolean(force);
+      if (next) s.add(name);
+      else s.delete(name);
+      syncClasses(s);
+      return next;
+    },
+    contains: (name) => classSet().has(name),
+  };
+  if (el.tag === 'select') {
+    el.add = (opt) => {
+      el.children.push(opt);
+      if (opt.selected) selectValue = opt.value;
+    };
+  }
+  if (el.tag === 'table') {
+    el.createTHead = () => {
+      const thead = globalThis.document.createElement('thead');
+      el.children.push(thead);
+      return thead;
+    };
+    el.createTBody = () => {
+      const tbody = globalThis.document.createElement('tbody');
+      el.children.push(tbody);
+      return tbody;
+    };
+    el.createTFoot = () => {
+      const tfoot = globalThis.document.createElement('tfoot');
+      el.children.push(tfoot);
+      return tfoot;
+    };
+  }
+  if (el.tag === 'thead' || el.tag === 'tbody' || el.tag === 'tfoot') {
+    el.insertRow = () => {
+      const tr = globalThis.document.createElement('tr');
+      el.children.push(tr);
+      return tr;
+    };
+  }
+  if (el.tag === 'tr') {
+    el.insertCell = () => {
+      const td = globalThis.document.createElement('td');
+      el.children.push(td);
+      return td;
+    };
+  }
   el.addEventListener = (type, fn) => {
     if (!listeners.has(type)) listeners.set(type, []);
     listeners.get(type).push(fn);
@@ -733,4 +813,355 @@ test('detail-pane scopes --detail-pane-offset to live pane so #historyDetailPane
   // Confirm app.js wires the live pane to document.documentElement.
   const appSource = readFileSync(new URL('../public/app.js', import.meta.url), 'utf8');
   assert.match(appSource, /initDetailPane\(\{[\s\S]*?offsetTarget:\s*document\.documentElement/);
+});
+
+function setupDetailPaneTestEnv(t) {
+  const prevWindow = globalThis.window;
+  const prevOption = globalThis.Option;
+  const prevResizeObserver = globalThis.ResizeObserver;
+  const prevActiveElement = globalThis.document.activeElement;
+
+  const windowResizeListeners = new Set();
+  const observedPanels = [];
+  let disconnectedCount = 0;
+
+  globalThis.window = {
+    matchMedia: () => ({ matches: false }),
+    addEventListener: (type, fn) => {
+      if (type === 'resize') windowResizeListeners.add(fn);
+    },
+    removeEventListener: (type, fn) => {
+      if (type === 'resize') windowResizeListeners.delete(fn);
+    },
+  };
+  globalThis.Option = function Option(text, value, _defaultSelected = false, selected = false) {
+    const opt = el('option');
+    opt.textContent = text;
+    opt.value = String(value);
+    opt.selected = Boolean(selected);
+    return opt;
+  };
+  globalThis.ResizeObserver = class {
+    constructor(cb) { this.cb = cb; }
+    observe(target) { observedPanels.push({ target, cb: this.cb }); }
+    disconnect() { disconnectedCount += 1; }
+  };
+  globalThis.document.activeElement = null;
+
+  t.after(() => {
+    globalThis.window = prevWindow;
+    globalThis.Option = prevOption;
+    globalThis.ResizeObserver = prevResizeObserver;
+    globalThis.document.activeElement = prevActiveElement;
+  });
+
+  return {
+    windowResizeListeners,
+    observedPanels,
+    getDisconnectedCount: () => disconnectedCount,
+  };
+}
+
+function makeContainerEl() {
+  const container = el('div');
+  container.querySelectorAll = () => [];
+  return container;
+}
+
+function makeDetailTabButtons(tabs = ['summary', 'payload', 'result', 'timing', 'changes', 'tasks', 'agent']) {
+  return tabs.map((tab) => {
+    const btn = el('button');
+    btn.dataset.tab = tab;
+    if (tab === 'summary') btn.classList.add('active');
+    if (tab === 'changes' || tab === 'tasks' || tab === 'agent') btn.hidden = true;
+    return btn;
+  });
+}
+
+function findElements(root, predicate, out = []) {
+  if (!root || typeof root !== 'object') return out;
+  if (predicate(root)) out.push(root);
+  for (const child of root.children || []) findElements(child, predicate, out);
+  return out;
+}
+
+test('detail-pane preserves Changes tab scroll, focus, and diff selections on background tool calls', async (t) => {
+  setupDetailPaneTestEnv(t);
+  const { initDetailPane } = await import('../public/detail-pane.js');
+  const { createToolCallRecord, completeToolCallRecord, resetToolCallStore } = await import('../public/tool-call-store.js');
+
+  const panel = el('div');
+  const headerLabel = el('span');
+  const followLiveBtn = el('button');
+  const tabButtons = makeDetailTabButtons();
+  const body = el('div');
+  const addedPrompts = [];
+  const diffPayload = 'diff --git a/src/a.js b/src/a.js\n--- a/src/a.js\n+++ b/src/a.js\n@@ -1,2 +1,3 @@\n const a = 1;\n+const b = 2;\n+const c = 3;\n';
+
+  const pane = initDetailPane({
+    panel,
+    headerLabel,
+    followLiveBtn,
+    tabButtons,
+    body,
+    loadDiff: async () => ({ diff: diffPayload }),
+    onAddDiffToPrompt: (text) => addedPrompts.push(text),
+  });
+
+  const container = makeContainerEl();
+  resetToolCallStore(container);
+
+  const editA = createToolCallRecord(container, {
+    id: 't-edit-a',
+    name: 'Edit',
+    kind: 'edit',
+    input: { file_path: 'src/a.js', old_string: 'const a = 1;', new_string: 'const a = 1;\nconst b = 2;\nconst c = 3;' },
+    payload: 'edit a',
+    rowEl: el('div'),
+    startedAtMs: 1000,
+  });
+  pane.onToolCallStarted(container, editA);
+  completeToolCallRecord(container, 't-edit-a', { resultText: 'ok', isError: false, resultAtMs: 1100 });
+  pane.onToolResultArrived(container, 't-edit-a');
+
+  // Switch to Changes tab, drill into src/a.js diff, select lines, and scroll down.
+  const changesBtn = tabButtons.find((b) => b.dataset.tab === 'changes');
+  await changesBtn.click();
+  const leafRow = findElements(body, (n) => n.tag === 'tr' && n.children.some((c) => c.className.includes('changes-leaf')))[0];
+  await leafRow.click();
+
+  const lineButtons = findElements(body, (n) => n.tag === 'button' && n.className === 'diff-gutter');
+  const addBtn = findElements(body, (n) => n.tag === 'button' && n.textContent === 'Add to prompt')[0];
+  assert.ok(lineButtons.length >= 2);
+  assert.equal(addBtn.disabled, true);
+
+  await lineButtons[0].click();
+  await lineButtons[1].dispatch('click', { shiftKey: true });
+  assert.equal(addBtn.disabled, false);
+  assert.equal(lineButtons[0].getAttribute('aria-pressed'), 'true');
+  assert.equal(lineButtons[1].getAttribute('aria-pressed'), 'true');
+
+  body.scrollTop = 140;
+  const bodyChildrenBefore = [...body.children];
+
+  // Background non-edit tool call and edit tool call arrive & complete.
+  const bashCall = createToolCallRecord(container, {
+    id: 't-bash',
+    name: 'Bash',
+    kind: 'bash',
+    input: { command: 'npm test' },
+    payload: 'npm test',
+    rowEl: el('div'),
+    startedAtMs: 1200,
+  });
+  pane.onToolCallStarted(container, bashCall);
+  completeToolCallRecord(container, 't-bash', { resultText: 'pass', isError: false, resultAtMs: 1300 });
+  pane.onToolResultArrived(container, 't-bash');
+
+  const editB = createToolCallRecord(container, {
+    id: 't-edit-b',
+    name: 'Edit',
+    kind: 'edit',
+    input: { file_path: 'src/b.js', old_string: 'x', new_string: 'y' },
+    payload: 'edit b',
+    rowEl: el('div'),
+    startedAtMs: 1400,
+  });
+  pane.onToolCallStarted(container, editB);
+  completeToolCallRecord(container, 't-edit-b', { resultText: 'ok', isError: false, resultAtMs: 1500 });
+  pane.onToolResultArrived(container, 't-edit-b');
+
+  // Diff view, scrollTop, and line selections must remain intact.
+  assert.equal(body.scrollTop, 140);
+  assert.deepEqual(body.children, bodyChildrenBefore);
+  assert.equal(addBtn.disabled, false);
+  assert.equal(lineButtons[0].getAttribute('aria-pressed'), 'true');
+  assert.equal(lineButtons[1].getAttribute('aria-pressed'), 'true');
+
+  await addBtn.click();
+  assert.equal(addedPrompts.length, 1);
+  assert.match(addedPrompts[0], /src\/a\.js/);
+
+  // Navigate back to the session files table: background Bash keeps DOM/scroll untouched;
+  // background Edit refreshes the table while preserving scrollTop unless body is focused.
+  const backBtn = findElements(body, (n) => n.tag === 'button' && n.textContent.includes('All files'))[0];
+  await backBtn.click();
+  body.scrollTop = 90;
+  const tableBeforeBash = findElements(body, (n) => n.tag === 'table')[0];
+
+  const bashCall2 = createToolCallRecord(container, {
+    id: 't-bash-2',
+    name: 'Bash',
+    kind: 'bash',
+    input: { command: 'ls' },
+    payload: 'ls',
+    rowEl: el('div'),
+    startedAtMs: 1600,
+  });
+  pane.onToolCallStarted(container, bashCall2);
+  assert.equal(findElements(body, (n) => n.tag === 'table')[0], tableBeforeBash);
+  assert.equal(body.scrollTop, 90);
+
+  const editC = createToolCallRecord(container, {
+    id: 't-edit-c',
+    name: 'Write',
+    kind: 'write',
+    input: { file_path: 'src/c.js', content: 'hello\n' },
+    payload: 'write c',
+    rowEl: el('div'),
+    startedAtMs: 1700,
+  });
+  pane.onToolCallStarted(container, editC);
+  assert.equal(body.scrollTop, 90);
+  assert.ok(findElements(body, (n) => n.tag === 'td' && n.textContent === 'c.js').length === 1);
+
+  // When focus is inside body (e.g. the changes-source <select>), background Edit must not wipe focus.
+  const selectEl = findElements(body, (n) => n.tag === 'select')[0];
+  globalThis.document.activeElement = selectEl;
+  const tableWhileFocused = findElements(body, (n) => n.tag === 'table')[0];
+  const editD = createToolCallRecord(container, {
+    id: 't-edit-d',
+    name: 'Write',
+    kind: 'write',
+    input: { file_path: 'src/d.js', content: 'world\n' },
+    payload: 'write d',
+    rowEl: el('div'),
+    startedAtMs: 1800,
+  });
+  pane.onToolCallStarted(container, editD);
+  assert.equal(findElements(body, (n) => n.tag === 'table')[0], tableWhileFocused);
+  assert.equal(globalThis.document.activeElement, selectEl);
+
+  // Git diff mode: background Edit must not wipe git diff selections or scrollTop.
+  globalThis.document.activeElement = null;
+  pane.showWorkspaceDiff();
+  await flushMicrotasks();
+  const gitLeaf = findElements(body, (n) => n.tag === 'tr' && n.children.some((c) => c.className.includes('changes-leaf')))[0];
+  await gitLeaf.click();
+  const gitLineBtn = findElements(body, (n) => n.tag === 'button' && n.className === 'diff-gutter')[0];
+  await gitLineBtn.click();
+  body.scrollTop = 75;
+  const gitChildrenBefore = [...body.children];
+
+  const editE = createToolCallRecord(container, {
+    id: 't-edit-e',
+    name: 'Write',
+    kind: 'write',
+    input: { file_path: 'src/e.js', content: 'x\n' },
+    payload: 'write e',
+    rowEl: el('div'),
+    startedAtMs: 1900,
+  });
+  pane.onToolCallStarted(container, editE);
+  completeToolCallRecord(container, 't-edit-e', { resultText: 'boom', isError: true, resultAtMs: 2000 });
+  pane.onToolResultArrived(container, 't-edit-e');
+  assert.equal(body.scrollTop, 75);
+  assert.deepEqual(body.children, gitChildrenBefore);
+  assert.equal(gitLineBtn.getAttribute('aria-pressed'), 'true');
+});
+
+test('detail-pane followLive switches non-tool tabs back to Summary and preserves tool tabs', async (t) => {
+  setupDetailPaneTestEnv(t);
+  const { initDetailPane } = await import('../public/detail-pane.js');
+  const { createToolCallRecord, resetToolCallStore } = await import('../public/tool-call-store.js');
+
+  const tabButtons = makeDetailTabButtons();
+  const tasksToggleBtn = el('button');
+  const followLiveBtn = el('button');
+  const headerLabel = el('span');
+  const body = el('div');
+  const pane = initDetailPane({
+    panel: el('div'),
+    headerLabel,
+    followLiveBtn,
+    tabButtons,
+    body,
+    tasksToggleBtn,
+  });
+
+  const container = makeContainerEl();
+  resetToolCallStore(container);
+
+  const first = createToolCallRecord(container, {
+    id: 't1', name: 'Read', kind: 'read', input: { file_path: 'a.js' }, payload: 'a.js',
+    resultText: 'first-result', rowEl: el('div'), startedAtMs: 1000,
+  });
+  first.resultText = 'first-result';
+  pane.onToolCallStarted(container, first);
+
+  const second = createToolCallRecord(container, {
+    id: 't2', name: 'Bash', kind: 'bash', input: { command: 'echo hi' }, payload: 'echo hi',
+    rowEl: el('div'), startedAtMs: 1100,
+  });
+  second.resultText = 'latest-result';
+  pane.onToolCallStarted(container, second);
+
+  // Pin an older row, then switch to Changes tab and click ● live.
+  pane.selectToolCall(container, 't1');
+  assert.equal(followLiveBtn.classList.contains('pinned-away'), true);
+  const changesBtn = tabButtons.find((b) => b.dataset.tab === 'changes');
+  const summaryBtn = tabButtons.find((b) => b.dataset.tab === 'summary');
+  await changesBtn.click();
+  assert.equal(changesBtn.classList.contains('active'), true);
+  assert.equal(headerLabel.textContent, 'Changes');
+
+  await followLiveBtn.click();
+  assert.equal(summaryBtn.classList.contains('active'), true);
+  assert.equal(summaryBtn.getAttribute('aria-selected'), 'true');
+  assert.equal(changesBtn.classList.contains('active'), false);
+  assert.equal(changesBtn.getAttribute('aria-selected'), 'false');
+  assert.equal(followLiveBtn.classList.contains('pinned-away'), false);
+  assert.match(headerLabel.textContent, /^Bash /);
+
+  // Tasks tab -> ● live switches back to Summary and clears tasksToggleBtn active state.
+  pane.showTasks();
+  assert.equal(tasksToggleBtn.classList.contains('on'), true);
+  assert.equal(tasksToggleBtn.getAttribute('aria-pressed'), 'true');
+  await followLiveBtn.click();
+  assert.equal(summaryBtn.classList.contains('active'), true);
+  assert.equal(tasksToggleBtn.classList.contains('on'), false);
+  assert.equal(tasksToggleBtn.getAttribute('aria-pressed'), 'false');
+  assert.match(headerLabel.textContent, /^Bash /);
+
+  // Tool tab (Result) with pinned older row -> ● live stays on Result and renders latest tool's result.
+  const resultBtn = tabButtons.find((b) => b.dataset.tab === 'result');
+  pane.selectToolCall(container, 't1');
+  await resultBtn.click();
+  assert.match(body.textContent, /first-result/);
+  await followLiveBtn.click();
+  assert.equal(resultBtn.classList.contains('active'), true);
+  assert.match(body.textContent, /latest-result/);
+});
+
+test('detail-pane showWorkspaceDiff null-guards missing changesTabButton and destroy cleans up listeners', async (t) => {
+  const { windowResizeListeners, getDisconnectedCount } = setupDetailPaneTestEnv(t);
+  const { initDetailPane } = await import('../public/detail-pane.js');
+
+  const docProps = new Map();
+  const docEl = {
+    style: {
+      setProperty: (name, value) => docProps.set(name, value),
+    },
+  };
+  const panel = el('div');
+  panel.getBoundingClientRect = () => ({ width: 320, height: 400 });
+  const headerLabel = el('span');
+  const body = el('div');
+
+  const pane = initDetailPane({
+    panel,
+    headerLabel,
+    followLiveBtn: el('button'),
+    tabButtons: makeDetailTabButtons(['summary', 'payload', 'result', 'timing']),
+    body,
+    offsetTarget: docEl,
+  });
+
+  assert.doesNotThrow(() => pane.showWorkspaceDiff());
+  assert.equal(headerLabel.textContent, 'Changes');
+  assert.equal(windowResizeListeners.size, 1);
+
+  pane.destroy();
+  assert.equal(windowResizeListeners.size, 0);
+  assert.equal(getDisconnectedCount(), 1);
 });
