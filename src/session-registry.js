@@ -159,9 +159,11 @@ export function createSession({ cwd, resume, name, model, permissionMode, histor
     // tool_use id -> { kind, input } for a Task* call whose result hasn't
     // arrived yet - applyTaskOp needs the ORIGINAL input (TaskUpdateOutput
     // only reports which field names changed, not their new values) matched
-    // against the tool_result that confirms it succeeded. A call that never
-    // gets a result just lingers harmlessly for the row's lifetime.
+    // against the tool_result that confirms it succeeded. Bounded to
+    // MAX_PENDING_TASK_OPS so orphaned tool_use blocks cannot accumulate forever.
     pendingTaskOps: new Map(),
+    passthroughSeq: 0,
+    passthroughAppliedSeq: new Map(),
     // Visible input queue, kept live by session.js's onQueueChange: [{id,
     // text}], ordered. Not seeded from `history` on resume, same as `tasks`
     // above - a queue only ever holds turns pushed this process's lifetime.
@@ -548,8 +550,20 @@ export async function sendInput(id, text) {
 async function queryPassthrough(id, action, patch) {
   const row = sessions.get(id);
   if (!row) throw new Error(`unknown session: ${id}`);
+  const seq = patch ? ++row.passthroughSeq : 0;
   await action(row);
-  if (patch) Object.assign(row, patch);
+  if (sessions.get(id) !== row || row.state === 'closed') return;
+  if (patch) {
+    let applied = false;
+    for (const [key, value] of Object.entries(patch)) {
+      if ((row.passthroughAppliedSeq.get(key) ?? 0) < seq) {
+        row[key] = value;
+        row.passthroughAppliedSeq.set(key, seq);
+        applied = true;
+      }
+    }
+    if (!applied) return;
+  }
   broadcastSummary(id);
 }
 
@@ -1050,7 +1064,7 @@ function handleMessage(id, message) {
       // by 1000 - Date.now()/setTimeout/Date() all want ms). Converted once
       // here so rateLimitHit.resetsAt is plain epoch-ms everywhere below and
       // in app.js, instead of every reader having to remember the *1000.
-      row.rateLimitHit = { resetsAt: info.resetsAt ? info.resetsAt * 1000 : null, rateLimitType: info.rateLimitType || null };
+      row.rateLimitHit = { resetsAt: info.resetsAt ? info.resetsAt * 1000 + AUTO_CONTINUE_BUFFER_MS : null, rateLimitType: info.rateLimitType || null };
       onRateLimitHit(id, { detail: info.rateLimitType || 'rejected' });
     } else if (row.rateLimitHit) {
       row.rateLimitHit = null;
@@ -1187,6 +1201,27 @@ function applyAssistantUsage(row, message) {
   return true;
 }
 
+export const MAX_PENDING_TASK_OPS = 200;
+export const MAX_TASKS = 500;
+
+function recordPendingTaskOp(row, toolUseId, op) {
+  if (!toolUseId) return;
+  if (row.pendingTaskOps.has(toolUseId)) row.pendingTaskOps.delete(toolUseId);
+  while (row.pendingTaskOps.size >= MAX_PENDING_TASK_OPS) {
+    row.pendingTaskOps.delete(row.pendingTaskOps.keys().next().value);
+  }
+  row.pendingTaskOps.set(toolUseId, op);
+}
+
+function setTaskBounded(row, taskId, task) {
+  if (!row.tasks.has(taskId)) {
+    while (row.tasks.size >= MAX_TASKS) {
+      row.tasks.delete(row.tasks.keys().next().value);
+    }
+  }
+  row.tasks.set(taskId, task);
+}
+
 // Watches one SDK message for Task* tool activity, returning whether
 // row.tasks changed. Shared by the live stream and history-seed path.
 // Stashes Task* tool_use blocks so the matching tool_result - a separate
@@ -1196,11 +1231,11 @@ function deriveTaskUpdate(row, message) {
   if (message.type === 'assistant' && message.message && Array.isArray(message.message.content)) {
     for (const block of message.message.content) {
       if (block.type !== 'tool_use') continue;
-      if (block.name === 'TaskCreate') row.pendingTaskOps.set(block.id, { kind: 'create', input: block.input || {} });
-      else if (block.name === 'TaskUpdate') row.pendingTaskOps.set(block.id, { kind: 'update', input: block.input || {} });
-      else if (block.name === 'TaskList') row.pendingTaskOps.set(block.id, { kind: 'list', input: {} });
+      if (block.name === 'TaskCreate') recordPendingTaskOp(row, block.id, { kind: 'create', input: block.input || {} });
+      else if (block.name === 'TaskUpdate') recordPendingTaskOp(row, block.id, { kind: 'update', input: block.input || {} });
+      else if (block.name === 'TaskList') recordPendingTaskOp(row, block.id, { kind: 'list', input: {} });
       else if (block.name === 'todo_write' || block.name === 'TodoWrite') {
-        row.pendingTaskOps.set(block.id, { kind: 'todos', input: block.input || {} });
+        recordPendingTaskOp(row, block.id, { kind: 'todos', input: block.input || {} });
       }
     }
   }
@@ -1244,7 +1279,7 @@ function applyTaskOp(row, op, resultBlock, data) {
     for (const todo of todos) {
       const id = todo.id || todo.content;
       if (!id) continue;
-      row.tasks.set(id, {
+      setTaskBounded(row, id, {
         id,
         subject: todo.content || todo.subject || String(id),
         status: grokTodoStatus(todo.status),
@@ -1264,7 +1299,7 @@ function applyTaskOp(row, op, resultBlock, data) {
     if (row.tasks.size > 0 && [...row.tasks.values()].every((t) => t.status === 'completed')) {
       row.tasks.clear();
     }
-    row.tasks.set(data.task.id, {
+    setTaskBounded(row, data.task.id, {
       id: data.task.id,
       subject: data.task.subject || op.input.subject || '',
       status: 'pending',
@@ -1286,9 +1321,13 @@ function applyTaskOp(row, op, resultBlock, data) {
     return true;
   }
   if (op.kind === 'list' && Array.isArray(data.tasks)) {
-    row.tasks = new Map(data.tasks.map((t) => [t.id, {
-      id: t.id, subject: t.subject, status: t.status, owner: t.owner || null, blockedBy: t.blockedBy || [],
-    }]));
+    row.tasks.clear();
+    for (const t of data.tasks) {
+      if (!t || !t.id) continue;
+      setTaskBounded(row, t.id, {
+        id: t.id, subject: t.subject, status: t.status, owner: t.owner || null, blockedBy: t.blockedBy || [],
+      });
+    }
     return true;
   }
   return false;
@@ -1454,13 +1493,16 @@ function scheduleAutoContinue(id) {
     // cleared in the time this timer sat waiting.
     if (sessions.get(row.id) !== row || row.state === 'closed') return;
     if (!row.autoContinue || !row.rateLimitHit) return;
-    row.rateLimitHit = null;
-    row.chainOffer = false;
+    let pushed;
     try {
-      pushTurn(row, 'Continue'); // Must go through pushTurn, not handle.pushInput directly - see its comment
+      pushed = pushTurn(row, 'Continue'); // Must go through pushTurn, not handle.pushInput directly - see its comment
     } catch (err) {
       console.error(`[cockpit] auto-continue pushTurn failed for ${id}:`, err);
+      return;
     }
+    if (pushed === null) return;
+    row.rateLimitHit = null;
+    row.chainOffer = false;
     broadcastSummary(id);
   }, delay);
 }

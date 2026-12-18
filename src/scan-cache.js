@@ -8,14 +8,23 @@
 // real design work this anticipatory optimization (no observed slowness
 // yet) doesn't need to take on.
 
+export const MAX_SCAN_CACHE_ENTRIES = 2000;
 const scanCacheByPath = new Map(); // filePath -> { mtimeMs, result }
 
 // `scanFn(filePath)` only actually runs when `mtimeMs` doesn't match what's
 // cached for this path - an untouched file is served from memory.
-export async function cachedScan(filePath, mtimeMs, scanFn) {
+export async function cachedScan(filePath, mtimeMs, scanFn, maxEntries = MAX_SCAN_CACHE_ENTRIES) {
   const cached = scanCacheByPath.get(filePath);
-  if (cached && cached.mtimeMs === mtimeMs) return cached.result;
+  if (cached && cached.mtimeMs === mtimeMs) {
+    // Refresh insertion order so eviction drops the least-recently-used path.
+    scanCacheByPath.delete(filePath);
+    scanCacheByPath.set(filePath, cached);
+    return cached.result;
+  }
   const result = await scanFn(filePath);
+  const cap = Number.isFinite(maxEntries) && maxEntries > 0 ? Math.floor(maxEntries) : MAX_SCAN_CACHE_ENTRIES;
+  if (scanCacheByPath.has(filePath)) scanCacheByPath.delete(filePath);
+  while (scanCacheByPath.size >= cap) scanCacheByPath.delete(scanCacheByPath.keys().next().value);
   scanCacheByPath.set(filePath, { mtimeMs, result });
   return result;
 }

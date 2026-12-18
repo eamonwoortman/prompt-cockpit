@@ -9,7 +9,7 @@ import path from 'node:path';
 import * as registry from '../src/session-registry.js';
 import * as presence from '../src/presence.js';
 import { chainSession, awaitInit, confirmStart, normalizeChainTarget, normalizeChainList, RATE_LIMIT_ACTIONS } from '../src/chain.js';
-import { readChainLog } from '../src/chain-log.js';
+import { readChainLog, appendChainLog, CHAIN_LOG_FILE } from '../src/chain-log.js';
 import { setSessionDefaults } from '../src/session-defaults.js';
 import { fakeStartSession, fakeWs } from './test-helpers.mjs';
 import { useTestSubscriptionSettings } from './helpers/subscription-settings.mjs';
@@ -629,5 +629,40 @@ test('chainSession carries source live settings instead of overwriting them with
   } finally {
     if (created) registry.closeSession(created.id);
     registry.closeSession(row.id);
+  }
+});
+
+test('readChainLog handles limit <= 0 and non-finite limits without slicing from the front', async () => {
+  const cwd = await tmpCwd();
+  try {
+    await appendChainLog(cwd, { event: 'one' });
+    await appendChainLog(cwd, { event: 'two' });
+    await appendChainLog(cwd, { event: 'three' });
+
+    assert.deepEqual(await readChainLog(cwd, 0), []);
+    assert.deepEqual(await readChainLog(cwd, -1), []);
+    assert.deepEqual(await readChainLog(cwd, -Infinity), []);
+    assert.deepEqual(await readChainLog(cwd, Number.NaN), []);
+
+    const two = await readChainLog(cwd, 2);
+    assert.deepEqual(two.map((e) => e.event), ['three', 'two']);
+  } finally {
+    await fs.rm(cwd, { recursive: true, force: true });
+  }
+});
+
+test('appendChainLog compacts oversized logs and keeps newest entries', async () => {
+  const cwd = await tmpCwd();
+  try {
+    for (let i = 1; i <= 12; i += 1) {
+      await appendChainLog(cwd, { event: `ev-${i}`, detail: 'x'.repeat(80) }, { maxBytes: 500, maxEntries: 4 });
+    }
+    const entries = await readChainLog(cwd, 50);
+    assert.ok(entries.length >= 1 && entries.length <= 4, `expected <= 4 entries, got ${entries.length}`);
+    assert.equal(entries[0].event, 'ev-12');
+    const stat = await fs.stat(path.join(cwd, CHAIN_LOG_FILE));
+    assert.ok(stat.size <= 500, `expected compacted size <= 500, got ${stat.size}`);
+  } finally {
+    await fs.rm(cwd, { recursive: true, force: true });
   }
 });

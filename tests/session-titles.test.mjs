@@ -387,3 +387,31 @@ test('session-actions validation: malformed JSON, model/grok, plugin-enabled, fi
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test('session-titles bounds stored entries by updatedAt and ignores malformed sessionTitles', async () => {
+  const cwd = await makeTmpDir();
+  try {
+    await mkdir(path.join(cwd, '.claude'), { recursive: true });
+    await writeFile(path.join(cwd, '.claude', 'settings.local.json'), JSON.stringify({ sessionTitles: ['not', 'an', 'object'] }), 'utf8');
+    assert.deepEqual(await readSessionTitles(cwd), {});
+
+    await writeFile(
+      path.join(cwd, '.claude', 'settings.local.json'),
+      JSON.stringify({
+        sessionTitles: {
+          old: { title: 'Old', updatedAt: 100 },
+          mid: { title: 'Mid', updatedAt: 200 },
+          newer: { title: 'Newer', updatedAt: 300 },
+        },
+      }),
+      'utf8',
+    );
+    await setSessionTitle(cwd, 'latest', 'Latest', { maxTitles: 3 });
+    const titles = await readSessionTitles(cwd);
+    assert.deepEqual(Object.keys(titles).sort(), ['latest', 'mid', 'newer']);
+    assert.equal(titles.old, undefined);
+    assert.equal(titles.latest.title, 'Latest');
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+});

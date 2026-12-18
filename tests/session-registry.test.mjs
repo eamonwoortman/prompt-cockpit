@@ -1847,3 +1847,110 @@ test('loadEarlierHistory excludes live turns appended after resume and guards co
   assert.deepEqual(second, []);
   assert.equal(registry.toSummary(row).hasEarlierHistory, false);
 });
+
+test('queryPassthrough ignores stale out-of-order patches and preserves newer values', async () => {
+  registry._reset();
+  let resolveFirst;
+  let resolveSecond;
+  let calls = 0;
+  const impl = fakeStartSession();
+  const row = registry.createSession({ cwd: '/tmp', startSessionImpl: impl });
+  row.handle.query.setModel = () => new Promise((resolve) => {
+    calls += 1;
+    if (calls === 1) resolveFirst = resolve;
+    else resolveSecond = resolve;
+  });
+  const ws = fakeWs();
+  registry.attachClient(row.id, ws);
+  ws.sent.length = 0;
+
+  const p1 = registry.setModel(row.id, 'model-stale');
+  const p2 = registry.setModel(row.id, 'model-fresh');
+  resolveSecond();
+  await p2;
+  assert.equal(row.model, 'model-fresh');
+
+  resolveFirst();
+  await p1;
+  assert.equal(row.model, 'model-fresh');
+  const stateBroadcasts = ws.sent.filter((m) => m.type === 'cockpit:state').map((m) => m.session.model);
+  assert.deepEqual(stateBroadcasts, ['model-fresh']);
+
+  // A failed later call must not block an earlier successful call.
+  let resolveGood;
+  let rejectBad;
+  let round2 = 0;
+  row.handle.query.setModel = () => new Promise((resolve, reject) => {
+    round2 += 1;
+    if (round2 === 1) resolveGood = resolve;
+    else rejectBad = reject;
+  });
+  const goodPromise = registry.setModel(row.id, 'model-good');
+  const badPromise = registry.setModel(row.id, 'model-bad');
+  rejectBad(new Error('rejected'));
+  resolveGood();
+  await goodPromise;
+  await assert.rejects(badPromise, /rejected/);
+  assert.equal(row.model, 'model-good');
+});
+
+test('rate_limit_event adds AUTO_CONTINUE_BUFFER_MS to resetsAt', () => {
+  registry._reset();
+  const impl = fakeStartSession();
+  const row = registry.createSession({ cwd: '/tmp', provider: 'claude', startSessionImpl: impl });
+  const resetSec = 1_800_000_000;
+  impl.emitMessage({
+    type: 'rate_limit_event',
+    rate_limit_info: { status: 'rejected', resetsAt: resetSec, rateLimitType: 'five_hour' },
+  });
+  assert.equal(row.rateLimitHit.resetsAt, resetSec * 1000 + 60_000);
+});
+
+test('scheduleAutoContinue keeps rateLimitHit when pushTurn throws or returns null', async (t) => {
+  registry._reset();
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const origError = console.error;
+  console.error = () => {};
+  try {
+    const impl = fakeStartSession();
+    const row = registry.createSession({ cwd: '/tmp', provider: 'claude', autoContinue: true, startSessionImpl: impl });
+
+    row.handle.pushInput = () => { throw new Error('queue error'); };
+    row.rateLimitHit = { resetsAt: Date.now() + 100, rateLimitType: 'five_hour' };
+    row.chainOffer = true;
+    await registry.setAutoContinue(row.id, true);
+    t.mock.timers.tick(100);
+    assert.ok(row.rateLimitHit, 'rateLimitHit preserved after pushTurn throw');
+    assert.equal(row.chainOffer, true, 'chainOffer preserved after pushTurn throw');
+
+    row.handle.pushInput = () => null;
+    await registry.setAutoContinue(row.id, true);
+    t.mock.timers.tick(100);
+    assert.ok(row.rateLimitHit, 'rateLimitHit preserved when pushInput returns null');
+    assert.equal(row.chainOffer, true, 'chainOffer preserved when pushInput returns null');
+  } finally {
+    console.error = origError;
+  }
+});
+
+test('pendingTaskOps and row.tasks are bounded against unbounded growth', () => {
+  registry._reset();
+  const impl = fakeStartSession();
+  const row = registry.createSession({ cwd: '/tmp', startSessionImpl: impl });
+
+  for (let i = 0; i < registry.MAX_PENDING_TASK_OPS + 25; i += 1) {
+    emitToolUse(impl, `tu-${i}`, 'TaskCreate', { subject: `Task ${i}` });
+  }
+  assert.equal(row.pendingTaskOps.size, registry.MAX_PENDING_TASK_OPS);
+  assert.equal(row.pendingTaskOps.has('tu-0'), false);
+  assert.equal(row.pendingTaskOps.has(`tu-${registry.MAX_PENDING_TASK_OPS + 24}`), true);
+
+  for (let i = 0; i < registry.MAX_TASKS + 25; i += 1) {
+    const tuId = `create-${i}`;
+    emitToolUse(impl, tuId, 'TaskCreate', { subject: `Item ${i}` });
+    emitToolResult(impl, tuId, { task: { id: `task-${i}`, subject: `Item ${i}` } });
+  }
+  assert.equal(row.tasks.size, registry.MAX_TASKS);
+  assert.equal(row.tasks.has('task-0'), false);
+  assert.equal(row.tasks.has(`task-${registry.MAX_TASKS + 24}`), true);
+});
