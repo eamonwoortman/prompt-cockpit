@@ -10,6 +10,7 @@ import {
   pickPermissionOption,
   agyPermissionAction,
   cockpitToAgyMode,
+  agyToCockpitMode,
   contextUsageFromAgyUpdate,
   usageFromAgyResult,
 } from './antigravity-messages.js';
@@ -95,6 +96,7 @@ export function startAntigravitySession({
   let sessionId = resume || null;
   let turnCounter = turnIndexOffset;
   let closed = false;
+  let initialized = false;
   let connection = null;
   let suppressingReplay = false;
   let promptInFlight = false;
@@ -129,6 +131,10 @@ export function startAntigravitySession({
     if (m) currentModel = m;
     const e = readConfigValue(next, 'thought_level');
     if (e) currentEffort = e;
+    const mode = readConfigValue(next, 'mode');
+    if (mode && mode !== cockpitToAgyMode(currentMode)) {
+      currentMode = agyToCockpitMode(mode);
+    }
   }
 
   function cancelPendingApprovals() {
@@ -179,17 +185,26 @@ export function startAntigravitySession({
         }
 
         if (update.sessionUpdate === 'config_option_update') {
+          const prevMode = currentMode;
           applyConfigOptions(update.configOptions);
+          if (initialized && currentMode !== prevMode) {
+            onMessage({
+              type: 'system',
+              subtype: 'status',
+              session_id: sessionId,
+              permissionMode: currentMode,
+            });
+          }
           return;
         }
-
-        if (suppressingReplay) return;
 
         if (update.sessionUpdate === 'usage_update') {
           const ctx = contextUsageFromAgyUpdate(update);
           if (ctx) lastContextUsage = ctx;
           return;
         }
+
+        if (suppressingReplay) return;
 
         if (promptInFlight) terminal?.update(update, turnCounter);
         if (update.sessionUpdate === 'user_message_chunk') return;
@@ -267,6 +282,7 @@ export function startAntigravitySession({
         rejectReady(new Error('session closed'));
         return;
       }
+      initialized = true;
       onMessage({
         type: 'system',
         subtype: 'init',
@@ -276,6 +292,18 @@ export function startAntigravitySession({
         permissionMode: currentMode,
         effort: currentEffort,
       });
+      if (lastContextUsage) {
+        onMessage({
+          type: 'assistant',
+          session_id: sessionId,
+          message: {
+            role: 'assistant',
+            model: currentModel || undefined,
+            content: [],
+          },
+          _contextUsage: lastContextUsage,
+        });
+      }
       onStateChange(pending.length > 0 || promptInFlight ? 'running' : 'idle');
       resolveReady();
     } catch (err) {
@@ -446,6 +474,7 @@ export function startAntigravitySession({
         onMessage(errMsg);
       }
     } finally {
+      lastContextUsage = null;
       promptInFlight = false;
       terminal?.finishTurn(turnCounter, terminalStatus);
       if (!closed && pending.length === 0) onStateChange('idle');

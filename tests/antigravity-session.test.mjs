@@ -494,3 +494,217 @@ test('handlePermission uses toolCall.args.cwd, cancels without onApprovalRequest
     }
   }
 });
+
+test('startAntigravitySession resets lastContextUsage between turns (including failed turns)', async () => {
+  const messages = [];
+  let promptCall = 0;
+
+  const handle = startAntigravitySession({
+    cwd: '/tmp/proj',
+    onMessage: (m) => messages.push(m),
+    onStateChange: () => {},
+    onError: (err) => { throw err; },
+    connectImpl: () => mockAgyConnection({
+      initialize: () => ({ protocolVersion: 1, agentCapabilities: {} }),
+      'session/new': () => ({ sessionId: 'agy-ctx', configOptions: [] }),
+      'session/prompt': (_params, { emitNotification }) => {
+        promptCall += 1;
+        if (promptCall === 1) {
+          emitNotification('session/update', {
+            sessionId: 'agy-ctx',
+            update: { sessionUpdate: 'usage_update', used: 12000, size: 1000000 },
+          });
+          return {
+            stopReason: 'end_turn',
+            usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
+          };
+        }
+        if (promptCall === 2) {
+          // No usage_update on turn 2: must not carry over turn 1's _contextUsage.
+          return {
+            stopReason: 'end_turn',
+            usage: { inputTokens: 20, outputTokens: 8, totalTokens: 28 },
+          };
+        }
+        if (promptCall === 3) {
+          // Turn 3 receives usage_update then fails: must not leak into turn 4.
+          emitNotification('session/update', {
+            sessionId: 'agy-ctx',
+            update: { sessionUpdate: 'usage_update', used: 18000, size: 1000000 },
+          });
+          throw new Error('prompt failed');
+        }
+        // Turn 4 has neither usage nor usage_update: must not emit an assistant usage message.
+        return { stopReason: 'end_turn' };
+      },
+      'session/close': () => ({}),
+    }),
+  });
+
+  handle.pushInput('turn 1');
+  handle.pushInput('turn 2');
+  handle.pushInput('turn 3');
+  handle.pushInput('turn 4');
+  await new Promise((r) => setTimeout(r, 80));
+
+  const usageMsgs = messages.filter((m) => m.type === 'assistant');
+  assert.equal(usageMsgs.length, 2);
+  assert.equal(usageMsgs[0].message.usage.input_tokens, 10);
+  assert.equal(usageMsgs[0]._contextUsage.totalTokens, 12000);
+  assert.equal(usageMsgs[1].message.usage.input_tokens, 20);
+  assert.equal(usageMsgs[1]._contextUsage, undefined);
+
+  const results = messages.filter((m) => m.type === 'result');
+  assert.equal(results.length, 4);
+  assert.equal(results[2].is_error, true);
+  assert.equal(results[3].subtype, 'success');
+
+  handle.close();
+});
+
+test('startAntigravitySession preserves initial usage_update received during session/load', async () => {
+  const messages = [];
+  let promptCall = 0;
+
+  const handle = startAntigravitySession({
+    cwd: '/tmp/proj',
+    resume: 'agy-resume-ctx',
+    onMessage: (m) => messages.push(m),
+    onStateChange: () => {},
+    onError: (err) => { throw err; },
+    connectImpl: () => mockAgyConnection({
+      initialize: () => ({ protocolVersion: 1, agentCapabilities: {} }),
+      'session/load': (_params, { emitNotification }) => {
+        emitNotification('session/update', {
+          sessionId: 'agy-resume-ctx',
+          update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'replayed history' } },
+        });
+        emitNotification('session/update', {
+          sessionId: 'agy-resume-ctx',
+          update: { sessionUpdate: 'usage_update', used: 45000, size: 1000000 },
+        });
+        return { sessionId: 'agy-resume-ctx', configOptions: [] };
+      },
+      'session/prompt': () => {
+        promptCall += 1;
+        return {
+          stopReason: 'end_turn',
+          usage: { inputTokens: 30 * promptCall, outputTokens: 5, totalTokens: 35 },
+        };
+      },
+      'session/close': () => ({}),
+    }),
+  });
+
+  await new Promise((r) => setTimeout(r, 40));
+
+  // Replayed text stays suppressed, while initial usage_update is preserved and emitted after init.
+  assert.equal(messages.some((m) => m.message?.content?.some?.((b) => b.type === 'text')), false);
+  const initialCtxMsg = messages.find((m) => m.type === 'assistant' && m._contextUsage);
+  assert.ok(initialCtxMsg);
+  assert.equal(initialCtxMsg._contextUsage.totalTokens, 45000);
+
+  // Turn 1 (without its own usage_update) still sees the preserved load context, then resets for Turn 2.
+  handle.pushInput('turn 1');
+  handle.pushInput('turn 2');
+  await new Promise((r) => setTimeout(r, 60));
+
+  const turnUsageMsgs = messages.filter((m) => m.type === 'assistant' && m.message?.usage);
+  assert.equal(turnUsageMsgs.length, 2);
+  assert.equal(turnUsageMsgs[0]._contextUsage.totalTokens, 45000);
+  assert.equal(turnUsageMsgs[1]._contextUsage, undefined);
+
+  handle.close();
+});
+
+test('startAntigravitySession syncs currentMode from configOptions and config_option_update notifications', async () => {
+  let conn;
+  const messages = [];
+  const approvalRequests = [];
+
+  const handle = startAntigravitySession({
+    cwd: '/tmp/proj',
+    resume: 'agy-mode-sync',
+    onMessage: (m) => messages.push(m),
+    onStateChange: () => {},
+    onError: (err) => { throw err; },
+    onApprovalRequest: (req) => approvalRequests.push(req),
+    connectImpl: () => {
+      conn = mockAgyConnection({
+        initialize: () => ({ protocolVersion: 1, agentCapabilities: {} }),
+        'session/load': () => ({
+          sessionId: 'agy-mode-sync',
+          configOptions: [
+            { id: 'mode', currentValue: 'accept-edits', options: [] },
+          ],
+        }),
+        'session/set_config_option': (params) => ({
+          configOptions: [{ id: params.configId, currentValue: params.value, options: [] }],
+        }),
+        'session/close': () => ({}),
+      });
+      return conn;
+    },
+  });
+
+  await new Promise((r) => setTimeout(r, 40));
+
+  const initMsg = messages.find((m) => m.type === 'system' && m.subtype === 'init');
+  assert.equal(initMsg.permissionMode, 'acceptEdits');
+  assert.equal(handle.getMode(), 'acceptEdits');
+
+  // Server switches mode to 'plan' via config_option_update.
+  conn.emitNotification('session/update', {
+    sessionId: 'agy-mode-sync',
+    update: {
+      sessionUpdate: 'config_option_update',
+      configOptions: [{ id: 'mode', currentValue: 'plan', options: [] }],
+    },
+  });
+  await new Promise((r) => setTimeout(r, 20));
+
+  assert.equal(handle.getMode(), 'plan');
+  const statusMsgs = messages.filter((m) => m.type === 'system' && m.subtype === 'status');
+  assert.equal(statusMsgs.length, 1);
+  assert.equal(statusMsgs[0].permissionMode, 'plan');
+  assert.equal(statusMsgs[0].session_id, 'agy-mode-sync');
+
+  // Permission check uses the newly synced 'plan' mode (denies edits without prompting).
+  const editReply = await conn.emitRequest('session/request_permission', {
+    sessionId: 'agy-mode-sync',
+    toolCall: { toolCallId: 'tc-plan-deny', kind: 'edit', name: 'write_to_file' },
+    options: [
+      { optionId: 'allow-once', kind: 'allow_once' },
+      { optionId: 'reject-once', kind: 'reject_once' },
+    ],
+  });
+  assert.deepEqual(editReply.result, { outcome: { outcome: 'selected', optionId: 'reject-once' } });
+  assert.equal(approvalRequests.length, 0);
+
+  // Redundant config_option_update with unchanged mode does not emit duplicate status.
+  conn.emitNotification('session/update', {
+    sessionId: 'agy-mode-sync',
+    update: {
+      sessionUpdate: 'config_option_update',
+      configOptions: [{ id: 'mode', currentValue: 'plan', options: [] }],
+    },
+  });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(messages.filter((m) => m.type === 'system' && m.subtype === 'status').length, 1);
+
+  // Explicit setMode('bypassPermissions') is not clobbered by server echoing agy mode 'auto'.
+  await handle.setMode('bypassPermissions');
+  assert.equal(handle.getMode(), 'bypassPermissions');
+  conn.emitNotification('session/update', {
+    sessionId: 'agy-mode-sync',
+    update: {
+      sessionUpdate: 'config_option_update',
+      configOptions: [{ id: 'mode', currentValue: 'auto', options: [] }],
+    },
+  });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(handle.getMode(), 'bypassPermissions');
+  assert.equal(messages.filter((m) => m.type === 'system' && m.subtype === 'status').length, 1);
+
+  handle.close();
+});
