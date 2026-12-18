@@ -63,6 +63,7 @@ export async function findSubagentTranscript(claudeSessionId, toolUseId, configD
     } catch {
       continue;
     }
+    if (!meta || typeof meta !== 'object' || Array.isArray(meta)) continue;
     if (meta.toolUseId !== toolUseId) continue;
     const agentId = file.replace(/^agent-/, '').replace(/\.meta\.json$/, '');
     return { meta, transcriptPath: path.join(subDir, `agent-${agentId}.jsonl`) };
@@ -92,6 +93,6 @@ export async function readSubagentTranscript(transcriptPath) {
         return null;
       }
     })
-    .filter(Boolean);
+    .filter((entry) => entry && typeof entry === 'object' && !Array.isArray(entry));
   return { messages, mtimeMs };
 }

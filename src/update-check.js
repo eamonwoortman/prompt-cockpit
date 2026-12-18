@@ -51,14 +51,18 @@ async function latestFromRegistry(pkg, { fetchImpl = fetch } = {}) {
     signal: AbortSignal.timeout(NETWORK_TIMEOUT_MS),
   });
   if (!res.ok) throw new Error(`npm registry ${res.status} for ${pkg}`);
-  const { version } = await res.json();
+  const data = await res.json();
+  const version = data && typeof data === 'object' && !Array.isArray(data) ? data.version : undefined;
   if (!version) throw new Error(`npm registry returned no version for ${pkg}`);
   return version;
 }
 
 async function installedSdkVersion({ readFileImpl = readFile } = {}) {
   const file = path.join(REPO_ROOT, 'node_modules', ...SDK_PACKAGE.split('/'), 'package.json');
-  return JSON.parse(await readFileImpl(file, 'utf8')).version;
+  const parsed = JSON.parse(await readFileImpl(file, 'utf8'));
+  const version = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed.version : undefined;
+  if (!version) throw new Error(`installed ${SDK_PACKAGE} package.json has no version`);
+  return version;
 }
 
 async function installedCodexVersion({ resolveSpawn = resolveCodexSpawnAsync, spawnImpl = spawn } = {}) {
@@ -104,6 +108,9 @@ const PROBES = {
   }),
   grok: async ({ runGrok = runGrokCommand } = {}) => {
     const info = parseJsonOutput(await runGrok(['update', '--check', '--json'], { timeoutMs: 15_000 }));
+    if (!info || typeof info !== 'object' || Array.isArray(info)) {
+      throw new Error('grok update --check returned non-object JSON');
+    }
     return {
       current: info.currentVersion,
       latest: info.updateAvailable ? info.latestVersion : info.currentVersion,
@@ -132,12 +139,15 @@ const SILENCED_KEY = 'updateSilencedUntil';
 const settingsStore = {
   async load() {
     const stored = (await readServerSettings())[SILENCED_KEY];
-    return stored && typeof stored === 'object' ? stored : {};
+    return stored && typeof stored === 'object' && !Array.isArray(stored) ? stored : {};
   },
   async save(tool, until) {
     await updateServerSettings((settings) => {
       const current = settings[SILENCED_KEY];
-      settings[SILENCED_KEY] = { ...(current && typeof current === 'object' ? current : {}), [tool]: until };
+      settings[SILENCED_KEY] = {
+        ...(current && typeof current === 'object' && !Array.isArray(current) ? current : {}),
+        [tool]: until,
+      };
     });
   },
 };

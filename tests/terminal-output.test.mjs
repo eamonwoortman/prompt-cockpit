@@ -127,3 +127,60 @@ test('createClaudeTerminalOutput decodes multi-byte UTF-8 sequences cleanly acro
   assert.equal(fullBytes.toString('utf8'), full);
   claudeTerminal.close();
 });
+
+test('terminal read() reports older accurately on empty pages', async () => {
+  const terminal = createTerminalOutput();
+  assert.deepEqual((await terminal.read()).older, false);
+  assert.deepEqual((await terminal.read({ after: 0 })).older, false);
+  assert.deepEqual((await terminal.read({ before: 1 })).older, false);
+
+  command(terminal, 'cmd', 'item/started');
+  output(terminal, 'cmd', 'line 1\n');
+  const first = await terminal.read();
+  assert.equal(first.older, false);
+  const lastSeq = first.chunks.at(-1).seq;
+
+  const emptyAfter = await terminal.read({ after: lastSeq });
+  assert.deepEqual(emptyAfter.chunks, []);
+  assert.equal(emptyAfter.more, false);
+  assert.equal(emptyAfter.older, true, 'empty forward poll must report older=true when earlier chunks exist');
+
+  const emptyBefore = await terminal.read({ before: first.chunks[0].seq });
+  assert.deepEqual(emptyBefore.chunks, []);
+  assert.equal(emptyBefore.older, false, 'empty backward page before the earliest chunk has no older chunks');
+  terminal.close();
+});
+
+test('terminal compression remains consistent when chunks are evicted concurrently', async () => {
+  const terminal = createTerminalOutput();
+  command(terminal, 'running', 'item/started');
+  for (let i = 0; i < 6; i += 1) {
+    output(terminal, 'running', `chunk-${i}:${'a'.repeat(15 * 1024)}\n`);
+  }
+  // Trigger eviction of completed chunks while compressPast() is active.
+  command(terminal, 'filler', 'item/started');
+  command(terminal, 'filler', 'item/completed', { aggregatedOutput: 'z'.repeat(5 * 1024 * 1024) });
+  await new Promise((r) => setTimeout(r, 30));
+
+  const readAll = [];
+  let after = 0;
+  for (;;) {
+    const page = await terminal.read({ after });
+    readAll.push(...page.chunks);
+    if (!page.more) break;
+    after = page.chunks.at(-1).seq;
+  }
+  const combined = readAll.map((c) => c.text).join('');
+  for (let i = 0; i < 6; i += 1) {
+    assert.ok(combined.includes(`chunk-${i}:`), `chunk-${i} from running command must remain intact`);
+  }
+
+  // Closing while compression may still run must leave read() empty cleanly.
+  command(terminal, 'tail', 'item/started');
+  output(terminal, 'tail', 'b'.repeat(15 * 1024));
+  output(terminal, 'tail', 'tail-end');
+  terminal.close();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.deepEqual((await terminal.read()).chunks, []);
+  assert.equal((await terminal.read()).older, false);
+});
