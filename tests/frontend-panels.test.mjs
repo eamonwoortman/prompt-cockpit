@@ -172,6 +172,41 @@ function enhanceElement(el) {
     }
   };
   el.click = () => el.dispatch('click');
+  el.replaceChildren = (...nodes) => {
+    el.children = nodes.map((n) => (typeof n === 'string' ? globalThis.document.createTextNode(n) : n));
+  };
+  el.prepend = (...nodes) => {
+    el.children.unshift(...nodes.map((n) => (typeof n === 'string' ? globalThis.document.createTextNode(n) : n)));
+  };
+  el.remove = () => {
+    if (el._parent) {
+      el._parent.children = el._parent.children.filter((c) => c !== el);
+    }
+  };
+  const baseAppend = el.append.bind(el);
+  el.append = (...nodes) => {
+    for (const n of nodes) {
+      if (n && typeof n === 'object') n._parent = el;
+    }
+    baseAppend(...nodes.map((n) => (typeof n === 'string' ? globalThis.document.createTextNode(n) : n)));
+  };
+  el.querySelector = (selector) => {
+    const parts = selector.split(',').map((s) => s.trim()).filter(Boolean);
+    const matches = (node) => parts.some((part) => (
+      part.startsWith('.')
+        ? node.classList?.contains(part.slice(1))
+        : node.tag === part
+    ));
+    const walk = (node) => {
+      for (const c of node.children || []) {
+        if (matches(c)) return c;
+        const found = walk(c);
+        if (found) return found;
+      }
+      return null;
+    };
+    return walk(el);
+  };
   el.contains = (node) => {
     if (!node) return false;
     if (node === el) return true;
@@ -1164,4 +1199,625 @@ test('detail-pane showWorkspaceDiff null-guards missing changesTabButton and des
   pane.destroy();
   assert.equal(windowResizeListeners.size, 0);
   assert.equal(getDisconnectedCount(), 1);
+});
+
+function createDeferred() {
+  let resolve;
+  let reject;
+  const promise = new Promise((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+function makeTextarea(initial = '') {
+  const ta = el('textarea');
+  ta.value = initial;
+  ta.selectionStart = initial.length;
+  ta.selectionEnd = initial.length;
+  ta.focused = 0;
+  ta.focus = () => { ta.focused += 1; };
+  ta.setSelectionRange = (start, end) => {
+    ta.selectionStart = start;
+    ta.selectionEnd = end;
+  };
+  ta.dispatchEvent = (ev) => ta.dispatch(ev.type, ev);
+  return ta;
+}
+
+test('ask-picker close() increments gen so in-flight listSessions cannot overwrite compose or reopen dropdown', async (t) => {
+  const prevEvent = globalThis.Event;
+  globalThis.Event = class Event { constructor(type, init = {}) { this.type = type; Object.assign(this, init); } };
+  t.after(() => { globalThis.Event = prevEvent; });
+
+  const { initAskPicker } = await import('../public/ask-picker.js');
+
+  const d1 = createDeferred();
+  const calls = [d1];
+  let callIndex = 0;
+
+  const textarea = makeTextarea('/ask');
+  const dropdown = el('ul');
+  initAskPicker({
+    textarea,
+    dropdown,
+    listSessions: () => calls[callIndex++].promise,
+    getSelfId: () => 'self',
+    getCwd: () => '/repo',
+  });
+
+  // 1. User types `/ask`, then closes via Escape before listSessions resolves.
+  const firstInput = textarea.dispatch('input', { inputType: 'insertText' });
+  assert.equal(callIndex, 1);
+  dropdown.classList.add('show');
+  await textarea.dispatch('keydown', { key: 'Escape' });
+  assert.equal(dropdown.classList.contains('show'), false);
+
+  // Stale lone-sibling response arrives: must NOT auto-fill textarea or reopen dropdown.
+  d1.resolve([
+    { id: 'self', name: 'Me', cwd: '/repo', provider: 'claude' },
+    { id: 'other', name: 'Codex', cwd: '/repo', provider: 'codex' },
+  ]);
+  await firstInput;
+  await flushMicrotasks();
+  assert.equal(textarea.value, '/ask');
+  assert.equal(dropdown.classList.contains('show'), false);
+
+  // 2. Stale rejection from an earlier request must NOT close a newer active dropdown.
+  const d3 = createDeferred();
+  const d4 = createDeferred();
+  calls.push(d3, d4);
+
+  textarea.value = '/ask ';
+  textarea.selectionStart = 5;
+  const thirdInput = textarea.dispatch('input', { inputType: 'insertText' });
+  textarea.value = '/ask C';
+  textarea.selectionStart = 6;
+  const fourthInput = textarea.dispatch('input', { inputType: 'insertText' });
+  assert.equal(callIndex, 3);
+
+  d4.resolve([
+    { id: 'self', name: 'Me', cwd: '/repo', provider: 'claude' },
+    { id: 'other1', name: 'Codex', cwd: '/repo', provider: 'codex' },
+    { id: 'other2', name: 'Claude2', cwd: '/repo', provider: 'claude' },
+  ]);
+  await fourthInput;
+  await flushMicrotasks();
+  assert.equal(dropdown.classList.contains('show'), true);
+
+  d3.reject(new Error('network blip'));
+  await thirdInput;
+  await flushMicrotasks();
+  assert.equal(dropdown.classList.contains('show'), true);
+});
+
+test('model-picker coalesces keystrokes, guards stale fetches, and does not mutate closed dropdown on error', async () => {
+  const { initModelPicker } = await import('../public/model-picker.js');
+
+  const d1 = createDeferred();
+  const d2 = createDeferred();
+  const fetches = [d1, d2];
+  let fetchCount = 0;
+
+  const textarea = makeTextarea('/m');
+  const dropdown = el('ul');
+  initModelPicker({
+    textarea,
+    dropdown,
+    fetchModels: () => fetches[fetchCount++].promise,
+    getCurrentModel: () => 'm1',
+    onSelect: () => {},
+  });
+
+  // Typing /m, /mo, /mod, /mode, /model while open/loading only triggers one fetchModels().
+  const firstDispatches = [];
+  for (const text of ['/m', '/mo', '/mod', '/mode', '/model']) {
+    textarea.value = text;
+    textarea.selectionStart = text.length;
+    firstDispatches.push(textarea.dispatch('input'));
+  }
+  assert.equal(fetchCount, 1);
+  assert.equal(dropdown.classList.contains('show'), true);
+
+  // Close with Escape while fetch is in flight, then reject d1: closed dropdown must stay empty.
+  await textarea.dispatch('keydown', { key: 'Escape' });
+  assert.equal(dropdown.classList.contains('show'), false);
+  assert.equal(dropdown.children.length, 0);
+
+  d1.reject(new Error('boom'));
+  await Promise.all(firstDispatches);
+  await flushMicrotasks();
+  assert.equal(dropdown.classList.contains('show'), false);
+  assert.equal(dropdown.children.length, 0);
+
+  // Reopen with /m; second fetch resolves cleanly.
+  textarea.value = '/m';
+  textarea.selectionStart = 2;
+  const secondDispatch = textarea.dispatch('input');
+  assert.equal(fetchCount, 2);
+  d2.resolve([{ value: 'm1', displayName: 'Model 1', description: '' }]);
+  await secondDispatch;
+  await flushMicrotasks();
+  assert.equal(dropdown.classList.contains('show'), true);
+  assert.equal(dropdown.children[0].textContent, 'Model 1');
+});
+
+test('list-panel, mcp-panel, and plugin-panel guard concurrent refresh/reload races and update warningEl', async () => {
+  const { initListPanel } = await import('../public/list-panel.js');
+  const { initMcpPanel } = await import('../public/mcp-panel.js');
+  const { initPluginPanel } = await import('../public/plugin-panel.js');
+
+  // 1. list-panel: stale slow refresh cannot overwrite newer refresh or external render.
+  const listEl = el('ul');
+  const ld1 = createDeferred();
+  const ld2 = createDeferred();
+  let lCall = 0;
+  const lp = initListPanel({
+    listEl,
+    fetchItems: () => [ld1, ld2][lCall++].promise,
+    renderItem: (item) => {
+      const li = el('li');
+      li.textContent = item;
+      return li;
+    },
+    emptyMessage: 'Empty',
+    loadingMessage: 'Loading...',
+    errorPrefix: 'Error',
+  });
+  const p1 = lp.refresh();
+  const p2 = lp.refresh();
+  ld2.resolve(['fresh']);
+  await p2;
+  assert.equal(listEl.children.map((c) => c.textContent).join(','), 'fresh');
+  ld1.reject(new Error('stale fail'));
+  await p1;
+  assert.equal(listEl.children.map((c) => c.textContent).join(','), 'fresh');
+
+  // 2. mcp-panel: refreshButton disables during refresh and rejects stale status races.
+  const mcpList = el('ul');
+  const mcpBtn = el('button');
+  const md1 = createDeferred();
+  const md2 = createDeferred();
+  let mCall = 0;
+  const mcp = initMcpPanel({
+    listEl: mcpList,
+    refreshButton: mcpBtn,
+    fetchStatus: () => [md1, md2][mCall++].promise,
+    toggleServer: async () => {},
+    reconnectServer: async () => {},
+  });
+  const mp1 = mcpBtn.click();
+  assert.equal(mcpBtn.disabled, true);
+  const mp2 = mcp.refresh();
+  assert.equal(mcpBtn.disabled, true);
+  md2.resolve([{ name: 'srv-new', status: 'connected' }]);
+  await mp2;
+  assert.equal(mcpBtn.disabled, true); // mp1 still pending
+  md1.resolve([{ name: 'srv-old', status: 'failed', error: 'old' }]);
+  await mp1;
+  assert.equal(mcpBtn.disabled, false);
+  assert.match(mcpList.textContent, /srv-new/);
+  assert.doesNotMatch(mcpList.textContent, /srv-old/);
+
+  // 3. plugin-panel: refresh() surfaces warningEl from error_count and guards concurrent refresh vs reload.
+  const pluginList = el('ul');
+  const reloadBtn = el('button');
+  reloadBtn.textContent = 'Reload plugins';
+  const warningEl = el('div');
+  warningEl.hidden = true;
+  const pd1 = createDeferred();
+  const pd2 = createDeferred();
+  let fetchMode = 0;
+  const pluginPanel = initPluginPanel({
+    listEl: pluginList,
+    reloadButton: reloadBtn,
+    warningEl,
+    fetchPlugins: () => (fetchMode++ === 0
+      ? Promise.resolve({ plugins: [{ name: 'alpha', source: '/p' }], error_count: 2 })
+      : pd1.promise),
+    reloadPlugins: () => pd2.promise,
+    setPluginEnabled: async () => {},
+  });
+
+  await pluginPanel.refresh();
+  assert.equal(warningEl.hidden, false);
+  assert.match(warningEl.textContent, /2 plugin\(s\) failed to load/);
+  assert.match(pluginList.textContent, /alpha/);
+
+  // Start refresh() (slow), then click reload (fast); stale refresh must not clobber reload's list/warning.
+  const pr = pluginPanel.refresh();
+  assert.equal(reloadBtn.disabled, true);
+  // Trigger reload handler directly while testing race with activeGen by using reloadButton when enabled or concurrent call:
+  reloadBtn.disabled = false;
+  const prReload = reloadBtn.click();
+  pd2.resolve({ plugins: [{ name: 'beta', source: '/p2' }], error_count: 0 });
+  await prReload;
+  assert.equal(warningEl.hidden, true);
+  assert.match(pluginList.textContent, /beta/);
+  pd1.resolve({ plugins: [{ name: 'stale', source: '/old' }], error_count: 5 });
+  await pr;
+  assert.equal(warningEl.hidden, true);
+  assert.match(pluginList.textContent, /beta/);
+  assert.doesNotMatch(pluginList.textContent, /stale/);
+  assert.equal(reloadBtn.disabled, false);
+});
+
+test('global-stats-panel filters hiddenProviders in token usage legend/aria-label and includes Antigravity in copy', async (t) => {
+  const prevFetch = globalThis.fetch;
+  const prevCreateElementNS = globalThis.document.createElementNS;
+  globalThis.document.createElementNS = (ns, tag) => {
+    const node = el(tag);
+    node.namespaceURI = ns;
+    return node;
+  };
+  t.after(() => {
+    globalThis.fetch = prevFetch;
+    globalThis.document.createElementNS = prevCreateElementNS;
+  });
+
+  const { initGlobalStatsPanel } = await import('../public/global-stats-panel.js');
+
+  const statsPayload = {
+    dailyCounts: {},
+    dailyByProvider: {},
+    dailyTokensByProvider: {
+      '2026-12-17': { claude: 1000, grok: 0, codex: 500, antigravity: 200 },
+    },
+    hiddenProviders: ['grok', 'codex'],
+    totalTokens: 1700,
+    sessions: 2,
+    longestSessionMs: 60_000,
+    activeDays: 1,
+    totalDaysSpan: 1,
+    longestStreak: 1,
+    currentStreak: 1,
+    inputTokens: 1000,
+    outputTokens: 700,
+    cacheReadTokens: 0,
+    cacheWriteTokens: 0,
+    totalCostUsd: 0,
+    perModel: [],
+  };
+  globalThis.fetch = async () => ({ ok: true, json: async () => statsPayload });
+
+  const statusEl = el('div');
+  const rangeSelect = el('select');
+  rangeSelect.value = '30d';
+  const activity = el('div');
+  const cost = el('div');
+  const b1 = el('button');
+  b1.dataset.statsView = 'activity';
+  const b2 = el('button');
+  b2.dataset.statsView = 'cost';
+
+  const panel = initGlobalStatsPanel({
+    statusEl,
+    rangeSelect,
+    refreshButton: el('button'),
+    viewButtons: [b1, b2],
+    sections: { activity, cost },
+  });
+  panel.ensureLoaded();
+  await flushMicrotasks();
+
+  const tokenSection = activity.children[1];
+  const svg = tokenSection.children[2];
+  const legend = tokenSection.children[3];
+  // Hidden providers (grok, codex) must not appear in token usage legend or SVG aria-label.
+  assert.doesNotMatch(legend.textContent, /Grok/);
+  assert.doesNotMatch(legend.textContent, /Codex/);
+  assert.match(legend.textContent, /Claude/);
+  assert.match(legend.textContent, /Antigravity/);
+  assert.equal(svg.getAttribute('aria-label').includes('Antigravity'), true);
+  assert.equal(svg.getAttribute('aria-label').includes('Grok'), false);
+
+  // Cost section copy must mention Antigravity.
+  const weekCostSection = cost.children[1];
+  assert.match(weekCostSection.textContent, /Claude \/ Grok \/ Codex \/ Antigravity/);
+});
+
+test('settings does not latch screenshotsSeeded on /api/os-defaults 401 before operator token', async (t) => {
+  const prevStorage = globalThis.localStorage;
+  const prevFetch = globalThis.fetch;
+  const prevDocEl = globalThis.document.documentElement;
+  const prevWindow = globalThis.window;
+
+  const store = new Map();
+  globalThis.localStorage = {
+    getItem: (k) => (store.has(k) ? store.get(k) : null),
+    setItem: (k, v) => store.set(k, String(v)),
+  };
+  globalThis.document.documentElement = { style: { setProperty() {} } };
+  globalThis.window = { addEventListener() {}, innerWidth: 1200, innerHeight: 800 };
+  t.after(() => {
+    globalThis.localStorage = prevStorage;
+    globalThis.fetch = prevFetch;
+    globalThis.document.documentElement = prevDocEl;
+    globalThis.window = prevWindow;
+  });
+
+  const { initSettings, loadSettings } = await import('../public/settings.js');
+
+  function makeSettingsArgs() {
+    const modal = el('dialog');
+    modal.querySelectorAll = () => [];
+    modal.querySelector = () => null;
+    return {
+      modal,
+      cogButton: el('button'),
+      closeButton: el('button'),
+      autoCollapseCheckbox: el('input'),
+      customFoldersListEl: el('ul'),
+      addCustomFolderButton: null,
+      turnChartCheckbox: el('input'),
+      timestampsCheckbox: el('input'),
+      toolCallVisibilitySelect: el('select'),
+      detailPaneCheckbox: el('input'),
+      pendingTurnsBadgeCheckbox: el('input'),
+      hideBuiltinPeerToolsCheckbox: el('input'),
+      closeSessionButton: el('button'),
+      resetSessionButton: el('button'),
+      onAutoCollapseChange() {},
+      onTurnChartEnabledChange() {},
+      onTimestampsChange() {},
+      onToolCallVisibilityChange() {},
+      onDetailPaneEnabledChange() {},
+      onPendingTurnsBadgeEnabledChange() {},
+      onCloseSession() {},
+      onResetSession() {},
+    };
+  }
+
+  // First boot returns 401: must NOT latch screenshotsSeeded.
+  globalThis.fetch = async () => ({ ok: false, status: 401, json: async () => ({ error: 'Unauthorized' }) });
+  initSettings(makeSettingsArgs());
+  await flushMicrotasks();
+  assert.equal(loadSettings().screenshotsSeeded, false);
+  assert.equal(loadSettings().customFolders.length, 0);
+
+  // Second boot after sign-in returns 200: seeds Screenshots and latches screenshotsSeeded.
+  globalThis.fetch = async () => ({ ok: true, status: 200, json: async () => ({ screenshotDir: '/Users/me/Desktop' }) });
+  const s2 = initSettings(makeSettingsArgs());
+  await flushMicrotasks();
+  assert.equal(loadSettings().screenshotsSeeded, true);
+  assert.equal(s2.getCustomFolders().length, 1);
+  assert.equal(s2.getCustomFolders()[0].path, '/Users/me/Desktop');
+});
+
+test('drop-target preserves caret after upload completion and does not mix old sessionId with new token on switch', async (t) => {
+  const prevFetch = globalThis.fetch;
+  t.after(() => { globalThis.fetch = prevFetch; });
+
+  const { initDropTarget } = await import('../public/drop-target.js');
+
+  // 1. Caret preservation while typing during upload.
+  const upload1 = createDeferred();
+  const requests = [];
+  globalThis.fetch = (url, opts) => {
+    requests.push({ url, auth: opts?.headers?.authorization });
+    return upload1.promise;
+  };
+
+  let activeId = 'sess-1';
+  let activeTok = 'tok-1';
+  const textarea = makeTextarea('');
+  initDropTarget({
+    textarea,
+    getSessionId: () => activeId,
+    getSessionToken: () => activeTok,
+  });
+
+  await textarea.dispatch('paste', {
+    clipboardData: {
+      files: [{ name: 'shot.png', size: 12 }],
+      getData: () => '',
+    },
+  });
+  assert.equal(textarea.value, 'shot.png ');
+  // User continues typing after the dropped placeholder before upload finishes.
+  textarea.value = 'shot.png look here';
+  textarea.selectionStart = textarea.value.length;
+  textarea.selectionEnd = textarea.value.length;
+
+  upload1.resolve({ ok: true, json: async () => ({ path: '.claude/cockpit-uploads/shot.png' }) });
+  await flushMicrotasks();
+
+  assert.equal(textarea.value, '@.claude/cockpit-uploads/shot.png look here');
+  assert.equal(textarea.selectionStart, textarea.value.length);
+  assert.equal(textarea.selectionEnd, textarea.value.length);
+
+  // 2. Session switch mid-resolve must not mix old sessionId with new token or rewrite new session's textarea.
+  requests.length = 0;
+  const sugg = createDeferred();
+  globalThis.fetch = (url, opts) => {
+    requests.push({ url, auth: opts?.headers?.authorization });
+    return sugg.promise;
+  };
+  textarea.value = '';
+  textarea.selectionStart = 0;
+  textarea.selectionEnd = 0;
+
+  await textarea.dispatch('drop', {
+    dataTransfer: { files: [{ name: 'notes.md', size: 50 }] },
+  });
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].auth, 'Bearer tok-1');
+
+  // Switch session while resolve is in flight.
+  activeId = 'sess-2';
+  activeTok = 'tok-2';
+  textarea.value = 'new session draft';
+  sugg.resolve({ ok: true, json: async () => [{ path: 'docs/notes.md' }] });
+  await flushMicrotasks();
+
+  // Must not call file-size or upload with sess-1 + tok-2, and must not touch new session's compose text.
+  assert.equal(requests.length, 1);
+  assert.equal(textarea.value, 'new session draft');
+});
+
+test('session-list-pane checks res.ok on handshake, prevents count races, and skips polling when document.hidden', async (t) => {
+  const prevFetch = globalThis.fetch;
+  const prevWindow = globalThis.window;
+  const prevSetInterval = globalThis.setInterval;
+  const prevConfirm = globalThis.confirm;
+  const prevBroadcastChannel = globalThis.BroadcastChannel;
+  const prevHidden = Object.getOwnPropertyDescriptor(globalThis.document, 'hidden');
+
+  let intervalCb = null;
+  let docHidden = false;
+  Object.defineProperty(globalThis.document, 'hidden', { get: () => docHidden, configurable: true });
+  globalThis.setInterval = (fn) => { intervalCb = fn; return 1; };
+  globalThis.BroadcastChannel = undefined;
+  globalThis.window = {
+    matchMedia: () => ({ matches: false }),
+    addEventListener() {},
+  };
+  globalThis.confirm = () => true;
+
+  t.after(() => {
+    globalThis.fetch = prevFetch;
+    globalThis.window = prevWindow;
+    globalThis.setInterval = prevSetInterval;
+    globalThis.confirm = prevConfirm;
+    globalThis.BroadcastChannel = prevBroadcastChannel;
+    if (prevHidden) Object.defineProperty(globalThis.document, 'hidden', prevHidden);
+    else delete globalThis.document.hidden;
+  });
+
+  const { initSessionListPane } = await import('../public/session-list-pane.js');
+
+  const sessionsD1 = createDeferred();
+  const sessionsD2 = createDeferred();
+  const sessionsQueue = [
+    Promise.resolve({ ok: true, json: async () => [{ id: 's1', name: 'One' }] }),
+    Promise.resolve({ ok: true, json: async () => [{ id: 's1', name: 'One' }] }),
+    sessionsD1.promise,
+    sessionsD2.promise,
+    Promise.resolve({ ok: true, json: async () => [{ id: 's1', name: 'One' }] }),
+  ];
+  let sessionCalls = 0;
+  let handshakeRes = { ok: false, status: 401, json: async () => ({ error: 'Unauthorized' }) };
+  let regenRes = { ok: false, status: 500, json: async () => ({ error: 'Fail' }) };
+
+  globalThis.fetch = (url) => {
+    if (url === '/api/sessions') return sessionsQueue[sessionCalls++] || Promise.resolve({ ok: true, json: async () => [] });
+    if (url === '/api/handshake') return Promise.resolve(handshakeRes);
+    if (url === '/api/handshake/regenerate') return Promise.resolve(regenRes);
+    throw new Error(`Unexpected fetch: ${url}`);
+  };
+
+  const panel = el('div');
+  const headerEl = el('div');
+  headerEl.getBoundingClientRect = () => ({ bottom: 40 });
+  const countBtn = el('button');
+  const handshakeValue = el('code');
+  const handshakeRegenBtn = el('button');
+
+  const pane = initSessionListPane({
+    panel,
+    body: el('div'),
+    closeBtn: el('button'),
+    countBtn,
+    headerEl,
+    handshakeRow: el('div'),
+    handshakeValue,
+    handshakeCopyBtn: el('button'),
+    handshakeRegenBtn,
+    getSelfId: () => 'self',
+    resizeHandle: el('div'),
+  });
+  await flushMicrotasks();
+  assert.equal(countBtn.textContent, '1 session');
+
+  // 1. Open pane when /api/handshake returns 401 -> '(unavailable)', no "undefined" dataset.secret.
+  await countBtn.click();
+  await flushMicrotasks();
+  assert.equal(handshakeValue.textContent, '(unavailable)');
+  assert.equal(handshakeValue.dataset.secret, undefined);
+
+  // Regen returning 500 also shows '(unavailable)' instead of "undefined".
+  await handshakeRegenBtn.click();
+  assert.equal(handshakeValue.textContent, '(unavailable)');
+  assert.equal(handshakeValue.dataset.secret, undefined);
+
+  // 2. Concurrent refreshCount race: slow earlier response cannot overwrite faster newer count.
+  const rSlow = pane.refreshCount();
+  const rFast = pane.refreshCount();
+  sessionsD2.resolve({ ok: true, json: async () => [{ id: '1' }, { id: '2' }, { id: '3' }] });
+  await rFast;
+  assert.equal(countBtn.textContent, '3 sessions');
+  sessionsD1.resolve({ ok: true, json: async () => [{ id: '1' }] });
+  await rSlow;
+  assert.equal(countBtn.textContent, '3 sessions');
+
+  // 3. 10s interval skips polling while document.hidden === true, polls when visible.
+  const beforePollCalls = sessionCalls;
+  docHidden = true;
+  intervalCb();
+  assert.equal(sessionCalls, beforePollCalls);
+  docHidden = false;
+  intervalCb();
+  assert.equal(sessionCalls, beforePollCalls + 1);
+});
+
+test('plan-usage-panel clears sticky weekFailed flag after subsequent stats success', async (t) => {
+  const prevFetch = globalThis.fetch;
+  const prevSetInterval = globalThis.setInterval;
+  const prevClearInterval = globalThis.clearInterval;
+  const prevHidden = Object.getOwnPropertyDescriptor(globalThis.document, 'hidden');
+
+  let docHidden = false;
+  Object.defineProperty(globalThis.document, 'hidden', { get: () => docHidden, configurable: true });
+  globalThis.setInterval = () => 1;
+  globalThis.clearInterval = () => {};
+  t.after(() => {
+    globalThis.fetch = prevFetch;
+    globalThis.setInterval = prevSetInterval;
+    globalThis.clearInterval = prevClearInterval;
+    if (prevHidden) Object.defineProperty(globalThis.document, 'hidden', prevHidden);
+    else delete globalThis.document.hidden;
+  });
+
+  const { initPlanUsagePanel } = await import('../public/plan-usage-panel.js');
+
+  let statsShouldFail = true;
+  globalThis.fetch = async (url) => {
+    if (url.startsWith('/api/stats')) {
+      return statsShouldFail
+        ? { ok: false, status: 500, json: async () => ({ error: 'boom' }) }
+        : { ok: true, status: 200, json: async () => ({ dailyByProvider: {}, dailyByAccount: {} }) };
+    }
+    return { ok: true, status: 200, json: async () => ({}) };
+  };
+
+  const dialog = el('dialog');
+  dialog.open = true;
+  const panel = el('div');
+  panel.hidden = false;
+  const body = el('div');
+  const reportWrap = el('div');
+  const report = el('div');
+  report.parentElement = reportWrap;
+
+  const usagePanel = initPlanUsagePanel({
+    dialog,
+    panel,
+    refreshButton: el('button'),
+    checked: el('span'),
+    body,
+    report,
+    getAccounts: () => [{ provider: { id: 'codex', label: 'Codex', launch: {} }, account: { id: '', label: 'Codex' }, key: 'codex:' }],
+    getCurrentAccount: () => 'codex:',
+  });
+
+  usagePanel.syncVisibility();
+  await flushMicrotasks();
+  assert.match(body.textContent, /Could not load/);
+
+  // Next refresh succeeds: weekFailed must clear and show 'None recorded' instead of 'Could not load'.
+  statsShouldFail = false;
+  await usagePanel.refresh();
+  assert.doesNotMatch(body.textContent, /Could not load/);
+  assert.match(body.textContent, /None recorded/);
 });

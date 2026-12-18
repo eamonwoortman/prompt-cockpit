@@ -7,6 +7,7 @@ export function initModelPicker({ textarea, dropdown, fetchModels, getCurrentMod
   let activeIndex = -1;
   let items = [];
   let open = false;
+  let gen = 0;
 
   textarea.addEventListener('input', onInput);
   textarea.addEventListener('keydown', onKeydown, true); // capture: run before compose.js's Enter handler
@@ -18,6 +19,7 @@ export function initModelPicker({ textarea, dropdown, fetchModels, getCurrentMod
     // "/") so a lone "/" only opens command-picker's full list, not both
     // dropdowns stacked on top of each other.
     if (!query || !'model'.startsWith(query.toLowerCase())) return close();
+    if (open) return;
     load();
   }
 
@@ -33,6 +35,7 @@ export function initModelPicker({ textarea, dropdown, fetchModels, getCurrentMod
   }
 
   async function load() {
+    const myGen = ++gen;
     open = true;
     if (items.length === 0) {
       dropdown.innerHTML = '';
@@ -42,9 +45,11 @@ export function initModelPicker({ textarea, dropdown, fetchModels, getCurrentMod
       dropdown.append(loading);
       dropdown.classList.add('show');
     }
+    let loaded;
     try {
-      items = await fetchModels();
+      loaded = await fetchModels();
     } catch (err) {
+      if (!open || myGen !== gen) return;
       dropdown.innerHTML = '';
       const errLi = document.createElement('li');
       errLi.className = 'cmd-desc';
@@ -52,7 +57,8 @@ export function initModelPicker({ textarea, dropdown, fetchModels, getCurrentMod
       dropdown.append(errLi);
       return;
     }
-    if (!open) return; // closed (e.g. blur) while the fetch was in flight
+    if (!open || myGen !== gen) return; // closed (e.g. blur) or superseded while the fetch was in flight
+    items = Array.isArray(loaded) ? loaded : [];
     activeIndex = items.length > 0 ? 0 : -1;
     render();
   }
@@ -115,6 +121,7 @@ export function initModelPicker({ textarea, dropdown, fetchModels, getCurrentMod
   }
 
   function close() {
+    gen++;
     open = false;
     dropdown.classList.remove('show');
     dropdown.innerHTML = '';

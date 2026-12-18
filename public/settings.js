@@ -169,15 +169,15 @@ export function initSettings({
   // removing it later doesn't cause it to silently reappear.
   if (!settings.screenshotsSeeded) {
     fetch('/api/os-defaults')
-      .then((r) => r.json())
+      .then((r) => (r.ok ? r.json() : Promise.reject(new Error(`HTTP ${r.status}`))))
       .then((data) => {
-        const customFolders = data.screenshotDir
+        const customFolders = data?.screenshotDir
           ? [...settings.customFolders, { id: makeFolderId(), label: 'Screenshots', path: data.screenshotDir }]
           : settings.customFolders;
         persist({ screenshotsSeeded: true, customFolders });
         renderCustomFolders();
       })
-      .catch(() => {}); // offline/blocked - just skip the seed, not fatal
+      .catch(() => {}); // offline/blocked/unauthorized - just skip the seed without latching
   }
 
   function renderCustomFolders() {

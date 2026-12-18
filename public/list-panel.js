@@ -4,7 +4,10 @@
 // Callers still own per-item rendering and any row-level actions
 // (toggle, reconnect, ...); this only factors out list-level plumbing.
 export function initListPanel({ listEl, fetchItems, renderItem, emptyMessage, loadingMessage, errorPrefix }) {
+  let gen = 0;
+
   async function refresh() {
+    const myGen = ++gen;
     listEl.innerHTML = '';
     const loading = document.createElement('li');
     loading.className = 'cmd-desc';
@@ -14,6 +17,7 @@ export function initListPanel({ listEl, fetchItems, renderItem, emptyMessage, lo
     try {
       items = await fetchItems();
     } catch (err) {
+      if (myGen !== gen) return;
       listEl.innerHTML = '';
       const errLi = document.createElement('li');
       errLi.className = 'mcp-error';
@@ -21,10 +25,12 @@ export function initListPanel({ listEl, fetchItems, renderItem, emptyMessage, lo
       listEl.append(errLi);
       return;
     }
+    if (myGen !== gen) return;
     render(items);
   }
 
   function render(items) {
+    gen++;
     listEl.innerHTML = '';
     if (!items.length) {
       const li = document.createElement('li');

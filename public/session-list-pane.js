@@ -43,15 +43,25 @@ export function initSessionListPane({ panel, body, closeBtn, countBtn, headerEl,
   // Per-process delegation secret, shown copyable so it can be pasted into
   // a sibling session to mark it trusted for delegation. Fetched fresh each
   // time the pane opens, same one-time-snapshot reasoning as the list.
+  let handshakeGen = 0;
+  let countGen = 0;
+  let openGen = 0;
+
   async function refreshHandshake() {
     if (!handshakeRow) return;
+    const myGen = ++handshakeGen;
     try {
       const res = await fetch('/api/handshake');
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const { secret } = await res.json();
+      if (myGen !== handshakeGen) return;
+      if (!secret) throw new Error('missing secret');
       handshakeValue.textContent = secret;
       handshakeValue.dataset.secret = secret;
     } catch {
+      if (myGen !== handshakeGen) return;
       handshakeValue.textContent = '(unavailable)';
+      delete handshakeValue.dataset.secret;
     }
   }
 
@@ -76,28 +86,45 @@ export function initSessionListPane({ panel, body, closeBtn, countBtn, headerEl,
       // regenerateHandshakeSecret's own comment) - confirm since this is
       // the "something looked wrong" hammer, not a routine action.
       if (!confirm('Regenerate the handshake secret? Every session not re-synced afterward loses delegation trust.')) return;
-      const res = await fetch('/api/handshake/regenerate', { method: 'POST' });
-      const { secret } = await res.json();
-      handshakeValue.textContent = secret;
-      handshakeValue.dataset.secret = secret;
-      if (open) refreshCount().then(renderList); // trust badges below are now stale otherwise
+      const myGen = ++handshakeGen;
+      const myOpenGen = openGen;
+      handshakeRegenBtn.disabled = true;
+      try {
+        const res = await fetch('/api/handshake/regenerate', { method: 'POST' });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const { secret } = await res.json();
+        if (myGen !== handshakeGen) return;
+        if (!secret) throw new Error('missing secret');
+        handshakeValue.textContent = secret;
+        handshakeValue.dataset.secret = secret;
+        if (open) {
+          const sessions = await refreshCount();
+          if (open && myOpenGen === openGen && sessions) renderList(sessions); // trust badges below are now stale otherwise
+        }
+      } catch {
+        if (myGen !== handshakeGen) return;
+        handshakeValue.textContent = '(unavailable)';
+        delete handshakeValue.dataset.secret;
+      } finally {
+        handshakeRegenBtn.disabled = false;
+      }
     });
   }
 
   async function refreshCount() {
-    let sessions = [];
+    const myGen = ++countGen;
     try {
       const res = await fetch('/api/sessions');
       // An error body (e.g. 401 before sign-in) has no length to show.
-      if (!res.ok) return sessions;
-      sessions = await res.json();
+      if (!res.ok) return null;
+      const sessions = await res.json();
+      if (myGen === countGen) countBtn.textContent = label(sessions.length);
+      return sessions;
     } catch {
       // Best-effort - a failed fetch just leaves the last-known count
       // showing rather than replacing it with an alarming placeholder.
-      return sessions;
+      return null;
     }
-    countBtn.textContent = label(sessions.length);
-    return sessions;
   }
 
   function renderList(sessions) {
@@ -149,6 +176,7 @@ export function initSessionListPane({ panel, body, closeBtn, countBtn, headerEl,
   }
 
   async function openPane() {
+    const myOpenGen = ++openGen;
     open = true;
     countBtn.classList.add('on');
     // Measured live, not a fixed CSS constant - the header's height isn't
@@ -162,12 +190,13 @@ export function initSessionListPane({ panel, body, closeBtn, countBtn, headerEl,
     body.append(loading);
     refreshHandshake();
     const sessions = await refreshCount();
-    if (!open) return; // closed again before the fetch resolved
-    renderList(sessions);
+    if (!open || myOpenGen !== openGen) return; // closed or reopened before the fetch resolved
+    renderList(sessions || []);
   }
 
   function closePane() {
     if (!open) return;
+    openGen++;
     open = false;
     countBtn.classList.remove('on');
     panel.classList.remove('enabled');
@@ -184,7 +213,10 @@ export function initSessionListPane({ panel, body, closeBtn, countBtn, headerEl,
   // Poll instead of a push channel - other tabs' session opens/closes don't
   // reach this tab any other way (app.js's own lifecycle events only cover
   // this tab's session).
-  setInterval(refreshCount, 10_000);
+  setInterval(() => {
+    if (document.hidden) return;
+    refreshCount();
+  }, 10_000);
 
   return { refreshCount, closePane, isOpen: () => open };
 }

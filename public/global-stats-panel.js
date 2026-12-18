@@ -248,9 +248,11 @@ function renderTokenUsage(stats) {
   const last = Date.parse(dates.at(-1));
   const days = (last - first) / dayMs + 1;
   const dateFormat = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeZone: 'UTC' });
+  const visibleProviders = STATS_PROVIDERS.filter(({ id }) => !stats.hiddenProviders?.includes(id));
+  const chartProviders = visibleProviders.length ? visibleProviders : STATS_PROVIDERS;
   let peak = 1;
   for (const byProvider of Object.values(usage)) {
-    for (const { id } of STATS_PROVIDERS) peak = Math.max(peak, byProvider[id] || 0);
+    for (const { id } of chartProviders) peak = Math.max(peak, byProvider[id] || 0);
   }
   const stepSize = 10 ** Math.max(0, Math.floor(Math.log10(peak / 4)));
   const step = Math.ceil(peak / 4 / stepSize) * stepSize;
@@ -261,11 +263,11 @@ function renderTokenUsage(stats) {
   const top = 14;
   const bottom = 162;
   const dayWidth = (right - left) / days;
-  const barWidth = Math.min(12, dayWidth * 0.9 / STATS_PROVIDERS.length);
+  const barWidth = Math.min(12, dayWidth * 0.9 / chartProviders.length);
   const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
   svg.setAttribute('viewBox', '0 0 525 190');
   svg.setAttribute('role', 'img');
-  svg.setAttribute('aria-label', `Daily tokens by Claude, Grok and Codex, from ${dateFormat.format(first)} to ${dateFormat.format(last)}`);
+  svg.setAttribute('aria-label', `Daily tokens by ${formatProviderList(chartProviders)}, from ${dateFormat.format(first)} to ${dateFormat.format(last)}`);
 
   function draw(tag, attributes, content, parent = svg) {
     const node = document.createElementNS(svg.namespaceURI, tag);
@@ -282,7 +284,7 @@ function renderTokenUsage(stats) {
   for (const date of dates) {
     const timestamp = Date.parse(date);
     const x = left + ((timestamp - first) / dayMs + 0.5) * dayWidth;
-    const counts = STATS_PROVIDERS.map(({ id }) => usage[date][id] || 0);
+    const counts = chartProviders.map(({ id }) => usage[date][id] || 0);
     counts.forEach((tokens, i) => {
       if (!tokens) return;
       const height = (bottom - top) * tokens / yMax;
@@ -291,11 +293,11 @@ function renderTokenUsage(stats) {
         y: bottom - height,
         width: barWidth,
         height,
-        fill: `var(--stats-${STATS_PROVIDERS[i].id})`,
+        fill: `var(--stats-${chartProviders[i].id})`,
       });
     });
     const hitArea = draw('rect', { x: x - dayWidth / 2, y: top, width: dayWidth, height: bottom - top, fill: 'transparent' });
-    const detail = STATS_PROVIDERS.map(({ label }, i) => `${label} ${counts[i].toLocaleString()}`);
+    const detail = chartProviders.map(({ label }, i) => `${label} ${counts[i].toLocaleString()}`);
     draw('title', {}, `${dateFormat.format(timestamp)} · ${detail.join(' · ')} tokens`, hitArea);
   }
   const labels = days === 1
@@ -305,8 +307,14 @@ function renderTokenUsage(stats) {
   for (const [x, timestamp, anchor] of labels) {
     draw('text', { x, y: 181, 'text-anchor': anchor }, dateFormat.format(timestamp));
   }
-  section.append(svg, renderProviderLegend());
+  section.append(svg, renderProviderLegend(stats.hiddenProviders));
   return section;
+}
+
+function formatProviderList(providers) {
+  const labels = providers.map((p) => p.label);
+  if (labels.length <= 1) return labels[0] || '';
+  return `${labels.slice(0, -1).join(', ')} and ${labels.at(-1)}`;
 }
 
 function levelFor(count) {
@@ -497,7 +505,7 @@ function renderWeekCostSection() {
   wrap.append(body);
   const hint = document.createElement('p');
   hint.className = 'stats-note';
-  hint.textContent = 'Click Compute for the last 7 days, split by Claude / Grok / Codex.';
+  hint.textContent = `Click Compute for the last 7 days, split by ${STATS_PROVIDERS.map((p) => p.label).join(' / ')}.`;
   body.append(hint);
 
   async function load() {
