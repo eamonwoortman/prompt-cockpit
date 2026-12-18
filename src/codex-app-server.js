@@ -9,6 +9,7 @@ import path from 'node:path';
 import { createInterface } from 'node:readline';
 
 const REQUEST_TIMEOUT_MS = 20 * 60 * 1000;
+const INITIALIZE_TIMEOUT_MS = 30 * 1000;
 const PACKAGE_VERSION = JSON.parse(
   readFileSync(new URL('../package.json', import.meta.url), 'utf8'),
 ).version;
@@ -275,6 +276,7 @@ export function createCodexRpcClient({ writeLine, subscribeLine }) {
           pending.delete(id);
           reject(new Error(`${method} timed out after ${timeoutMs}ms`));
         }, timeoutMs);
+        timer.unref?.();
         pending.set(id, {
           resolve: (value) => { clearTimeout(timer); resolve(value); },
           reject: (err) => { clearTimeout(timer); reject(err); },
@@ -358,7 +360,7 @@ export function createCodexAppServerManager({ connectImpl = spawnCodexAppServer 
     return { handled: false };
   });
 
-  const readyPromise = connection.client.request('initialize', { clientInfo: CLIENT_INFO })
+  const readyPromise = connection.client.request('initialize', { clientInfo: CLIENT_INFO }, { timeoutMs: INITIALIZE_TIMEOUT_MS })
     .then((result) => {
       connection.client.notify('initialized', {});
       return result;

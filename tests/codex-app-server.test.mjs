@@ -422,3 +422,44 @@ test('manager isolates throwing subscribe and onClose listeners so sibling sessi
   assert.match(siblingCloses[0].message, /codex app-server exited 1/);
   assert.equal(logged.length, 2);
 });
+
+test('JSON-RPC client unrefs its request timeout timer', async (t) => {
+  const timers = [];
+  const origSetTimeout = globalThis.setTimeout;
+  t.mock.method(globalThis, 'setTimeout', (...args) => {
+    const timer = origSetTimeout(...args);
+    timers.push(timer);
+    return timer;
+  });
+
+  let receive;
+  const client = createCodexRpcClient({
+    writeLine: () => {},
+    subscribeLine: (handler) => { receive = handler; },
+  });
+
+  const pending = client.request('thread/list', {});
+  assert.equal(timers.length, 1);
+  assert.equal(timers[0].hasRef(), false, 'long RPC timer must be unrefed');
+  receive(JSON.stringify({ id: 1, result: { data: [] } }));
+  await pending;
+});
+
+test('manager uses a 30s initialize timeout instead of the 20-minute RPC timeout', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const proc = new EventEmitter();
+  let killCalls = 0;
+  proc.kill = () => { killCalls += 1; };
+  const client = createCodexRpcClient({
+    writeLine: () => {},
+    subscribeLine: () => {},
+  });
+  const manager = createCodexAppServerManager({
+    connectImpl: () => ({ proc, client, getStderr: () => '' }),
+  });
+
+  t.mock.timers.tick(30_000);
+  await assert.rejects(manager.ready(), /initialize timed out after 30000ms/);
+  assert.equal(manager.isClosed(), true);
+  assert.equal(killCalls, 1);
+});

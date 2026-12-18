@@ -24,3 +24,18 @@ test('Codex discovery paginates without starting a session and normalizes effort
 test('Codex discovery surfaces failures so the launcher can report an unavailable catalog', async () => {
   await assert.rejects(listCodexModels({ request: async () => { throw new Error('disconnected'); } }), /disconnected/);
 });
+
+test('Codex discovery skips null or malformed entries in supportedReasoningEfforts', async () => {
+  const models = await listCodexModels({
+    async request() {
+      return {
+        data: [{
+          id: 'model-with-nulls',
+          supportedReasoningEfforts: [null, undefined, {}, { reasoningEffort: 'medium' }, 'high'],
+        }],
+        nextCursor: null,
+      };
+    },
+  });
+  assert.deepEqual(models[0].supportedEfforts, ['medium', 'high']);
+});
