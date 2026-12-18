@@ -13,8 +13,8 @@ export function claudeStorageOperation(operation, sessionId, options, subscripti
     if (operation === 'fork') return forkSession(sessionId, options);
     return Promise.reject(new Error('unknown Claude session storage operation'));
   }
-  const env = envOverride ?? claudeSubscriptionEnv(subscription);
   return new Promise((resolve, reject) => {
+    const env = envOverride ?? claudeSubscriptionEnv(subscription);
     const worker = new Worker(workerUrl, {
       env, workerData: { operation, sessionId, options }, execArgv: [],
     });

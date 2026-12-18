@@ -1,8 +1,17 @@
 param([string]$RepoPath)
 
-$scriptName = Split-Path -Leaf $PSCommandPath
-Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" |
-    Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -like "*$scriptName*" } |
+$escapedScriptPath = [regex]::Escape($PSCommandPath)
+Get-CimInstance Win32_Process -Filter "Name='powershell.exe' OR Name='pwsh.exe'" |
+    Where-Object {
+        $_.ProcessId -ne $PID -and
+        $_.CommandLine -and (
+            $_.CommandLine -match "(?i)(?:^|\s)(?:-f(?:i(?:l(?:e)?)?)?\s+|&\s*)[""']?$escapedScriptPath[""']*(?:\s|$)" -or
+            (
+                $_.CommandLine -notmatch '(?i)(?:^|\s)-(?:c(?:o(?:m(?:m(?:a(?:n(?:d)?)?)?)?)?)?(?:withargs)?|e(?:c|n(?:c(?:o(?:d(?:e(?:d(?:c(?:o(?:m(?:m(?:a(?:n(?:d)?)?)?)?)?)?)?)?)?)?)?)?)?)\b' -and
+                $_.CommandLine -match "(?i)(?:^|\s)[""']?$escapedScriptPath[""']*(?:\s|$)"
+            )
+        )
+    } |
     ForEach-Object { taskkill /PID $_.ProcessId /T /F 2>$null | Out-Null }
 
 try {
@@ -239,6 +248,7 @@ $stdHandler = {
 Register-ObjectEvent -InputObject $proc -EventName OutputDataReceived -Action $stdHandler | Out-Null
 Register-ObjectEvent -InputObject $proc -EventName ErrorDataReceived -Action $stdHandler | Out-Null
 
+$exitCode = 0
 try {
     $proc.Start() | Out-Null
     $proc.BeginOutputReadLine()
@@ -269,8 +279,13 @@ try {
     while (-not $proc.HasExited) {
         Start-Sleep -Milliseconds 500
     }
+    $proc.WaitForExit(500) | Out-Null
+    $exitCode = $proc.ExitCode
 }
 finally {
     taskkill /PID $proc.Id /T /F 2>$null | Out-Null
     Get-EventSubscriber | Unregister-Event -ErrorAction SilentlyContinue
+}
+if ($exitCode -ne 0) {
+    exit $exitCode
 }

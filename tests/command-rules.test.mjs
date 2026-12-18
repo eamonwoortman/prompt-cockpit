@@ -54,6 +54,44 @@ test('ordinary commands, quoted text and commit message heredocs pass', () => {
 test('a sleep that runs in the background is not blocking', () => {
   assert.deepEqual(ids('sleep 600', { background: true }), []);
   assert.deepEqual(ids('sleep 600 &'), []);
+  assert.deepEqual(ids('sleep 600 & echo done'), []);
+  assert.deepEqual(ids('bash -lc "sleep 600" &'), []);
+});
+
+test('quoted or commented <<EOF does not swallow subsequent commands', () => {
+  assert.ok(ids('echo "<<EOF"\nsed -i s/a/b/ f').includes('sed-in-place'));
+  assert.ok(ids("echo '<<EOF'\nsleep 600").includes('long-sleep'));
+  assert.ok(ids('# <<EOF\nsleep 600').includes('long-sleep'));
+  assert.ok(ids('echo ok # <<EOF\nsed -i s/a/b/ f').includes('sed-in-place'));
+  assert.ok(ids('echo "hello\n<<EOF\nworld"\nsleep 600').includes('long-sleep'));
+});
+
+test('backgrounding one sleep does not disable long-sleep for another sleep', () => {
+  assert.ok(ids('echo "sleep 1 &" && sleep 600').includes('long-sleep'));
+  assert.ok(ids('sleep 1 & sleep 600').includes('long-sleep'));
+  assert.ok(ids('sleep 600 & sleep 600').includes('long-sleep'));
+  assert.ok(ids('sleep 60 && echo done').includes('long-sleep'));
+  assert.ok(ids('bash -lc "sleep 1 & sleep 600"').includes('long-sleep'));
+});
+
+test('invocations handle sudo/env flags, shell -lc/-ec, subshells, comments, and unquoted powershell -Command', () => {
+  assert.ok(ids('sudo -u root sed -i s/a/b/ f').includes('sed-in-place'));
+  assert.ok(ids('env -i FOO=bar sleep 60').includes('long-sleep'));
+  assert.ok(ids('sudo -u root env -i FOO=bar pkill -f node').includes('kill-by-name'));
+  assert.ok(ids('echo ok && powershell -Command Stop-Process -Name foo').includes('kill-by-name'));
+  assert.ok(ids('sudo -u root powershell -Command Stop-Process -Name foo').includes('kill-by-name'));
+  assert.ok(ids('bash -lc "sleep 600"').includes('long-sleep'));
+  assert.ok(ids('sh -ec "sed -i s/a/b/ f"').includes('sed-in-place'));
+  assert.ok(ids('(sleep 600)').includes('long-sleep'));
+  assert.ok(ids("sleep 60 # don't").includes('long-sleep'));
+  assert.ok(ids("echo $'don\\'t' && sleep 60").includes('long-sleep'));
+});
+
+test('heredoc-write detects env and sudo prefixes before interpreters', () => {
+  assert.ok(ids('env python3 <<EOF\nprint(1)\nEOF').includes('heredoc-write'));
+  assert.ok(ids('env -i FOO=bar python3 <<EOF\nprint(1)\nEOF').includes('heredoc-write'));
+  assert.ok(ids('sudo bash <<EOF\necho 1\nEOF').includes('heredoc-write'));
+  assert.ok(ids('sudo -u root python3 <<EOF\nprint(1)\nEOF').includes('heredoc-write'));
 });
 
 test('checks are server-wide, on by default except the drive search and git add, and switchable', async (t) => {

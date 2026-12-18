@@ -45,16 +45,21 @@ function ratesFor(model) {
 // than guessing - callers show $0 and flag it, same as the reference tool.
 const USD_TICKS = 10_000_000_000; // Grok stamps cost in ticks: 1 USD = 10^10
 
+function finiteNumber(value) {
+  const n = Number(value);
+  return Number.isFinite(n) ? n : 0;
+}
+
 export function costForUsage(model, usage) {
   if (!usage) return null;
 
   const cc = usage.cache_creation || {};
-  let write5m = cc.ephemeral_5m_input_tokens || 0;
-  const write1h = cc.ephemeral_1h_input_tokens || 0;
-  if (!usage.cache_creation && usage.cache_creation_input_tokens) write5m = usage.cache_creation_input_tokens;
-  const input = usage.input_tokens || 0;
-  const output = usage.output_tokens || 0;
-  const read = usage.cache_read_input_tokens || 0;
+  let write5m = finiteNumber(cc.ephemeral_5m_input_tokens);
+  const write1h = finiteNumber(cc.ephemeral_1h_input_tokens);
+  if (!usage.cache_creation && usage.cache_creation_input_tokens) write5m = finiteNumber(usage.cache_creation_input_tokens);
+  const input = finiteNumber(usage.input_tokens);
+  const output = finiteNumber(usage.output_tokens);
+  const read = finiteNumber(usage.cache_read_input_tokens);
   const writeTokens = write5m + write1h;
 
   const stamped = stampedCostUsd(usage);
@@ -76,8 +81,14 @@ export function costForUsage(model, usage) {
   const promptTokens = input + writeTokens + read;
   const r = lc && promptTokens > lc.threshold ? lc : rates;
 
-  const cost = (input * r.input + output * r.output +
-    write5m * r.cache_write_5m + write1h * r.cache_write_1h + read * r.cache_read) / 1e6;
+  const rawCost = (
+    input * finiteNumber(r.input) +
+    output * finiteNumber(r.output) +
+    write5m * finiteNumber(r.cache_write_5m) +
+    write1h * finiteNumber(r.cache_write_1h) +
+    read * finiteNumber(r.cache_read)
+  ) / 1e6;
+  const cost = Number.isFinite(rawCost) ? rawCost : 0;
 
   return { cost, inputTokens: input, outputTokens: output, writeTokens, readTokens: read };
 }
@@ -104,12 +115,12 @@ const USAGE_TOKEN_FIELDS = [
 function usageDelta(current, previous) {
   return Object.fromEntries(USAGE_TOKEN_FIELDS.map((field) => [
     field,
-    Math.max(0, (Number(current?.[field]) || 0) - (Number(previous?.[field]) || 0)),
+    Math.max(0, finiteNumber(current?.[field]) - finiteNumber(previous?.[field])),
   ]));
 }
 
 function hasUsageTokens(usage) {
-  return USAGE_TOKEN_FIELDS.some((field) => (Number(usage?.[field]) || 0) > 0);
+  return USAGE_TOKEN_FIELDS.some((field) => finiteNumber(usage?.[field]) > 0);
 }
 
 // Most callers have a plain shared assistant message. The live transcript

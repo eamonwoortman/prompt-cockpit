@@ -11,6 +11,8 @@ import {
   isCodexAvailable,
   resolveCodexBin,
   resolveCodexBinAsync,
+  resolveCodexSpawn,
+  resolveCodexSpawnAsync,
   unwrapCodexShim,
   unwrapCodexShimAsync,
   _resetCodexAppServerManager,
@@ -131,6 +133,54 @@ test('availability probing is asynchronous and missing Codex is non-fatal', asyn
   assert.equal(await available, false);
   assert.equal(spawnOptions.shell, false);
   assert.equal(spawnOptions.windowsHide, true);
+});
+
+test('Windows .cmd/.bat fallback enables shell:true when shim unwrapping returns null', async () => {
+  const cmdShim = String.raw`C:\tools\custom.cmd`;
+  const batShim = String.raw`C:\tools\custom.bat`;
+  const exePath = String.raw`C:\tools\codex.exe`;
+
+  assert.deepEqual(resolveCodexSpawn(() => cmdShim, {
+    platform: 'win32',
+    unwrapShim: () => null,
+  }), { command: cmdShim, prefixArgs: [], shell: true });
+
+  assert.deepEqual(await resolveCodexSpawnAsync(async () => batShim, {
+    platform: 'win32',
+    unwrapShim: async () => null,
+  }), { command: batShim, prefixArgs: [], shell: true });
+
+  assert.deepEqual(resolveCodexSpawn(() => cmdShim, {
+    platform: 'win32',
+    unwrapShim: () => ({ command: String.raw`C:\node\node.exe`, prefixArgs: [String.raw`C:\tools\codex.js`] }),
+  }), { command: String.raw`C:\node\node.exe`, prefixArgs: [String.raw`C:\tools\codex.js`], shell: false });
+
+  assert.deepEqual(resolveCodexSpawn(() => exePath, {
+    platform: 'win32',
+    unwrapShim: () => null,
+  }), { command: exePath, prefixArgs: [], shell: false });
+
+  assert.deepEqual(resolveCodexSpawn(() => cmdShim, {
+    platform: 'linux',
+    unwrapShim: () => null,
+  }), { command: cmdShim, prefixArgs: [], shell: false });
+
+  const proc = new EventEmitter();
+  proc.kill = () => {};
+  let spawnOptions;
+  const available = await isCodexAvailable({
+    resolveSpawn: () => resolveCodexSpawnAsync(async () => cmdShim, {
+      platform: 'win32',
+      unwrapShim: async () => null,
+    }),
+    spawnImpl: (_command, _args, options) => {
+      spawnOptions = options;
+      queueMicrotask(() => proc.emit('exit', 0));
+      return proc;
+    },
+  });
+  assert.equal(available, true);
+  assert.equal(spawnOptions.shell, true);
 });
 
 test('JSON-RPC client correlates responses, notifications, and server requests', async () => {
@@ -297,4 +347,127 @@ test('retainThread/releaseThread ref-count a thread instead of an unconditional 
   // a session that never successfully started shouldn't be able to send a
   // still-referenced thread's count negative.
   assert.equal(manager.releaseThread('thread-1'), true);
+});
+
+test('JSON-RPC client request() cleans up pending entry and timer on synchronous writeLine throw', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const client = createCodexRpcClient({
+    writeLine: () => { throw new Error('broken pipe'); },
+    subscribeLine: () => {},
+  });
+
+  const pendingPromise = client.request('thread/list', {});
+  await assert.rejects(pendingPromise, /broken pipe/);
+
+  // Advance past the 20-minute default timeout; if the timer were leaked,
+  // it would fire and attempt to reject again.
+  t.mock.timers.tick(20 * 60 * 1000 + 1000);
+  // rejectAll should also have nothing stale left in pending.
+  client.rejectAll(new Error('should not leak'));
+});
+
+test('JSON-RPC client isolates throwing notification subscribers', (t) => {
+  const logged = [];
+  t.mock.method(console, 'error', (...args) => logged.push(args));
+  let receive;
+  const client = createCodexRpcClient({
+    writeLine: () => {},
+    subscribeLine: (handler) => { receive = handler; },
+  });
+
+  const received = [];
+  client.onNotification(() => { throw new Error('listener boom'); });
+  client.onNotification((method, params) => received.push([method, params]));
+
+  assert.doesNotThrow(() => {
+    receive(JSON.stringify({ method: 'turn/started', params: { turnId: 't1' } }));
+  });
+  assert.deepEqual(received, [['turn/started', { turnId: 't1' }]]);
+  assert.equal(logged.length, 1);
+});
+
+test('manager isolates throwing subscribe and onClose listeners so sibling sessions are notified', async (t) => {
+  const logged = [];
+  t.mock.method(console, 'error', (...args) => logged.push(args));
+  const proc = new EventEmitter();
+  proc.kill = () => {};
+  const rpcNotificationHandlers = new Set();
+  const client = {
+    request(method) {
+      if (method === 'initialize') return Promise.resolve({});
+      return new Promise(() => {});
+    },
+    notify: () => {},
+    onNotification(handler) {
+      rpcNotificationHandlers.add(handler);
+      return () => rpcNotificationHandlers.delete(handler);
+    },
+    onServerRequest: () => () => {},
+    rejectAll: () => {},
+  };
+  const manager = createCodexAppServerManager({
+    connectImpl: () => ({ proc, client, getStderr: () => '' }),
+  });
+  await manager.ready();
+
+  const siblingNotifications = [];
+  manager.subscribe(() => { throw new Error('session notify boom'); });
+  manager.subscribe((method, params) => siblingNotifications.push([method, params]));
+
+  const siblingCloses = [];
+  manager.onClose(() => { throw new Error('session close boom'); });
+  manager.onClose((err) => siblingCloses.push(err));
+
+  assert.doesNotThrow(() => {
+    for (const h of rpcNotificationHandlers) h('item/completed', { id: 'i1' });
+  });
+  assert.deepEqual(siblingNotifications, [['item/completed', { id: 'i1' }]]);
+
+  assert.doesNotThrow(() => {
+    proc.emit('exit', 1);
+  });
+  assert.equal(siblingCloses.length, 1);
+  assert.match(siblingCloses[0].message, /codex app-server exited 1/);
+  assert.equal(logged.length, 2);
+});
+
+test('JSON-RPC client unrefs its request timeout timer', async (t) => {
+  const timers = [];
+  const origSetTimeout = globalThis.setTimeout;
+  t.mock.method(globalThis, 'setTimeout', (...args) => {
+    const timer = origSetTimeout(...args);
+    timers.push(timer);
+    return timer;
+  });
+
+  let receive;
+  const client = createCodexRpcClient({
+    writeLine: () => {},
+    subscribeLine: (handler) => { receive = handler; },
+  });
+
+  const pending = client.request('thread/list', {});
+  assert.equal(timers.length, 1);
+  assert.equal(timers[0].hasRef(), false, 'long RPC timer must be unrefed');
+  receive(JSON.stringify({ id: 1, result: { data: [] } }));
+  await pending;
+});
+
+test('manager uses a 30s initialize timeout instead of the 20-minute RPC timeout', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const proc = new EventEmitter();
+  let killCalls = 0;
+  proc.kill = () => { killCalls += 1; };
+  const client = createCodexRpcClient({
+    writeLine: () => {},
+    subscribeLine: () => {},
+  });
+  const manager = createCodexAppServerManager({
+    connectImpl: () => ({ proc, client, getStderr: () => '' }),
+  });
+
+  t.mock.timers.tick(30_000);
+  await assert.rejects(manager.ready(), /initialize timed out after 30000ms/);
+  assert.equal(manager.isClosed(), true);
+  assert.equal(killCalls, 1);
 });

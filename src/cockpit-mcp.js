@@ -8,14 +8,29 @@ import { cockpitToolDefs, COCKPIT_TOOLS_SERVER } from './cockpit-tools.js';
 
 const FALLBACK_PROTOCOL_VERSION = '2025-03-26';
 
-const rpcError = (id, code, message) => ({ jsonrpc: '2.0', id, error: { code, message } });
+export function safeRpcId(id) {
+  return (typeof id === 'string' || (typeof id === 'number' && Number.isFinite(id))) ? id : null;
+}
+
+export const rpcError = (id, code, message) => ({ jsonrpc: '2.0', id: safeRpcId(id), error: { code, message } });
 const rpcResult = (id, result) => ({ jsonrpc: '2.0', id, result });
+
+function isValidRpcId(id) {
+  return id === undefined || id === null || typeof id === 'string' || (typeof id === 'number' && Number.isFinite(id));
+}
 
 // `signal` aborts when the HTTP caller goes away mid-call, so a long-blocking
 // tool (ask_session) can release what it was holding.
 export async function handleMcpMessage(peers, message, { signal } = {}) {
-  if (!message || typeof message !== 'object' || message.jsonrpc !== '2.0' || typeof message.method !== 'string') {
-    return rpcError(message?.id ?? null, -32600, 'invalid request');
+  if (
+    !message ||
+    typeof message !== 'object' ||
+    Array.isArray(message) ||
+    message.jsonrpc !== '2.0' ||
+    typeof message.method !== 'string' ||
+    !isValidRpcId(message.id)
+  ) {
+    return rpcError(message?.id, -32600, 'invalid request');
   }
   const { id, method, params } = message;
   if (id === undefined) return null; // notification (e.g. notifications/initialized) - nothing to answer

@@ -35,9 +35,10 @@ import { registerSuperagentRoutes } from './routes/superagent.js';
 import { createSuperagentHost } from './superagent-host.js';
 import { wireSuperagent } from './superagent-wiring.js';
 import { attachSocket } from './ws-input.js';
-import { BodyTooLargeError, MAX_BODY_BYTES } from './http-utils.js';
+import { BodyTooLargeError, InvalidJsonError, MAX_BODY_BYTES, respondJson } from './http-utils.js';
 import { listClaudeModels } from './claude-models.js';
 import { updateReport } from './update-check.js';
+import { closeCodexAppServerManager } from './codex-app-server.js';
 
 const HOST = '127.0.0.1';
 const PORT = Number(process.env.PORT) || 4317;
@@ -49,6 +50,9 @@ const ALLOWED_HOSTS = new Set([`127.0.0.1:${PORT}`, `localhost:${PORT}`]);
 // shutdown.onBeforeClose, and so a test can drive teardown directly.
 const tracker = getChildTracker();
 const shutdown = createShutdown({ registry, tracker });
+// The shared Codex app-server is told to close once every session has, ahead
+// of the grace and force-kill pass that would otherwise be its only stop.
+shutdown.onAfterClose(() => closeCodexAppServerManager());
 
 const autopilotStore = createAutopilotStore();
 const autopilotLog = createAutopilotLog();
@@ -96,6 +100,11 @@ const server = createServer((req, res) => {
     if (err instanceof BodyTooLargeError) {
       if (!res.headersSent) res.writeHead(413, { 'content-type': 'text/plain' });
       return res.end('request body too large');
+    }
+    // A route that does not catch its own malformed body still answers 400.
+    if (err instanceof InvalidJsonError) {
+      if (!res.headersSent) return respondJson(res, 400, { error: err.message });
+      return res.end();
     }
     console.error('request error:', err);
     if (!res.headersSent) res.writeHead(500, { 'content-type': 'text/plain' });
@@ -181,7 +190,14 @@ server.on('upgrade', (req, socket, head) => {
     return;
   }
 
-  const url = new URL(req.url, `http://${req.headers.host}`);
+  let url;
+  try {
+    url = new URL(req.url, `http://${req.headers.host}`);
+  } catch {
+    socket.write('HTTP/1.1 400 Bad Request\r\n\r\n');
+    socket.destroy();
+    return;
+  }
   if (url.pathname !== '/ws') {
     socket.write('HTTP/1.1 404 Not Found\r\n\r\n');
     socket.destroy();

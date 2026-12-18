@@ -32,27 +32,30 @@ export function initDropTarget({ textarea, getSessionId, getSessionToken }) {
 
   async function handleFiles(files, { tryResolve }) {
     const id = getSessionId();
+    const token = getSessionToken();
     if (!id) return;
     for (const file of files) {
+      if (getSessionId() !== id) return;
       // eslint-disable-next-line no-await-in-loop -- sequential so each
       // insertion's caret position is known before the next one starts.
-      await insertOne(id, file, tryResolve);
+      await insertOne(id, token, file, tryResolve);
     }
-    textarea.focus();
+    if (getSessionId() === id) textarea.focus();
   }
 
-  async function insertOne(sessionId, file, tryResolve) {
+  async function insertOne(sessionId, sessionToken, file, tryResolve) {
     const name = file.name || 'image.png';
     const pos = textarea.selectionStart;
     const before = textarea.value.slice(0, pos);
     const after = textarea.value.slice(pos);
     // Bare name first - immediate feedback, no round trip yet.
     textarea.value = `${before}${name} ${after}`;
-    let caret = pos + name.length + 1;
-    textarea.setSelectionRange(caret, caret);
+    const initialCaret = pos + name.length + 1;
+    textarea.setSelectionRange(initialCaret, initialCaret);
 
-    const resolved = (tryResolve && (await resolve(sessionId, file, name))) || (await upload(sessionId, file, name));
-    if (!resolved) return; // neither resolved nor uploaded - stays a bare name, honestly
+    const resolved = (tryResolve && (await resolve(sessionId, sessionToken, file, name)))
+      || (getSessionId() === sessionId && (await upload(sessionId, sessionToken, file, name)));
+    if (!resolved || getSessionId() !== sessionId) return; // neither resolved nor uploaded, or session switched
 
     // Replace exactly the span this drop inserted (`name` plus its
     // trailing space), not a blind string search - the textarea may have
@@ -62,10 +65,13 @@ export function initDropTarget({ textarea, getSessionId, getSessionToken }) {
     const spanStart = pos;
     const spanEnd = pos + name.length + 1;
     if (current.slice(spanStart, spanEnd) !== `${name} `) return; // edited since - leave it alone
+    const prevStart = textarea.selectionStart;
+    const prevEnd = textarea.selectionEnd ?? prevStart;
     const token = `@${resolved} `;
+    const delta = token.length - (spanEnd - spanStart);
+    const adjust = (p) => (p <= spanStart ? p : p >= spanEnd ? p + delta : spanStart + token.length);
     textarea.value = current.slice(0, spanStart) + token + current.slice(spanEnd);
-    caret = spanStart + token.length;
-    textarea.setSelectionRange(caret, caret);
+    textarea.setSelectionRange(adjust(prevStart), adjust(prevEnd));
   }
 
   // Reuses the exact endpoint `@`-autocomplete calls (file-picker.js) -
@@ -73,22 +79,22 @@ export function initDropTarget({ textarea, getSessionId, getSessionToken }) {
   // basename is unambiguous and the project file is the same size as the
   // dropped one: a same-named but different file (an external image.png vs.
   // the project's own) is uploaded instead of silently swapped.
-  async function resolve(sessionId, file, name) {
+  async function resolve(sessionId, sessionToken, file, name) {
     try {
       const res = await fetch(`/api/sessions/${sessionId}/file-suggestions?q=${encodeURIComponent(name)}`, {
-        headers: { authorization: `Bearer ${getSessionToken()}` },
+        headers: { authorization: `Bearer ${sessionToken}` },
       });
-      if (!res.ok) return null;
+      if (!res.ok || getSessionId() !== sessionId) return null;
       const items = await res.json(); // [{ path, source }, ...] - see sdk-adapter.js's fileSuggestions
       // Cross-platform basename: `path` came from Node's path.relative(),
       // which uses `\` on Windows - splitting on `/` alone (the old code)
       // only worked for files directly in cwd's root there.
       const exact = items.filter((item) => item.path.split(/[\\/]/).pop() === name);
-      if (exact.length !== 1) return null;
+      if (exact.length !== 1 || getSessionId() !== sessionId) return null;
       const sizeRes = await fetch(`/api/sessions/${sessionId}/file-size?path=${encodeURIComponent(exact[0].path)}`, {
-        headers: { authorization: `Bearer ${getSessionToken()}` },
+        headers: { authorization: `Bearer ${sessionToken}` },
       });
-      if (!sizeRes.ok) return null;
+      if (!sizeRes.ok || getSessionId() !== sessionId) return null;
       return (await sizeRes.json()).size === file.size ? exact[0].path : null;
     } catch {
       return null;
@@ -97,11 +103,11 @@ export function initDropTarget({ textarea, getSessionId, getSessionToken }) {
 
   // Saves the file's bytes under cwd and returns the cwd-relative path, or
   // null on any failure (too large, network, server error).
-  async function upload(sessionId, file, name) {
+  async function upload(sessionId, sessionToken, file, name) {
     try {
       const res = await fetch(`/api/sessions/${sessionId}/upload?name=${encodeURIComponent(name)}`, {
         method: 'POST',
-        headers: { authorization: `Bearer ${getSessionToken()}`, 'content-type': 'application/octet-stream' },
+        headers: { authorization: `Bearer ${sessionToken}`, 'content-type': 'application/octet-stream' },
         body: file,
       });
       if (!res.ok) return null;

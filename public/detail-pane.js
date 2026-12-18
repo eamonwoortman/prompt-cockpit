@@ -42,7 +42,7 @@ const AGENT_POLL_MS = 2000;
 // session's own tool_result. Clicking the status line resumes it.
 const AGENT_STALL_POLLS_BEFORE_STOP = 4;
 
-export function initDetailPane({ panel, headerLabel, followLiveBtn, tabButtons, body, resizeHandle, initialWidth, onWidthChange, tasksToggleBtn, getSubscription = () => null, loadDiff = null, onAddDiffToPrompt = null }) {
+export function initDetailPane({ panel, headerLabel, followLiveBtn, tabButtons, body, resizeHandle, initialWidth, onWidthChange, tasksToggleBtn, offsetTarget = null, getSubscription = () => null, loadDiff = null, onAddDiffToPrompt = null }) {
   let enabled = true;
   let currentContainer = null;
   let pinnedId = null; // set by an explicit row click; cleared by followLive() or reset()
@@ -69,6 +69,7 @@ export function initDetailPane({ panel, headerLabel, followLiveBtn, tabButtons, 
   companionHost.className = 'detail-pane-companion';
   companionHost.hidden = true;
   body.after(companionHost);
+  const isToolTab = (tab) => tab !== 'changes' && tab !== 'tasks' && tab !== 'agent' && tab !== 'companion';
 
   // Agent tab state - set by showAgent(), polled independently of the
   // tool-call live-follow machinery above (a subagent's transcript is a
@@ -93,14 +94,18 @@ export function initDetailPane({ panel, headerLabel, followLiveBtn, tabButtons, 
   // otherwise beat that breakpoint's `width: 100%` rule and break the layout.
   const isNarrowLayout = () => window.matchMedia('(max-width: 900px)').matches;
 
-  // Keeps --detail-pane-offset (style.css) equal to the pane's real
-  // on-screen width so #approvalBanner/#compose stop at #stream's right
-  // edge instead of running full width underneath the docked pane. 0
-  // whenever the pane isn't taking up horizontal space: disabled, or the
-  // narrow-viewport breakpoint stacked it below #stream instead.
+  // Keeps --detail-pane-offset (style-approval.css) equal to the pane's
+  // real on-screen width when an offsetTarget is provided (the live
+  // pane passes document.documentElement) so #approvalBanner stops at
+  // #stream's right edge instead of running full width underneath the
+  // docked pane. 0 whenever the pane isn't taking up horizontal space:
+  // disabled, or the narrow-viewport breakpoint stacked it below #stream
+  // instead. Secondary panes like #historyDetailPane omit offsetTarget
+  // so they cannot overwrite the live pane's offset.
   function syncOffset() {
+    if (!offsetTarget) return;
     const offset = enabled && !isNarrowLayout() ? panel.getBoundingClientRect().width : 0;
-    document.documentElement.style.setProperty('--detail-pane-offset', `${offset}px`);
+    offsetTarget.style.setProperty('--detail-pane-offset', `${offset}px`);
   }
 
   // Sets the persisted width (if any) synchronously, before the first
@@ -110,32 +115,48 @@ export function initDetailPane({ panel, headerLabel, followLiveBtn, tabButtons, 
   // it sees the real initial width, not the pre-resize CSS default.
   initResizablePanel({ panel, handle: resizeHandle, minWidthPx: MIN_WIDTH_PX, initialWidth, onWidthChange, isNarrowLayout });
 
-  syncOffset();
-  window.addEventListener('resize', syncOffset);
-  // The explicit syncOffset() calls above only cover timing gaps caught in
-  // the wild - anything slipping through them would leave the offset stale.
-  // A ResizeObserver needs no call site: it fires on any real size change.
-  // Kept alongside the explicit calls, since those also encode the
-  // isNarrowLayout() 0-when-stacked case a bare resize can't.
-  if (typeof ResizeObserver !== 'undefined') {
-    new ResizeObserver(syncOffset).observe(panel);
+  let resizeObserver = null;
+  if (offsetTarget) {
+    syncOffset();
+    window.addEventListener('resize', syncOffset);
+    // The explicit syncOffset() calls above only cover timing gaps caught in
+    // the wild - anything slipping through them would leave the offset stale.
+    // A ResizeObserver needs no call site: it fires on any real size change.
+    // Kept alongside the explicit calls, since those also encode the
+    // isNarrowLayout() 0-when-stacked case a bare resize can't.
+    if (typeof ResizeObserver !== 'undefined') {
+      resizeObserver = new ResizeObserver(syncOffset);
+      resizeObserver.observe(panel);
+    }
   }
 
   // Explicit click on a row - always pins, whether the row clicked is the
   // live one or a historical one. Re-clicking the already-pinned row is a
   // harmless no-op (same record, re-renders identically).
+  function makeKeyboardClickable(el, onClick) {
+    el.tabIndex = 0;
+    el.setAttribute('role', 'button');
+    el.addEventListener('click', onClick);
+    el.addEventListener('keydown', (event) => {
+      if (event.key !== 'Enter' && event.key !== ' ') return;
+      event.preventDefault();
+      el.click();
+    });
+  }
+
   function selectToolCall(container, id) {
     const record = getToolCallRecord(container, id);
     if (!record) return;
+    stopAgentPoll();
     textView = null; // clicking a tool row always exits text mode, if it was showing
     pinnedId = id;
     currentContainer = container;
     currentRecord = record;
     highlightRow(record);
     // An explicit click on a tool-call row is a direct request to see it -
-    // bring the pane back from Tasks/Agent if that's what it was showing,
-    // same reasoning as clearing textView above.
-    if (activeTab === 'tasks' || activeTab === 'agent' || activeTab === 'changes') { setActiveTab('summary'); return; }
+    // bring the pane back from Tasks/Agent/Changes if that's what it was
+    // showing, same reasoning as clearing textView above.
+    if (!isToolTab(activeTab)) { setActiveTab('summary'); return; }
     render();
   }
 
@@ -150,8 +171,24 @@ export function initDetailPane({ panel, headerLabel, followLiveBtn, tabButtons, 
     currentRecord = null;
     textView = { id, label, text };
     updateLiveIndicator();
-    if (activeTab === 'tasks' || activeTab === 'agent' || activeTab === 'changes') { setActiveTab('summary'); return; }
+    if (!isToolTab(activeTab)) { setActiveTab('summary'); return; }
     render();
+  }
+
+  function isBodyFocused() {
+    const active = document.activeElement;
+    return Boolean(active && typeof body.contains === 'function' && body.contains(active));
+  }
+
+  function shouldAutoRefreshSessionChanges() {
+    return changesSource === 'session' && changesFile == null && !isBodyFocused();
+  }
+
+  function renderChangesInPlace() {
+    if (!enabled || textView || activeTab !== 'changes') return;
+    const prevScrollTop = body.scrollTop;
+    renderChangesTab();
+    if (prevScrollTop != null) body.scrollTop = prevScrollTop;
   }
 
   // Called by stream-view.js the moment a new tool_use row is created.
@@ -160,26 +197,40 @@ export function initDetailPane({ panel, headerLabel, followLiveBtn, tabButtons, 
   // the point of pinning.
   function onToolCallStarted(container, record) {
     currentContainer = container;
+    const hasFileChange = summarizeFileChange(record.name, record.input).length > 0;
     // Revealed on the first file edit and never re-hidden, like Tasks; it
-    // does not take focus, only re-renders if it is already showing.
-    if (changesTabButton && summarizeFileChange(record.name, record.input).length) {
+    // does not take focus, and only updates the session-files summary table
+    // when the user is not interacting with a file diff or focused inside body.
+    if (changesTabButton && hasFileChange) {
       changesTabButton.hidden = false;
-      if (activeTab === 'changes') render();
     }
     if (pinnedId != null) {
       updateLiveIndicator();
-      return;
+    } else {
+      currentRecord = record;
+      highlightRow(record);
+      if (isToolTab(activeTab)) render();
     }
-    currentRecord = record;
-    highlightRow(record);
-    render();
+    if (activeTab === 'changes' && hasFileChange && shouldAutoRefreshSessionChanges()) {
+      renderChangesInPlace();
+    }
   }
 
   // Called by stream-view.js when a tool_result lands - refreshes the pane
   // only if it's currently showing that exact record (so duration/result
-  // text update live without stealing focus from a pinned different row).
+  // text update live without stealing focus from a pinned different row), or
+  // if a file-editing call failed while viewing the idle session Changes table.
   function onToolResultArrived(container, id) {
-    if (activeTab === 'changes' || (currentRecord && currentRecord.id === id)) render();
+    if (currentRecord && currentRecord.id === id && isToolTab(activeTab)) {
+      render();
+      return;
+    }
+    if (activeTab === 'changes' && container === currentContainer && shouldAutoRefreshSessionChanges()) {
+      const record = getToolCallRecord(container, id);
+      if (record && record.status === 'error' && summarizeFileChange(record.name, record.input).length > 0) {
+        renderChangesInPlace();
+      }
+    }
   }
 
   // Streamed output for a running command: refresh only when the Result tab
@@ -189,12 +240,19 @@ export function initDetailPane({ panel, headerLabel, followLiveBtn, tabButtons, 
   }
 
   function followLive() {
+    stopAgentPoll();
     pinnedId = null;
     textView = null;
     const record = currentContainer ? getMostRecentToolCallRecord(currentContainer) : null;
     if (record) {
       currentRecord = record;
       highlightRow(record);
+    } else {
+      updateLiveIndicator();
+    }
+    if (!isToolTab(activeTab)) {
+      setActiveTab('summary');
+      return;
     }
     render();
   }
@@ -434,6 +492,11 @@ export function initDetailPane({ panel, headerLabel, followLiveBtn, tabButtons, 
   function fetchGitDiff() {
     const mode = changesSource;
     const gen = ++gitDiffGen;
+    if (!loadDiff) {
+      gitDiff = { mode, files: [], error: 'Workspace diff is unavailable.' };
+      if (activeTab === 'changes') render();
+      return;
+    }
     gitDiff = null;
     loadDiff(mode).then((data) => {
       if (gen !== gitDiffGen) return;
@@ -542,10 +605,10 @@ export function initDetailPane({ panel, headerLabel, followLiveBtn, tabButtons, 
         if (showEdits) cell(tr, String(s.edits));
         cell(tr, s.counted ? `+${s.added}` : '', 'changes-add');
         cell(tr, s.counted ? `-${s.removed}` : '', 'changes-del');
-        tr.addEventListener('click', () => {
+        makeKeyboardClickable(tr, () => {
           if (collapsedChangeDirs.has(dir.key)) collapsedChangeDirs.delete(dir.key);
           else collapsedChangeDirs.add(dir.key);
-          render();
+          renderChangesInPlace();
         });
         if (open) emit(dir, depth + 1);
       }
@@ -557,7 +620,7 @@ export function initDetailPane({ panel, headerLabel, followLiveBtn, tabButtons, 
         if (showEdits) cell(tr, String(row.edits));
         cell(tr, row.counted ? `+${row.added}` : '-', 'changes-add');
         cell(tr, row.counted ? `-${row.removed}` : '-', 'changes-del');
-        tr.addEventListener('click', row.onClick);
+        makeKeyboardClickable(tr, row.onClick);
       }
     };
     emit(root, 0);
@@ -805,7 +868,7 @@ export function initDetailPane({ panel, headerLabel, followLiveBtn, tabButtons, 
     statusEl.className = 'agent-status';
     statusEl.textContent = 'connecting…';
     statusEl.title = 'Click to resume auto-refresh once stopped';
-    statusEl.addEventListener('click', () => {
+    makeKeyboardClickable(statusEl, () => {
       if (!agent || agent.pollId !== pollId || !agent.stopped) return;
       agent.stopped = false;
       agent.stallCount = 0;
@@ -821,7 +884,7 @@ export function initDetailPane({ panel, headerLabel, followLiveBtn, tabButtons, 
     agent = {
       claudeSessionId, toolUseId, label: label || '', subscription: getSubscription(),
       renderedCount: 0, lastMtimeMs: null, stallCount: 0, stopped: false,
-      timer: null, pollId, statusEl, streamEl, container,
+      timer: null, abortController: null, pollId, statusEl, streamEl, container,
     };
     if (agentTabButton) agentTabButton.hidden = false;
     setActiveTab('agent');
@@ -829,28 +892,35 @@ export function initDetailPane({ panel, headerLabel, followLiveBtn, tabButtons, 
   }
 
   async function agentPoll(pollId) {
-    if (!agent || agent.pollId !== pollId) return; // superseded by a newer showAgent() call
+    if (!agent || agent.pollId !== pollId || agent.stopped) return; // superseded by a newer showAgent() call or stopped
     if (!agent.claudeSessionId || !agent.toolUseId) {
       agent.statusEl.textContent = 'missing session/tool id';
       return;
     }
+    if (agent.abortController) agent.abortController.abort();
+    const controller = new AbortController();
+    agent.abortController = controller;
     let data;
     try {
       const params = new URLSearchParams();
       if (agent.subscription) params.set('subscription', agent.subscription);
-      const res = await fetch(`/api/history/${encodeURIComponent(agent.claudeSessionId)}/agent/${encodeURIComponent(agent.toolUseId)}?${params}`);
+      const res = await fetch(`/api/history/${encodeURIComponent(agent.claudeSessionId)}/agent/${encodeURIComponent(agent.toolUseId)}?${params}`, {
+        signal: controller.signal,
+      });
       if (!res.ok) {
         const errBody = await res.json().catch(() => ({}));
         throw new Error(errBody.error || res.statusText);
       }
       data = await res.json();
     } catch (err) {
-      if (!agent || agent.pollId !== pollId) return; // showAgent() moved on while this fetch was in flight
+      if (!agent || agent.pollId !== pollId || agent.stopped || controller.signal.aborted) return; // showAgent() moved on or stopped while this fetch was in flight
       agent.statusEl.textContent = `error: ${err.message || err}`;
       scheduleAgentPoll(pollId);
       return;
+    } finally {
+      if (agent && agent.abortController === controller) agent.abortController = null;
     }
-    if (!agent || agent.pollId !== pollId) return;
+    if (!agent || agent.pollId !== pollId || agent.stopped || controller.signal.aborted) return;
 
     if (data.meta) {
       const desc = data.meta.description || data.meta.agentType || 'Agent';
@@ -892,8 +962,17 @@ export function initDetailPane({ panel, headerLabel, followLiveBtn, tabButtons, 
   }
 
   function stopAgentPoll() {
-    if (agent && agent.timer != null) clearTimeout(agent.timer);
-    if (agent) agent.timer = null;
+    if (!agent) return;
+    if (agent.timer != null) clearTimeout(agent.timer);
+    agent.timer = null;
+    if (agent.abortController) {
+      agent.abortController.abort();
+      agent.abortController = null;
+    }
+    if (!agent.stopped) {
+      agent.stopped = true;
+      agent.statusEl.textContent = `${agent.renderedCount} message${agent.renderedCount === 1 ? '' : 's'} · paused - click to resume`;
+    }
   }
 
   // Local helper, distinct from stream-view.js's exported isScrolledToBottom
@@ -930,6 +1009,7 @@ export function initDetailPane({ panel, headerLabel, followLiveBtn, tabButtons, 
     enabled = next;
     panel.classList.toggle('enabled', enabled);
     if (enabled) render();
+    else stopAgentPoll();
     syncOffset();
   }
 
@@ -966,6 +1046,15 @@ export function initDetailPane({ panel, headerLabel, followLiveBtn, tabButtons, 
     renderEmpty();
   }
 
+  function destroy() {
+    stopAgentPoll();
+    if (offsetTarget) {
+      window.removeEventListener?.('resize', syncOffset);
+      resizeObserver?.disconnect();
+      resizeObserver = null;
+    }
+  }
+
   renderEmpty();
 
   return {
@@ -981,13 +1070,14 @@ export function initDetailPane({ panel, headerLabel, followLiveBtn, tabButtons, 
     setTasks,
     showTasks,
     showWorkspaceDiff() {
-      changesTabButton.hidden = false;
-      changesSource = 'unstaged';
+      if (changesTabButton) changesTabButton.hidden = false;
+      changesSource = loadDiff ? 'unstaged' : 'session';
       changesFile = null;
       setActiveTab('changes');
     },
     showAgent,
     setCompanion,
+    destroy,
     isEnabled: () => enabled,
     // Exposed for app.js: setEnabled()'s own syncOffset() fires before
     // #streamWrap is flipped back to display:flex, so it measures a

@@ -147,3 +147,73 @@ test('updateReport leaves out a CLI that is not installed', async () => {
   };
   assert.deepEqual(await updateReport({ probes }), ['SDK: up to date (1.0.0)']);
 });
+
+test('concurrent check() calls share the initial store.load() and honor persisted snooze', async () => {
+  let loadCalls = 0;
+  let releaseLoad;
+  const clock = { t: 1_000_000 };
+  const store = {
+    load: () => {
+      loadCalls += 1;
+      return new Promise((resolve) => {
+        releaseLoad = () => resolve({ codex: clock.t + 60_000 });
+      });
+    },
+    save: async () => {},
+  };
+  const { checker, calls } = makeChecker(() => OUTDATED, store);
+  const first = checker.check('codex');
+  const second = checker.check('codex');
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(loadCalls, 1);
+  releaseLoad();
+  const [r1, r2] = await Promise.all([first, second]);
+  assert.equal(r1, null);
+  assert.equal(r2, null);
+  assert.equal(calls(), 0, 'persisted snooze must block both concurrent checks without probing');
+});
+
+test('built-in grok and claude probes reject null, array, and primitive JSON cleanly', async () => {
+  for (const grokPayload of ['null', '[]', '42', '"ok"']) {
+    const report = await updateReport({
+      deps: {
+        readFileImpl: async () => 'null',
+        fetchImpl: async () => ({ ok: true, json: async () => null }),
+        resolveSpawn: async () => { throw Object.assign(new Error('missing'), { code: 'ENOENT' }); },
+        runGrok: async () => grokPayload,
+        runAntigravity: async () => { throw Object.assign(new Error('missing'), { code: 'ENOENT' }); },
+      },
+    });
+    assert.ok(report.some((line) => line.startsWith('claude: could not check (')));
+    assert.ok(report.some((line) => line.startsWith('grok: could not check (grok update --check returned non-object JSON)')));
+    assert.ok(!report.some((line) => /undefined/.test(line)));
+  }
+
+  let grokCalls = 0;
+  const checker = createUpdateChecker({
+    store: memoryStore(),
+    deps: {
+      runGrok: async () => {
+        grokCalls += 1;
+        return grokCalls === 1
+          ? 'null'
+          : JSON.stringify({ currentVersion: '1.0.0', latestVersion: '1.1.0', updateAvailable: true });
+      },
+    },
+  });
+  assert.equal(await checker.check('grok'), null, 'non-object grok JSON is treated as failed probe');
+  const retry = await checker.check('grok');
+  assert.equal(retry?.latest, '1.1.0', 'failed non-object probe was not cached');
+  assert.equal(grokCalls, 2);
+
+  const reportFromNullRegistry = await updateReport({
+    deps: {
+      readFileImpl: async () => JSON.stringify({ version: '1.0.0' }),
+      fetchImpl: async () => ({ ok: true, json: async () => null }),
+      resolveSpawn: async () => { throw Object.assign(new Error('missing'), { code: 'ENOENT' }); },
+      runGrok: async () => { throw Object.assign(new Error('missing'), { code: 'ENOENT' }); },
+      runAntigravity: async () => { throw Object.assign(new Error('missing'), { code: 'ENOENT' }); },
+    },
+  });
+  assert.deepEqual(reportFromNullRegistry, ['claude: could not check (npm registry returned no version for @anthropic-ai/claude-agent-sdk)']);
+});

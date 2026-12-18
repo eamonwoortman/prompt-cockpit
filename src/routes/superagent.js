@@ -7,7 +7,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { respondJson, readJsonBody } from '../http-utils.js';
+import { respondJson, readJsonBody, InvalidJsonError } from '../http-utils.js';
 import { isValidCwd } from '../session-launcher.js';
 import { readSessionDefaults } from '../session-defaults.js';
 import { CLAUDE_EFFORTS } from '../provider-registry.js';
@@ -247,7 +247,7 @@ function retrospectiveRoute({ host, registry, readArtifactImpl, options }) {
   }
 
   return async (req, res, url, { id }) => {
-    const selector = parseSelector(await readJsonBody(req));
+    const selector = parseSelector(await readBody(req));
     if (!selector) return respondJson(res, 400, { error: 'the body must be { attemptId }, { phase } or { phase, task }', code: 'ERR_INVALID_REQUEST' });
     let prepared;
     let made;
@@ -274,6 +274,18 @@ function retrospectiveRoute({ host, registry, readArtifactImpl, options }) {
     }
     return respondJson(res, 200, { id: row.id, token: row.token, name: row.name });
   };
+}
+
+
+// A body that is not a JSON object reads as {}, which each route then refuses
+// with its own 400 and code, as before readJsonBody started rejecting it.
+async function readBody(req, maxBytes) {
+  try {
+    return await readJsonBody(req, maxBytes);
+  } catch (err) {
+    if (err instanceof InvalidJsonError) return {};
+    throw err;
+  }
 }
 
 export function registerSuperagentRoutes(router, { host, registry, readArtifactImpl = readArtifact, retrospective = {}, createBodyMaxBytes = CREATE_BODY_MAX_BYTES }) {
@@ -365,7 +377,7 @@ export function registerSuperagentRoutes(router, { host, registry, readArtifactI
   };
   for (const [action, { keys, run }] of Object.entries(templateActions)) {
     router.post(`/api/superagent/templates/${action}`, async (req, res) => {
-      const body = await readJsonBody(req);
+      const body = await readBody(req);
       const problem = templateBodyProblem(body, keys);
       if (problem) return respondJson(res, 400, { error: problem, code: 'ERR_INVALID_REQUEST' });
       try {
@@ -377,7 +389,7 @@ export function registerSuperagentRoutes(router, { host, registry, readArtifactI
   }
 
   router.post('/api/superagent/settings', async (req, res) => {
-    const body = await readJsonBody(req);
+    const body = await readBody(req);
     const keys = body && typeof body === 'object' && !Array.isArray(body) ? Object.keys(body) : [];
     const list = keys.length === 1 && keys[0] === 'userFolders' ? body.userFolders : undefined;
     if (list !== null && !(Array.isArray(list) && list.every((v) => typeof v === 'string'))) {
@@ -393,7 +405,7 @@ export function registerSuperagentRoutes(router, { host, registry, readArtifactI
   router.post('/api/superagent/jobs', async (req, res) => {
     let body;
     try {
-      body = await readJsonBody(req, { maxBytes: createBodyMaxBytes });
+      body = await readBody(req, createBodyMaxBytes);
     } catch (err) {
       if (err?.code !== 'ERR_BODY_TOO_LARGE') throw err;
       return respondJson(res, 413, { code: 'ERR_BODY_TOO_LARGE', error: `the request is too large: at most ${ATTACHMENT_MAX_COUNT} attachments of 10 MB each` });
@@ -438,7 +450,7 @@ export function registerSuperagentRoutes(router, { host, registry, readArtifactI
   };
   for (const [name, act] of Object.entries(actions)) {
     router.post(`/api/superagent/jobs/:id/${name}`, async (req, res, url, { id }) => {
-      const body = await readJsonBody(req);
+      const body = await readBody(req);
       if (name === 'answer' && !Number.isInteger(body.needsYouSeq)) {
         return respondJson(res, 400, { error: 'needsYouSeq is required: the needs-you this answer was written for', code: 'ERR_INVALID_ANSWER' });
       }
@@ -494,7 +506,7 @@ export function registerSuperagentRoutes(router, { host, registry, readArtifactI
   // Accepts a result rejected only for test files, as the runner judged it then.
   router.post('/api/superagent/jobs/:id/attempts/:attemptId/accept-result', async (req, res, url, { id, attemptId }) => {
     try {
-      const body = await readJsonBody(req);
+      const body = await readBody(req);
       if (!Number.isInteger(body?.needsYouSeq)) {
         return respondJson(res, 400, { error: 'needsYouSeq is required: the stuck entry this was accepted from', code: 'ERR_INVALID_REQUEST' });
       }
@@ -506,7 +518,7 @@ export function registerSuperagentRoutes(router, { host, registry, readArtifactI
 
   router.post('/api/superagent/jobs/:id/attempts/:attemptId/reply', async (req, res, url, { id, attemptId }) => {
     try {
-      const body = await readJsonBody(req);
+      const body = await readBody(req);
       if (typeof body?.text !== 'string') return respondJson(res, 400, { error: 'text must be text', code: 'ERR_INVALID_REQUEST' });
       if (typeof body.waitId !== 'string') return respondJson(res, 400, { error: 'waitId is required: the wait this reply was written for', code: 'ERR_INVALID_REQUEST' });
       return respondJson(res, 200, await host.admit((supervisor) => supervisor.replyLive(id, attemptId, body)));
@@ -517,7 +529,7 @@ export function registerSuperagentRoutes(router, { host, registry, readArtifactI
 
   router.post('/api/superagent/jobs/:id/attempts/:attemptId/approval-decision', async (req, res, url, { id, attemptId }) => {
     try {
-      const body = await readJsonBody(req);
+      const body = await readBody(req);
       return respondJson(res, 200, await host.admit((supervisor) => supervisor.decideLive(id, attemptId, body)));
     } catch (err) {
       return respondError(res, err);

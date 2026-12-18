@@ -3,6 +3,7 @@
 // list what this directory would load, and `grok mcp|plugin enable/disable`
 // to persist the toggle. There is no live reconnect, and a running ACP
 // session may not pick up a change until the next start.
+import { isSafeGrokArg } from './grok-acp.js';
 import { parseJsonOutput, runGrokCommand } from './grok-cli.js';
 
 export function pluginNameFromKey(pluginKey) {
@@ -116,6 +117,7 @@ export function createGrokExtensions({ cwd, runGrok } = {}) {
     },
     async toggleMcpServer(name, enabled) {
       if (!name) throw new Error('MCP server name required');
+      if (!isSafeGrokArg(name)) throw new Error(`invalid MCP server name: ${name}`);
       await run(['mcp', enabled ? 'enable' : 'disable', name]);
       invalidate();
     },
@@ -139,6 +141,7 @@ export function createGrokExtensions({ cwd, runGrok } = {}) {
     async setPluginEnabled(pluginKey, enabled) {
       const name = pluginNameFromKey(pluginKey);
       if (!name) throw new Error('plugin name required');
+      if (!isSafeGrokArg(name)) throw new Error(`invalid plugin name: ${pluginKey}`);
       await run(['plugin', enabled ? 'enable' : 'disable', name]);
       invalidate();
     },

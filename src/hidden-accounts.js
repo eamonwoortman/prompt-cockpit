@@ -2,10 +2,11 @@
 // a provider id ('grok') or 'provider:account' ('claude:mpg'). This only
 // affects what is listed (launcher, plan usage, stats) - a hidden provider or
 // account keeps working for sessions already running on it.
-import { readFileSync } from 'node:fs';
+import { readFileSync, statSync } from 'node:fs';
 import { readServerSettings, serverSettingsPath, updateServerSettings } from './server-settings.js';
 
 const KEY = 'hiddenAccounts';
+let hiddenCache = null; // { path, mtimeMs, size, hidden }
 
 function clean(value) {
   if (!Array.isArray(value)) return [];
@@ -18,18 +19,36 @@ export async function readHiddenAccounts() {
   return clean(settings?.[KEY]);
 }
 
-// Synchronous for the session registry, which picks chain targets inline.
-export function isHiddenTarget({ provider, subscription }) {
+function readHiddenSync() {
+  const filePath = serverSettingsPath();
+  let st;
+  try {
+    st = statSync(filePath);
+  } catch {
+    hiddenCache = null;
+    return [];
+  }
+  if (hiddenCache && hiddenCache.path === filePath && hiddenCache.mtimeMs === st.mtimeMs && hiddenCache.size === st.size) {
+    return hiddenCache.hidden;
+  }
   let hidden = [];
   try {
-    hidden = clean(JSON.parse(readFileSync(serverSettingsPath(), 'utf8'))?.[KEY]);
+    hidden = clean(JSON.parse(readFileSync(filePath, 'utf8'))?.[KEY]);
   } catch { /* missing or broken file hides nothing */ }
+  hiddenCache = { path: filePath, mtimeMs: st.mtimeMs, size: st.size, hidden };
+  return hidden;
+}
+
+// Synchronous for the session registry, which picks chain targets inline.
+export function isHiddenTarget({ provider, subscription }) {
+  const hidden = readHiddenSync();
   return hidden.includes(provider) || hidden.includes(`${provider}:${subscription || 'default'}`);
 }
 
 export async function setHiddenAccounts(value) {
   const hidden = clean(value);
   await updateServerSettings((settings) => { settings[KEY] = hidden; });
+  hiddenCache = null;
   return hidden;
 }
 

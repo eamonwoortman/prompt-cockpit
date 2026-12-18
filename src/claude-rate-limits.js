@@ -11,7 +11,7 @@ export function claudeAccountUsageKey({ subscription } = {}) {
 
 export async function readClaudeAccountLimits(queryHandle) {
   const usage = await queryHandle.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET({ skipBehaviors: true });
-  return usage.rate_limits_available ? usage.rate_limits : null;
+  return usage?.rate_limits_available ? (usage.rate_limits ?? null) : null;
 }
 
 async function* quotaPrompt() {

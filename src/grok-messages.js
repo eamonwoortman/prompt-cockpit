@@ -52,18 +52,27 @@ function assistantMessage(sessionId, content, { model, usage } = {}) {
   };
 }
 
+function finiteNum(value, fallback = undefined) {
+  if (value == null || value === '' || typeof value === 'boolean') return fallback;
+  const n = Number(value);
+  return Number.isFinite(n) ? n : fallback;
+}
+
 export function usageFromUpdate(update) {
-  const u = update.usage || {};
-  const input = u.input_tokens ?? u.inputTokens;
-  const output = u.output_tokens ?? u.outputTokens;
-  if (input == null && output == null && u.costUsdTicks == null && u.cost_usd == null) return null;
+  const u = update?.usage;
+  if (!u || typeof u !== 'object') return null;
+  const input = finiteNum(u.input_tokens ?? u.inputTokens);
+  const output = finiteNum(u.output_tokens ?? u.outputTokens);
+  const costUsdTicks = finiteNum(u.costUsdTicks ?? u.cost_usd_ticks);
+  const costUsd = finiteNum(u.costUSD ?? u.costUsd ?? u.cost_usd ?? u.total_cost_usd);
+  if (input == null && output == null && costUsdTicks == null && costUsd == null) return null;
   return {
-    input_tokens: input || 0,
-    output_tokens: output || 0,
-    cache_read_input_tokens: u.cache_read_input_tokens || u.cacheReadInputTokens || u.cachedReadTokens || 0,
-    cache_creation_input_tokens: u.cache_creation_input_tokens || u.cacheCreationInputTokens || u.cacheCreationTokens || 0,
-    cost_usd_ticks: u.costUsdTicks ?? u.cost_usd_ticks,
-    cost_usd: u.costUSD ?? u.costUsd ?? u.cost_usd ?? u.total_cost_usd,
+    input_tokens: input ?? 0,
+    output_tokens: output ?? 0,
+    cache_read_input_tokens: finiteNum(u.cache_read_input_tokens ?? u.cacheReadInputTokens ?? u.cachedReadTokens, 0),
+    cache_creation_input_tokens: finiteNum(u.cache_creation_input_tokens ?? u.cacheCreationInputTokens ?? u.cacheCreationTokens, 0),
+    cost_usd_ticks: costUsdTicks,
+    cost_usd: costUsd,
   };
 }
 
@@ -197,7 +206,7 @@ const READ_KINDS = new Set(['read', 'search', 'think', 'fetch']);
 // Grok has no server-side acceptEdits/plan policy. Decide here, fail closed.
 export function grokPermissionAction(mode, toolCall) {
   const kind = toolCall && toolCall.kind;
-  if (mode === 'bypassPermissions' || mode === 'auto') return 'allow';
+  if (mode === 'bypassPermissions' || mode === 'auto' || mode === 'dontAsk') return 'allow';
   if (mode === 'acceptEdits') return kind === 'edit' ? 'allow' : 'ask';
   if (mode === 'plan') return READ_KINDS.has(kind) ? 'allow' : 'deny';
   return 'ask';

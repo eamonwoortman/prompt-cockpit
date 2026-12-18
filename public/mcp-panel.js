@@ -16,7 +16,19 @@ export function initMcpPanel({ listEl, refreshButton, fetchStatus, toggleServer,
     errorPrefix: 'Could not load MCP servers',
   });
 
-  if (refreshButton) refreshButton.addEventListener('click', () => panel.refresh());
+  let activeRefreshes = 0;
+
+  async function refresh() {
+    activeRefreshes++;
+    if (refreshButton) refreshButton.disabled = true;
+    try {
+      await panel.refresh();
+    } finally {
+      if (--activeRefreshes === 0 && refreshButton) refreshButton.disabled = false;
+    }
+  }
+
+  if (refreshButton) refreshButton.addEventListener('click', refresh);
 
   function renderServer(server) {
     const li = document.createElement('li');
@@ -44,7 +56,7 @@ export function initMcpPanel({ listEl, refreshButton, fetchStatus, toggleServer,
       toggle.disabled = true;
       try {
         await toggleServer(server.name, toggle.checked);
-        await panel.refresh();
+        await refresh();
       } catch (err) {
         toggle.checked = !toggle.checked; // revert the optimistic flip
         toggle.disabled = false;
@@ -62,7 +74,7 @@ export function initMcpPanel({ listEl, refreshButton, fetchStatus, toggleServer,
       reconnectBtn.textContent = 'Reconnecting…';
       try {
         await reconnectServer(server.name);
-        await panel.refresh();
+        await refresh();
       } catch (err) {
         reconnectBtn.disabled = false;
         reconnectBtn.textContent = 'Reconnect';
@@ -99,7 +111,7 @@ export function initMcpPanel({ listEl, refreshButton, fetchStatus, toggleServer,
           const authorizationUrl = await authenticateServer(server.name);
           if (!authorizationUrl || !isSafeHref(authorizationUrl)) throw new Error('The provider returned an unsafe or missing authorization URL');
           window.open(authorizationUrl, '_blank', 'noopener,noreferrer');
-          await panel.refresh();
+          await refresh();
         } catch (err) {
           authButton.disabled = false;
           showInlineError(li, `Could not start authentication for ${server.name}: ${err.message || err}`);
@@ -144,5 +156,5 @@ export function initMcpPanel({ listEl, refreshButton, fetchStatus, toggleServer,
     li.append(errLine);
   }
 
-  return { refresh: panel.refresh };
+  return { refresh };
 }

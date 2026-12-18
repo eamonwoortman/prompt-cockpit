@@ -51,3 +51,22 @@ test('fetchAccountLimits serves a cached result on a second call shortly after, 
   assert.equal(second.text, first.text);
   assert.equal(callCount(), 1, 'the second call within the TTL must be served from cache, not a fresh spawn');
 });
+
+test('fetchAccountLimits rejects null, array, and primitive JSON without caching the error', async () => {
+  for (const stdout of ['null', '[]', '"ok"', '42', 'true']) {
+    _resetCacheForTests();
+    let calls = 0;
+    const impl = async () => {
+      calls += 1;
+      if (calls === 1) return { stdout };
+      return { stdout: JSON.stringify({ is_error: false, result: 'Current session: 12% used' }) };
+    };
+    await assert.rejects(
+      () => fetchAccountLimits('claude', impl),
+      (err) => err instanceof Error && !(err instanceof TypeError) && /expected JSON object/.test(err.message),
+    );
+    const recovered = await fetchAccountLimits('claude', impl);
+    assert.equal(recovered.text, 'Current session: 12% used');
+    assert.equal(calls, 2);
+  }
+});

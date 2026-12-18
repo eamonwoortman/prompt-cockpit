@@ -36,6 +36,13 @@ export async function rewindGrokSession({
 }) {
   if (!sessionId) throw new Error('grok session id required');
   const connection = connectImpl({ cwd });
+  const onProcError = (err) => connection.client.rejectAll(err);
+  const onProcExit = (code) => {
+    const detail = connection.getStderr?.();
+    connection.client.rejectAll(new Error(`grok agent exited ${code}${detail ? `: ${detail}` : ''}`));
+  };
+  connection.proc?.on?.('error', onProcError);
+  connection.proc?.on?.('exit', onProcExit);
   try {
     await connection.client.request('initialize', {
       protocolVersion: 1,
@@ -48,6 +55,8 @@ export async function rewindGrokSession({
       target_prompt_index: promptIndex,
     });
   } finally {
+    connection.proc?.off?.('error', onProcError);
+    connection.proc?.off?.('exit', onProcExit);
     connection.client.rejectAll(new Error('rewind helper closed'));
     try {
       killGrokProcess(connection.proc);
@@ -90,6 +99,13 @@ function isSessionUpdateNotification(method) {
     || method === '_x.ai/session_notification';
 }
 
+function modelFromTurn(update, fallback, paramsMeta) {
+  const keys = update?.usage?.modelUsage && typeof update.usage.modelUsage === 'object'
+    ? Object.keys(update.usage.modelUsage)
+    : [];
+  return keys[0] || update?._meta?.modelId || paramsMeta?.modelId || fallback || null;
+}
+
 /**
  * Start a Grok session. Returns the same handle as startSession():
  * pushInput, close, interrupt, setMode, resolveApproval, getMode, query.
@@ -106,6 +122,8 @@ export function startGrokSession({
   onStateChange,
   onError,
   onApprovalRequest,
+  onApprovalResolved,
+  onQueueChange,
   connectImpl = spawnGrokAgent,
   grokExtensionsImpl,
   rewindExistingImpl = rewindGrokSession,
@@ -163,6 +181,33 @@ export function startGrokSession({
   });
   ready.catch(() => {}); // onError already reports this; don't leak a rejection if nobody is waiting to prompt
 
+  function emitQueueChange() {
+    onQueueChange?.(listQueue());
+  }
+
+  function cancelPendingApprovals() {
+    for (const [requestId, pending] of pendingApprovals.entries()) {
+      pending.resolve({ outcome: { outcome: 'cancelled' } });
+      onApprovalResolved?.(requestId);
+    }
+    pendingApprovals.clear();
+  }
+
+  function enqueueApproval(requestId, options, payload) {
+    if (closed || !onApprovalRequest) {
+      return Promise.resolve({ outcome: { outcome: 'cancelled' } });
+    }
+    return new Promise((resolve) => {
+      const existing = pendingApprovals.get(requestId);
+      if (existing) {
+        existing.resolve({ outcome: { outcome: 'cancelled' } });
+        onApprovalResolved?.(requestId);
+      }
+      pendingApprovals.set(requestId, { resolve, options });
+      onApprovalRequest({ requestId, ...payload });
+    });
+  }
+
   onStateChange('starting');
 
   (async () => {
@@ -180,7 +225,14 @@ export function startGrokSession({
       function fail(err) {
         if (closed) return;
         closed = true;
+        rejectReady(err);
+        cancelPendingApprovals();
         client.rejectAll(err);
+        try {
+          killGrokProcess(proc);
+        } catch {
+          // already dead
+        }
         onStateChange('error');
         onError(err);
       }
@@ -211,7 +263,10 @@ export function startGrokSession({
         // still reads the chunk from disk via grok-history.js; this is
         // live-only.
         if (update.sessionUpdate === 'user_message_chunk') return;
-        for (const message of acpUpdateToMessages(update, sessionId, { model })) {
+        const turnModel = update.sessionUpdate === 'turn_completed'
+          ? modelFromTurn(update, model, params._meta)
+          : (update._meta?.modelId || model);
+        for (const message of acpUpdateToMessages(update, sessionId, { model: turnModel })) {
           if (message.message && message.message.usage) {
             if (billedThisTurn) continue;
             billedThisTurn = true;
@@ -239,6 +294,7 @@ export function startGrokSession({
         applyModelCatalog(created);
       }
 
+      if (closed) return;
       onMessage({
         type: 'system',
         subtype: 'init',
@@ -250,8 +306,15 @@ export function startGrokSession({
       onStateChange(pendingTurns > 0 ? 'running' : 'idle');
       resolveReady();
     } catch (err) {
-      closed = true;
       rejectReady(err);
+      if (closed) return;
+      closed = true;
+      cancelPendingApprovals();
+      try {
+        killGrokProcess(connection?.proc);
+      } catch {
+        // already dead
+      }
       onStateChange('error');
       onError(err);
     }
@@ -283,7 +346,7 @@ export function startGrokSession({
     const options = params.options || [];
     const command = shellCommandFromToolInput(toolCall.rawInput) || shellCommandFromToolInput(toolCall);
     const commandTool = toolCall.kind === 'execute'
-      || /^(bash|shell|exec|command|terminal)$/i.test(toolCall.toolName || '')
+      || [toolCall.toolName, toolCall.name].some((n) => /^(bash|shell|exec|command|terminal|run_terminal_command|powershell)$/i.test(n || ''))
       || Boolean(command);
     if (commandTool && command) {
       const rootDenial = await rootFolderGuard(command, toolCall.rawInput?.cwd || cwd);
@@ -321,18 +384,13 @@ export function startGrokSession({
     }
     const confirmation = commandTool && command ? await commandConfirmation(command, toolCall.rawInput?.cwd || cwd) : null;
     if (confirmation) {
-      if (!onApprovalRequest) return { outcome: { outcome: 'cancelled' } };
       const { denial: _refusal, ...prompt } = confirmation;
-      return new Promise((resolve) => {
-        approvalSeq += 1;
-        const requestId = toolCall.toolCallId || `git-push-${approvalSeq}`;
-        pendingApprovals.set(requestId, { resolve, options });
-        onApprovalRequest({
-          requestId,
-          approvalKind: 'git-push',
-          ...prompt,
-          input: { command, cwd: toolCall.rawInput?.cwd || cwd },
-        });
+      approvalSeq += 1;
+      const requestId = toolCall.toolCallId || `git-push-${approvalSeq}`;
+      return enqueueApproval(requestId, options, {
+        approvalKind: 'git-push',
+        ...prompt,
+        input: { command, cwd: toolCall.rawInput?.cwd || cwd },
       });
     }
     const action = grokPermissionAction(currentMode, toolCall);
@@ -340,26 +398,23 @@ export function startGrokSession({
       const optionId = pickPermissionOption(options, action === 'allow');
       return { outcome: optionId ? { outcome: 'selected', optionId } : { outcome: 'cancelled' } };
     }
-    return new Promise((resolve) => {
-      approvalSeq += 1;
-      const requestId = toolCall.toolCallId || `perm-${approvalSeq}`;
-      pendingApprovals.set(requestId, { resolve, options });
-      onApprovalRequest?.({
-        requestId,
-        toolName: toolCall.toolName || toolCall.title || 'tool',
-        input: toolCall.rawInput || toolCall,
-        title: toolCall.title,
-        displayName: toolCall.toolName || toolCall.title,
-      });
+    approvalSeq += 1;
+    const requestId = toolCall.toolCallId || `perm-${approvalSeq}`;
+    return enqueueApproval(requestId, options, {
+      toolName: toolCall.toolName || toolCall.name || toolCall.title || 'tool',
+      input: toolCall.rawInput || toolCall,
+      title: toolCall.title,
+      displayName: toolCall.toolName || toolCall.name || toolCall.title,
     });
   }
 
   function emitUsageFromPromptResult(result) {
     if (billedThisTurn || !result || !result._meta || !result._meta.usage) return;
+    const resultModel = modelFromTurn({ usage: result._meta.usage, _meta: result._meta }, model);
     for (const message of acpUpdateToMessages({
       sessionUpdate: 'turn_completed',
       usage: result._meta.usage,
-    }, sessionId, { model })) {
+    }, sessionId, { model: resultModel })) {
       if (message.message && message.message.usage) billedThisTurn = true;
       resultEpoch.stamp(message);
       onMessage(message);
@@ -372,7 +427,7 @@ export function startGrokSession({
     // as codex-session.js's pending.shift() and session.js's
     // createInputQueue's pump(), both of which drop an entry from their own
     // queue the moment it stops waiting and starts running.
-    queuedEntries.delete(meta.queueId);
+    if (queuedEntries.delete(meta.queueId)) emitQueueChange();
     let didConsume = false;
     const consume = () => {
       if (didConsume) return { meta: null, stale: false };
@@ -447,6 +502,7 @@ export function startGrokSession({
     const queueId = randomUUID();
     const meta = resultEpoch.push(queueId);
     queuedEntries.set(queueId, text);
+    emitQueueChange();
     pendingTurns += 1;
     openPromptText = text;
     onStateChange('running');
@@ -458,8 +514,20 @@ export function startGrokSession({
     if (promptInFlight) cancelInFlight();
     promptTail = promptTail.then(() => runPrompt(text, meta)).catch((err) => {
       if (closed) return;
-      pendingTurns = Math.max(0, pendingTurns - 1);
-      if (pendingTurns === 0) openPromptText = null;
+      closed = true;
+      pendingTurns = 0;
+      openPromptText = null;
+      if (queuedEntries.size > 0) {
+        queuedEntries.clear();
+        emitQueueChange();
+      }
+      cancelPendingApprovals();
+      connection?.client.rejectAll(err);
+      try {
+        killGrokProcess(connection?.proc);
+      } catch {
+        // already dead
+      }
       onStateChange('error');
       onError(err);
     });
@@ -469,10 +537,12 @@ export function startGrokSession({
   function close() {
     if (closed) return;
     closed = true;
-    for (const pending of pendingApprovals.values()) {
-      pending.resolve({ outcome: { outcome: 'cancelled' } });
+    rejectReady(new Error('session closed'));
+    cancelPendingApprovals();
+    if (queuedEntries.size > 0) {
+      queuedEntries.clear();
+      emitQueueChange();
     }
-    pendingApprovals.clear();
     try {
       if (sessionId && connection) connection.client.notify('session/cancel', { sessionId });
     } catch {
@@ -510,9 +580,13 @@ export function startGrokSession({
   async function interrupt() {
     if (closed) return;
     resultEpoch.forceIdle();
-    queuedEntries.clear();
+    if (queuedEntries.size > 0) {
+      queuedEntries.clear();
+      emitQueueChange();
+    }
     pendingTurns = 0;
     openPromptText = null;
+    cancelPendingApprovals();
     cancelInFlight();
     onStateChange('idle');
   }
@@ -530,6 +604,7 @@ export function startGrokSession({
     pending.resolve(optionId
       ? { outcome: { outcome: 'selected', optionId } }
       : { outcome: { outcome: 'cancelled' } });
+    onApprovalResolved?.(requestId);
     return true;
   }
 
@@ -632,6 +707,7 @@ export function startGrokSession({
       })),
       setModel: async (next) => {
         await ready;
+        if (closed || !connection) throw new Error('session closed');
         await tryAcp([
           'session/set_model',
           '_x.ai/session/set_model',
@@ -640,6 +716,7 @@ export function startGrokSession({
       },
       setEffort: async (next) => {
         await ready;
+        if (closed || !connection) throw new Error('session closed');
         // Grok advertises effort tiers as sessionConfig options with
         // category "mode" (low/medium/high/xhigh). session/set_mode is
         // the live ACP call; set_config_option rejects these ids.

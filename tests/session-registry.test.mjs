@@ -330,6 +330,22 @@ test('an Antigravity quota reply schedules Continue even though the turn succeed
   assert.equal(row.rateLimitHit, null);
 });
 
+test('providers with rateLimitEvents ignore quota countdown text and providers without it ignore rate_limit_event', () => {
+  registry._reset();
+  const claudeImpl = fakeStartSession();
+  const claudeRow = registry.createSession({ cwd: '/tmp', provider: 'claude', startSessionImpl: claudeImpl });
+  claudeImpl.emitMessage({
+    type: 'assistant',
+    message: { content: [{ type: 'text', text: '\n Individual quota reached. Resets in 2h19m1s.' }] },
+  });
+  assert.equal(claudeRow.rateLimitHit, null);
+
+  const grokImpl = fakeStartSession();
+  const grokRow = registry.createSession({ cwd: '/tmp', provider: 'grok', startSessionImpl: grokImpl });
+  grokImpl.emitMessage({ type: 'rate_limit_event', rate_limit_info: { status: 'rejected', resetsAt: Math.floor(Date.now() / 1000) + 60 } });
+  assert.equal(grokRow.rateLimitHit, null);
+});
+
 test('Codex auto-continue schedules when quota arrives after a rejected turn', async () => {
   registry._reset();
   let resolveLimits;
@@ -767,11 +783,13 @@ test('createSession defaults provider to claude; grok disables file checkpointin
   assert.equal(claudeCaps.effort, true);
   assert.equal(claudeCaps.autoContinue, true);
   assert.equal(claudeCaps.mcpToggle, true);
+  assert.equal(claudeCaps.rateLimitEvents, true);
   assert.equal(grokCaps.fileRewind, false);
   assert.equal(grokCaps.thinkingBudget, false);
   assert.equal(grokCaps.effort, true);
   assert.equal(grokCaps.autoContinue, false);
   assert.equal(grokCaps.mcpToggle, true);
+  assert.equal(grokCaps.rateLimitEvents, false);
 });
 
 test('rewind() on grok forks a new session and leaves the original running', async () => {
@@ -1068,7 +1086,10 @@ test('loadEarlierHistory fetches grok history for grok sessions and Claude histo
     cwd: '/tmp',
     provider: 'grok',
     resume: 'grok-sess',
-    history: [{ type: 'user', message: { role: 'user', content: 'tail' } }],
+    history: [
+      { type: 'user', message: { role: 'user', content: 'x'.repeat(6_000_000) } },
+      { type: 'user', message: { role: 'user', content: 'tail' } },
+    ],
     startSessionImpl: fakeStartSession(),
   });
   const earlier = await registry.loadEarlierHistory(grok.id, async (sessionId, cwd) => {
@@ -1833,7 +1854,7 @@ test('addRateLimitListener fires on a rejected rate_limit_event and on its clear
     impl.emitMessage({ type: 'rate_limit_event', rate_limit_info: { status: 'allowed' } });
     impl.emitMessage({ type: 'rate_limit_event', rate_limit_info: { status: 'allowed' } });
     assert.deepEqual(seen, [
-      { id: row.id, provider: row.provider, subscription: 'default', cwd: '/tmp', rateLimitHit: { resetsAt: 1900000000 * 1000, rateLimitType: 'five_hour' } },
+      { id: row.id, provider: row.provider, subscription: 'default', cwd: '/tmp', rateLimitHit: { resetsAt: 1900000000 * 1000 + 60_000, rateLimitType: 'five_hour' } }, // + AUTO_CONTINUE_BUFFER_MS
       { id: row.id, provider: row.provider, subscription: 'default', cwd: '/tmp', rateLimitHit: null },
     ]);
   } finally { registry._reset(); }
@@ -1946,4 +1967,361 @@ test('a crash broadcasts readable text without a stack trace, and explains an ex
   assert.match(broadcast.error, /usage balance is exhausted/i);
   assert.match(broadcast.error, /Grok Build usage balance exhausted/);
   assert.ok(!/\n\s+at /.test(broadcast.error), 'no stack frames reach the browser');
+});
+
+test('setState("closed") clears timers and fails pending delegations like closeSession', async () => {
+  registry._reset();
+  const originImpl = fakeStartSession();
+  const origin = registry.createSession({ cwd: '/tmp/proj', name: 'Origin', startSessionImpl: originImpl });
+  const targetImpl = fakeStartSession();
+  const target = registry.createSession({ cwd: '/tmp/proj', name: 'Target', startSessionImpl: targetImpl });
+
+  registry.delegateTask(origin.id, 'Target', 'do work');
+  target.rateLimitHit = { resetsAt: Date.now() + 60_000, rateLimitType: 'session_limit_text' };
+  await registry.setAutoContinue(target.id, true);
+  target.chainWatchTimer = setInterval(() => {}, 60_000);
+
+  // Two rapid usage chunks: first broadcasts immediately, second arms usageBroadcastTimer.
+  const chunk = { type: 'assistant', message: { model: 'claude-sonnet-5', usage: { input_tokens: 10, output_tokens: 5 } } };
+  targetImpl.emitMessage(chunk);
+  targetImpl.emitMessage(chunk);
+  assert.ok(target.autoContinueTimer);
+  assert.ok(target.usageBroadcastTimer);
+
+  targetImpl.emitState('closed');
+
+  assert.equal(target.autoContinueTimer, null);
+  assert.equal(target.chainWatchTimer, null);
+  assert.equal(target.usageBroadcastTimer, null);
+  assert.equal(registry.get(target.id), undefined);
+  assert.match(originImpl.lastInput, /ERROR: the target session was closed before it replied/);
+});
+
+test('scheduleAutoContinue guards against closed/removed rows and catches pushTurn errors', async (t) => {
+  registry._reset();
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+
+  const impl1 = fakeStartSession();
+  const row1 = registry.createSession({ cwd: '/tmp', startSessionImpl: impl1 });
+  row1.rateLimitHit = { resetsAt: Date.now() + 1000, rateLimitType: 'session_limit_text' };
+  await registry.setAutoContinue(row1.id, true);
+  row1.state = 'closed';
+  t.mock.timers.tick(1000);
+  assert.equal(impl1.allInputs, undefined, 'closed row must not receive Continue');
+
+  const impl2 = fakeStartSession();
+  const row2 = registry.createSession({ cwd: '/tmp', startSessionImpl: impl2 });
+  row2.rateLimitHit = { resetsAt: Date.now() + 1000, rateLimitType: 'session_limit_text' };
+  await registry.setAutoContinue(row2.id, true);
+  row2.handle.pushInput = () => { throw new Error('session closed'); };
+
+  const logged = [];
+  const origError = console.error;
+  console.error = (...args) => logged.push(args.join(' '));
+  try {
+    t.mock.timers.tick(1000);
+  } finally {
+    console.error = origError;
+  }
+  assert.ok(logged.some((line) => line.includes('auto-continue pushTurn failed')), 'pushTurn error should be caught and logged');
+});
+
+test('broadcast and attachClient isolate broken ws.send so sibling tabs still receive payloads', () => {
+  registry._reset();
+  const impl = fakeStartSession();
+  const row = registry.createSession({ cwd: '/tmp', startSessionImpl: impl });
+
+  const broken = {
+    OPEN: 1,
+    readyState: 1,
+    send() { throw new Error('EPIPE'); },
+  };
+  const healthy = fakeWs();
+
+  registry.attachClient(row.id, broken);
+  registry.attachClient(row.id, healthy);
+  healthy.sent.length = 0;
+
+  impl.emitMessage({ type: 'assistant', message: { content: [{ type: 'text', text: 'hello' }] } });
+  assert.equal(healthy.sent.filter((m) => m.type === 'sdk:message').length, 1);
+});
+
+test('server ws upgrade catches malformed req.url and returns 400, and ws message guards null/primitives and broken ws.send', async () => {
+  registry._reset();
+  process.env.COCKPIT_OPERATOR_TOKEN = process.env.COCKPIT_OPERATOR_TOKEN || 'test-operator-token-16plus';
+  const { Duplex } = await import('node:stream');
+  const { server, PORT } = await import('../src/server.js');
+  const { getOperatorToken } = await import('../src/operator-auth.js');
+
+  // Bug 1: malformed req.url during upgrade
+  const badWrites = [];
+  let badDestroyed = false;
+  server.emit('upgrade', {
+    headers: { host: `127.0.0.1:${PORT}`, origin: `http://127.0.0.1:${PORT}` },
+    url: 'http://[invalid',
+  }, {
+    write(chunk) { badWrites.push(String(chunk)); },
+    destroy() { badDestroyed = true; },
+  }, Buffer.alloc(0));
+  assert.equal(badWrites.join(''), 'HTTP/1.1 400 Bad Request\r\n\r\n');
+  assert.equal(badDestroyed, true);
+
+  // Bugs 2 & 3: in-memory ws connection through server.emit('upgrade', ...)
+  const row = registry.createSession({ cwd: '/tmp', name: 'WsTest', startSessionImpl: fakeStartSession() });
+  const serverOutput = [];
+  const socket = new Duplex({
+    read() {},
+    write(chunk, _enc, cb) {
+      serverOutput.push(Buffer.from(chunk));
+      cb();
+    },
+  });
+  socket.setTimeout = () => {};
+  socket.setNoDelay = () => {};
+  socket.remoteAddress = '127.0.0.1';
+
+  const op = encodeURIComponent(getOperatorToken());
+  const tok = encodeURIComponent(row.token);
+  server.emit('upgrade', {
+    method: 'GET',
+    headers: {
+      host: `127.0.0.1:${PORT}`,
+      origin: `http://127.0.0.1:${PORT}`,
+      upgrade: 'websocket',
+      connection: 'Upgrade',
+      'sec-websocket-key': 'dGhlIHNhbXBsZSBub25jZQ==',
+      'sec-websocket-version': '13',
+    },
+    url: `/ws?id=${row.id}&token=${tok}&op=${op}`,
+  }, socket, Buffer.alloc(0));
+
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(row.clients.size, 1);
+  const ws = [...row.clients][0];
+
+  const wsTextFrame = (text) => {
+    const payload = Buffer.from(text, 'utf8');
+    const mask = Buffer.from([0x12, 0x34, 0x56, 0x78]);
+    const masked = Buffer.alloc(payload.length);
+    for (let i = 0; i < payload.length; i += 1) masked[i] = payload[i] ^ mask[i % 4];
+    const header = payload.length < 126
+      ? Buffer.from([0x81, 0x80 | payload.length])
+      : Buffer.from([0x81, 0x80 | 126, payload.length >> 8, payload.length & 0xff]);
+    return Buffer.concat([header, mask, masked]);
+  };
+
+  // Bug 2: JSON null and primitive messages must not crash ws.on('message')
+  socket.push(wsTextFrame('null'));
+  socket.push(wsTextFrame('42'));
+  socket.push(wsTextFrame('"hello"'));
+  socket.push(wsTextFrame(JSON.stringify({ type: 'delegate', targetName: 'MissingTarget', text: 'ping' })));
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.match(Buffer.concat(serverOutput).toString('utf8'), /cockpit:delegate-error/);
+
+  // Bug 3: broken/closed ws.send on delegate-error must not throw
+  ws.send = () => { throw new Error('broken socket'); };
+  socket.push(wsTextFrame(JSON.stringify({ type: 'delegate', targetName: 'MissingTarget', text: 'ping2' })));
+  await new Promise((resolve) => setTimeout(resolve, 10));
+
+  let closedSendCalls = 0;
+  Object.defineProperty(ws, 'readyState', { value: 3, configurable: true });
+  ws.send = () => { closedSendCalls += 1; };
+  socket.push(wsTextFrame(JSON.stringify({ type: 'delegate', targetName: 'MissingTarget', text: 'ping3' })));
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(closedSendCalls, 0);
+
+  socket.destroy();
+});
+
+
+test('reconnectMcpServer rejects cleanly when provider query lacks reconnectMcpServer', async () => {
+  registry._reset();
+  const impl = fakeStartSession();
+  const customStart = (opts) => {
+    const handle = impl(opts);
+    delete handle.query.reconnectMcpServer;
+    return handle;
+  };
+  const row = registry.createSession({ cwd: '/tmp', startSessionImpl: customStart });
+  await assert.rejects(() => registry.reconnectMcpServer(row.id, 'my-server'), /not supported/);
+});
+
+test('createSession cleans up sessions map and skips accountUsageCache subscription on sync startup failure', async () => {
+  registry._reset();
+  const { accountUsageCache } = await import('../src/account-usage-cache.js');
+
+  assert.throws(() => registry.createSession({
+    cwd: '/tmp',
+    startSessionImpl: () => { throw new Error('spawn failed'); },
+  }), /spawn failed/);
+  assert.deepEqual(registry.list(), []);
+
+  let readerCalls = 0;
+  const row = registry.createSession({
+    cwd: '/tmp',
+    startSessionImpl: (opts) => {
+      opts.onError(new Error('immediate startup error'));
+      return {
+        close: () => {},
+        query: {
+          usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET: () => { readerCalls += 1; return {}; },
+        },
+      };
+    },
+  });
+  assert.equal(registry.get(row.id), undefined);
+  assert.equal(row.unsubscribeAccountLimits, null);
+  await assert.rejects(() => accountUsageCache.fetch('claude:default', () => { throw new Error('no active reader'); }), /no active reader/);
+  assert.equal(readerCalls, 0);
+});
+
+test('loadEarlierHistory excludes live turns appended after resume and guards concurrent calls', async () => {
+  registry._reset();
+  const big = (label) => ({ type: 'user', message: { role: 'user', content: label + 'x'.repeat(6_000_000) } });
+  const initialHistory = [
+    big('old1:'),
+    big('old2:'),
+    { type: 'user', message: { role: 'user', content: 'tail' } },
+  ];
+  const impl = fakeStartSession();
+  const row = registry.createSession({
+    cwd: '/tmp',
+    resume: 'sess-live',
+    history: initialHistory,
+    startSessionImpl: impl,
+  });
+
+  // Simulate live turns written to disk after resume.
+  const onDisk = [
+    ...initialHistory,
+    { type: 'user', message: { role: 'user', content: 'live-user' } },
+    { type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: 'live-assistant' }] } },
+  ];
+
+  let calls = 0;
+  let releaseFirst;
+  const slowFetch = async () => {
+    calls += 1;
+    if (calls === 1) await new Promise((resolve) => { releaseFirst = resolve; });
+    return onDisk;
+  };
+
+  const p1 = registry.loadEarlierHistory(row.id, slowFetch);
+  const p2 = registry.loadEarlierHistory(row.id, slowFetch);
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  releaseFirst();
+  const [first, second] = await Promise.all([p1, p2]);
+
+  assert.equal(first.length, 2);
+  assert.ok(first[0].message.content.startsWith('old1:'));
+  assert.ok(first[1].message.content.startsWith('old2:'));
+  assert.deepEqual(second, []);
+  assert.equal(registry.toSummary(row).hasEarlierHistory, false);
+});
+
+test('queryPassthrough ignores stale out-of-order patches and preserves newer values', async () => {
+  registry._reset();
+  let resolveFirst;
+  let resolveSecond;
+  let calls = 0;
+  const impl = fakeStartSession();
+  const row = registry.createSession({ cwd: '/tmp', startSessionImpl: impl });
+  row.handle.query.setModel = () => new Promise((resolve) => {
+    calls += 1;
+    if (calls === 1) resolveFirst = resolve;
+    else resolveSecond = resolve;
+  });
+  const ws = fakeWs();
+  registry.attachClient(row.id, ws);
+  ws.sent.length = 0;
+
+  const p1 = registry.setModel(row.id, 'model-stale');
+  const p2 = registry.setModel(row.id, 'model-fresh');
+  resolveSecond();
+  await p2;
+  assert.equal(row.model, 'model-fresh');
+
+  resolveFirst();
+  await p1;
+  assert.equal(row.model, 'model-fresh');
+  const stateBroadcasts = ws.sent.filter((m) => m.type === 'cockpit:state').map((m) => m.session.model);
+  assert.deepEqual(stateBroadcasts, ['model-fresh']);
+
+  // A failed later call must not block an earlier successful call.
+  let resolveGood;
+  let rejectBad;
+  let round2 = 0;
+  row.handle.query.setModel = () => new Promise((resolve, reject) => {
+    round2 += 1;
+    if (round2 === 1) resolveGood = resolve;
+    else rejectBad = reject;
+  });
+  const goodPromise = registry.setModel(row.id, 'model-good');
+  const badPromise = registry.setModel(row.id, 'model-bad');
+  rejectBad(new Error('rejected'));
+  resolveGood();
+  await goodPromise;
+  await assert.rejects(badPromise, /rejected/);
+  assert.equal(row.model, 'model-good');
+});
+
+test('rate_limit_event adds AUTO_CONTINUE_BUFFER_MS to resetsAt', () => {
+  registry._reset();
+  const impl = fakeStartSession();
+  const row = registry.createSession({ cwd: '/tmp', provider: 'claude', startSessionImpl: impl });
+  const resetSec = 1_800_000_000;
+  impl.emitMessage({
+    type: 'rate_limit_event',
+    rate_limit_info: { status: 'rejected', resetsAt: resetSec, rateLimitType: 'five_hour' },
+  });
+  assert.equal(row.rateLimitHit.resetsAt, resetSec * 1000 + 60_000);
+});
+
+test('scheduleAutoContinue keeps rateLimitHit when pushTurn throws or returns null', async (t) => {
+  registry._reset();
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const origError = console.error;
+  console.error = () => {};
+  try {
+    const impl = fakeStartSession();
+    const row = registry.createSession({ cwd: '/tmp', provider: 'claude', autoContinue: true, startSessionImpl: impl });
+
+    row.handle.pushInput = () => { throw new Error('queue error'); };
+    row.rateLimitHit = { resetsAt: Date.now() + 100, rateLimitType: 'five_hour' };
+    row.chainOffer = true;
+    await registry.setAutoContinue(row.id, true);
+    t.mock.timers.tick(100);
+    assert.ok(row.rateLimitHit, 'rateLimitHit preserved after pushTurn throw');
+    assert.equal(row.chainOffer, true, 'chainOffer preserved after pushTurn throw');
+
+    row.handle.pushInput = () => null;
+    await registry.setAutoContinue(row.id, true);
+    t.mock.timers.tick(100);
+    assert.ok(row.rateLimitHit, 'rateLimitHit preserved when pushInput returns null');
+    assert.equal(row.chainOffer, true, 'chainOffer preserved when pushInput returns null');
+  } finally {
+    console.error = origError;
+  }
+});
+
+test('pendingTaskOps and row.tasks are bounded against unbounded growth', () => {
+  registry._reset();
+  const impl = fakeStartSession();
+  const row = registry.createSession({ cwd: '/tmp', startSessionImpl: impl });
+
+  for (let i = 0; i < registry.MAX_PENDING_TASK_OPS + 25; i += 1) {
+    emitToolUse(impl, `tu-${i}`, 'TaskCreate', { subject: `Task ${i}` });
+  }
+  assert.equal(row.pendingTaskOps.size, registry.MAX_PENDING_TASK_OPS);
+  assert.equal(row.pendingTaskOps.has('tu-0'), false);
+  assert.equal(row.pendingTaskOps.has(`tu-${registry.MAX_PENDING_TASK_OPS + 24}`), true);
+
+  for (let i = 0; i < registry.MAX_TASKS + 25; i += 1) {
+    const tuId = `create-${i}`;
+    emitToolUse(impl, tuId, 'TaskCreate', { subject: `Item ${i}` });
+    emitToolResult(impl, tuId, { task: { id: `task-${i}`, subject: `Item ${i}` } });
+  }
+  assert.equal(row.tasks.size, registry.MAX_TASKS);
+  assert.equal(row.tasks.has('task-0'), false);
+  assert.equal(row.tasks.has(`task-${registry.MAX_TASKS + 24}`), true);
 });

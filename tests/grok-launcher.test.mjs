@@ -86,3 +86,24 @@ test('listAllGrokSessionFiles walks every updates.jsonl, not the resume-list cap
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test('listGrokSessions reads fallback label from large updates.jsonl asynchronously', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'grok-large-label-'));
+  try {
+    const firstLine = JSON.stringify({
+      method: 'session/update',
+      params: { update: { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'First prompt in large log' } } },
+    });
+    const padding = `${JSON.stringify({ method: 'session/update', params: { update: { sessionUpdate: 'agent_message_chunk', content: { text: 'x'.repeat(200) } } } })}\n`.repeat(120);
+    await writeSession(root, '/tmp/large', 'sess-large', {
+      summary: { info: { id: 'sess-large', cwd: '/tmp/large' } },
+      updates: `${firstLine}\n${padding}`,
+    });
+
+    const sessions = await listGrokSessions(root);
+    assert.equal(sessions.length, 1);
+    assert.equal(sessions[0].label, 'First prompt in large log');
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});

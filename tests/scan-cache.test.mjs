@@ -63,3 +63,22 @@ test('mapWithConcurrency handles an empty list and a limit larger than the list'
   const results = await mapWithConcurrency([1, 2], 100, async (n) => n + 1);
   assert.deepEqual(results, [2, 3]);
 });
+
+test('cachedScan bounds cache size and evicts the least-recently-used entry', async () => {
+  _resetScanCache();
+  let calls = 0;
+  const scanFn = async (filePath) => { calls += 1; return `${filePath}:${calls}`; };
+
+  await cachedScan('/fake/1.jsonl', 10, scanFn, 2);
+  await cachedScan('/fake/2.jsonl', 10, scanFn, 2);
+  // Touching 1.jsonl refreshes it so 2.jsonl becomes the LRU entry.
+  assert.equal(await cachedScan('/fake/1.jsonl', 10, scanFn, 2), '/fake/1.jsonl:1');
+  await cachedScan('/fake/3.jsonl', 10, scanFn, 2);
+
+  assert.equal(calls, 3);
+  // 1.jsonl is still cached, while 2.jsonl was evicted.
+  assert.equal(await cachedScan('/fake/1.jsonl', 10, scanFn, 2), '/fake/1.jsonl:1');
+  assert.equal(calls, 3);
+  await cachedScan('/fake/2.jsonl', 10, scanFn, 2);
+  assert.equal(calls, 4);
+});

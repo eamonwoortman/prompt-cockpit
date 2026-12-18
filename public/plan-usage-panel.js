@@ -202,6 +202,7 @@ export function initPlanUsagePanel({ dialog, panel, refreshButton, checked, body
 
   // The 7d range reaches back 168 hours, so it covers all 7 charted days.
   async function loadWeek() {
+    weekFailed = false;
     try {
       const res = await fetch('/api/stats?range=7d');
       if (!res.ok) throw new Error(`HTTP ${res.status}`);

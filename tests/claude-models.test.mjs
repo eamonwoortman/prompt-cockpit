@@ -97,3 +97,28 @@ test('listClaudeModels caches for the life of the process - a second call never 
   assert.equal(spawnCount, 1);
   assert.equal(first, second);
 });
+
+test('listClaudeModels times out hung probes, closes the handle, and does not poison the cache', async () => {
+  _resetCacheForTests();
+  let closedCount = 0;
+  const hungQuery = () => ({
+    [Symbol.asyncIterator]() {
+      return { next: () => new Promise(() => {}) };
+    },
+    supportedModels: async () => [],
+    interrupt: () => new Promise(() => {}),
+    close: () => { closedCount += 1; },
+  });
+
+  await assert.rejects(
+    () => listClaudeModels({ queryImpl: hungQuery, timeoutMs: 20 }),
+    /timed out/,
+  );
+  assert.equal(closedCount, 1);
+
+  // Subsequent probe must not receive the rejected promise from cache.
+  const models = await listClaudeModels({
+    queryImpl: fakeQuery([{ value: 'sonnet', resolvedModel: 'claude-sonnet-5', displayName: 'Sonnet' }]),
+  });
+  assert.equal(models[0].value, 'sonnet');
+});

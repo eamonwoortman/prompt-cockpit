@@ -64,8 +64,8 @@ test('subscription routes reject unknown IDs and selections for unsupported prov
     '/api/providers/claude/limits?subscription=../.claudegmail',
     '/api/providers/unknown/limits',
     '/api/providers/codex/limits?subscription=gmail',
-    '/api/history/test-session?subscription=unknown',
-    '/api/history/test-session/markdown?subscription=unknown',
+    `/api/history/test-session?cwd=${encodeURIComponent(process.cwd())}&subscription=unknown`,
+    `/api/history/test-session/markdown?cwd=${encodeURIComponent(process.cwd())}&subscription=unknown`,
     '/api/history/test-session/agent/tool-1?subscription=unknown',
     '/api/resumable?provider=codex&subscription=gmail',
   ]) {
@@ -313,12 +313,25 @@ test('provider routes preserve omitted-Claude behavior and reject explicit unkno
 
   for (const endpoint of [
     '/api/resumable?provider=not-a-provider',
-    '/api/history/test-session?provider=not-a-provider',
-    '/api/history/test-session/markdown?provider=not-a-provider',
+    `/api/history/test-session?cwd=${encodeURIComponent(cwd)}&provider=not-a-provider`,
+    `/api/history/test-session/markdown?cwd=${encodeURIComponent(cwd)}&provider=not-a-provider`,
   ]) {
     const response = await fetch(`${ORIGIN}${endpoint}`);
     assert.equal(response.status, 400, endpoint);
     assert.match((await response.json()).error, /unknown provider/);
+  }
+});
+
+test('GET /api/history/:id and /markdown reject missing or empty cwd with 400', async () => {
+  for (const endpoint of [
+    '/api/history/test-session',
+    '/api/history/test-session?cwd=',
+    '/api/history/test-session/markdown',
+    '/api/history/test-session/markdown?cwd=',
+  ]) {
+    const res = await fetch(`${ORIGIN}${endpoint}`);
+    assert.equal(res.status, 400, endpoint);
+    assert.match((await res.json()).error, /cwd is required/);
   }
 });
 

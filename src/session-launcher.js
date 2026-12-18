@@ -3,7 +3,7 @@
 // list_available_sessions() (newest first), extended to pull cwd and a
 // label out of the transcript instead of guessing from the encoded dirname.
 import { createReadStream, existsSync, statSync } from 'node:fs';
-import { readdir } from 'node:fs/promises';
+import { readdir, stat } from 'node:fs/promises';
 import { createInterface } from 'node:readline';
 import { homedir } from 'node:os';
 import path from 'node:path';
@@ -35,22 +35,23 @@ export async function listAllSessionFiles(projectsDir = PROJECTS_DIR) {
   for (const entry of projectDirs) {
     if (!entry.isDirectory()) continue;
     const dir = path.join(projectsDir, entry.name);
-    let jsonlNames;
+    let dirEntries;
     try {
-      jsonlNames = (await readdir(dir)).filter((f) => f.endsWith('.jsonl'));
+      dirEntries = await readdir(dir, { withFileTypes: true });
     } catch {
       continue;
     }
-    for (const name of jsonlNames) {
-      const filePath = path.join(dir, name);
+    for (const fileEntry of dirEntries) {
+      if (!fileEntry.isFile() || !fileEntry.name.endsWith('.jsonl')) continue;
+      const filePath = path.join(dir, fileEntry.name);
       let mtimeMs;
       let size;
       try {
-        ({ mtimeMs, size } = statSync(filePath));
+        ({ mtimeMs, size } = await stat(filePath));
       } catch {
         continue;
       }
-      files.push({ filePath, projectDirName: entry.name, sessionId: name.replace(/\.jsonl$/, ''), mtimeMs, size });
+      files.push({ filePath, projectDirName: entry.name, sessionId: fileEntry.name.replace(/\.jsonl$/, ''), mtimeMs, size });
     }
   }
   return files;
@@ -71,6 +72,7 @@ export async function listResumableSessions(projectsDir = PROJECTS_DIR, { maxEnt
     scanned += 1;
     seen.add(file.filePath);
     const described = await describeSession(file);
+    if (!described) continue;
     const key = entryKey(described);
     if (!keys.has(key) && keys.size >= maxEntries) break;
     keys.add(key);
@@ -91,7 +93,7 @@ export async function listResumableSessions(projectsDir = PROJECTS_DIR, { maxEnt
       if (seen.has(file.filePath) || !allDirs.has(file.projectDirName)) continue;
       siblingScans += 1;
       const described = await describeSession(file);
-      if (described.job && jobDirs.get(described.job.jobId)?.has(file.projectDirName)) picked.push(described);
+      if (described?.job && jobDirs.get(described.job.jobId)?.has(file.projectDirName)) picked.push(described);
     }
   }
 
@@ -105,7 +107,12 @@ async function describeSession({ filePath, projectDirName, sessionId, mtimeMs, s
   if (hit && hit.mtimeMs === mtimeMs && hit.size === size) {
     scan = hit.result;
   } else {
-    scan = await scanTranscript(filePath);
+    // An unreadable transcript (removed mid-scan, locked) is left out.
+    try {
+      scan = await scanTranscript(filePath);
+    } catch {
+      return null;
+    }
     scanCache.delete(filePath);
     scanCache.set(filePath, { mtimeMs, size, result: scan });
     while (scanCache.size > SCAN_CACHE_LIMIT) scanCache.delete(scanCache.keys().next().value);
@@ -151,44 +158,55 @@ async function scanTranscript(filePath) {
   let job = null;
   let command = null;
 
-  const rl = createInterface({ input: createReadStream(filePath, { encoding: 'utf8' }) });
-  let lines = 0;
-  for await (const line of rl) {
-    lines += 1;
-    if (lines > MAX_LINES_SCANNED) break;
-    let entry;
-    try {
-      entry = JSON.parse(line);
-    } catch {
-      continue;
-    }
-    if (!cwd && typeof entry.cwd === 'string') cwd = entry.cwd;
-    // isMeta marks the CLI's own non-user-sourced entries (our priming
-    // sentinel from session.js persists as one, wrapped as "[MESSAGE FROM
-    // NON-USER SOURCE...]") - skip them so the resume list shows what was
-    // actually typed, not that wrapper text.
-    if (!label && !entry.isMeta && entry.type === 'user' && entry.message) {
-      const content = textOf(entry.message.content);
-      if (content.length > 0) {
-        const card = readJobCard(content);
-        const parsed = card && typeof card.jobId === 'string' && card.jobId ? jobFromCard(card) : null;
-        if (parsed) {
-          job = parsed.job;
-          label = parsed.label;
-        } else {
-          const cmd = parseCommandMarkup(content);
-          if (cmd) {
-            command = cmd;
-            label = `/${cmd.name} ${cmd.args}`.trim().slice(0, LABEL_MAX);
+  const stream = createReadStream(filePath, { encoding: 'utf8' });
+  let streamErr = null;
+  stream.on('error', (err) => {
+    streamErr = err;
+  });
+  const rl = createInterface({ input: stream });
+  rl.on('error', () => {});
+  try {
+    let lines = 0;
+    for await (const line of rl) {
+      lines += 1;
+      if (lines > MAX_LINES_SCANNED) break;
+      let entry;
+      try {
+        entry = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      if (!cwd && typeof entry.cwd === 'string') cwd = entry.cwd;
+      // isMeta marks the CLI's own non-user-sourced entries (our priming
+      // sentinel from session.js persists as one, wrapped as "[MESSAGE FROM
+      // NON-USER SOURCE...]") - skip them so the resume list shows what was
+      // actually typed, not that wrapper text.
+      if (!label && !entry.isMeta && entry.type === 'user' && entry.message) {
+        const content = textOf(entry.message.content);
+        if (content.length > 0) {
+          const card = readJobCard(content);
+          const parsed = card && typeof card.jobId === 'string' && card.jobId ? jobFromCard(card) : null;
+          if (parsed) {
+            job = parsed.job;
+            label = parsed.label;
           } else {
-            label = content.slice(0, LABEL_MAX);
+            const cmd = parseCommandMarkup(content);
+            if (cmd) {
+              command = cmd;
+              label = `/${cmd.name} ${cmd.args}`.trim().slice(0, LABEL_MAX);
+            } else {
+              label = content.slice(0, LABEL_MAX);
+            }
           }
         }
       }
+      if (cwd && label) break;
     }
-    if (cwd && label) break;
+    if (streamErr) throw streamErr;
+  } finally {
+    rl.close();
+    stream.destroy();
   }
-  rl.close();
 
   return { cwd, label, job, command };
 }

@@ -94,3 +94,83 @@ test('launcher refreshes reuse a live account reader, then fall back when that s
   assert.equal((await cache.fetch('account', fallback)).rateLimits, null);
   assert.equal(fallbackReads, 1);
 });
+
+test('dying live-session reader failure falls back to caller read, caches result, and drops dead reader', async () => {
+  let time = 100_000;
+  const cache = createAccountUsageCache({ now: () => time });
+  let liveCalls = 0;
+  let fallbackCalls = 0;
+  const received = [];
+  cache.subscribe('account', (value) => received.push(value), async () => {
+    liveCalls++;
+    throw new Error('session closing');
+  });
+  const fallback = async () => {
+    fallbackCalls++;
+    return { five_hour: { utilization: 27 + fallbackCalls } };
+  };
+
+  const first = await cache.fetch('account', fallback);
+  assert.equal(liveCalls, 1);
+  assert.equal(fallbackCalls, 1);
+  assert.equal(first.rateLimits.five_hour.utilization, 28);
+  assert.equal(received.at(-1), first);
+
+  // Within the 60s window, the successful fallback result is cached (no 60s error poisoned it).
+  time += ACCOUNT_USAGE_REFRESH_MS - 1;
+  assert.equal(await cache.fetch('account', fallback), first);
+  assert.equal(liveCalls, 1);
+  assert.equal(fallbackCalls, 1);
+
+  // After 60s, the dead live reader was dropped so the fallback is used directly.
+  time += 1;
+  const second = await cache.fetch('account', fallback);
+  assert.equal(liveCalls, 1);
+  assert.equal(fallbackCalls, 2);
+  assert.equal(second.rateLimits.five_hour.utilization, 29);
+});
+
+test('both live-session reader and caller read failing caches the error for 60s', async () => {
+  let time = 100_000;
+  const cache = createAccountUsageCache({ now: () => time });
+  let liveCalls = 0;
+  let fallbackCalls = 0;
+  cache.subscribe('account', () => {}, () => {
+    liveCalls++;
+    throw new Error('live reader crashed');
+  });
+  const failingFallback = async () => {
+    fallbackCalls++;
+    throw new Error('fallback offline');
+  };
+
+  await assert.rejects(cache.fetch('account', failingFallback), /fallback offline/);
+  assert.equal(liveCalls, 1);
+  assert.equal(fallbackCalls, 1);
+
+  time += ACCOUNT_USAGE_REFRESH_MS - 1;
+  await assert.rejects(cache.fetch('account', failingFallback), /fallback offline/);
+  assert.equal(liveCalls, 1);
+  assert.equal(fallbackCalls, 1, 'cached error backs off repeated lookups within 60s');
+
+  time += 1;
+  const recovered = await cache.fetch('account', async () => ({ five_hour: { utilization: 19 } }));
+  assert.equal(recovered.rateLimits.five_hour.utilization, 19);
+});
+
+test('live-session reader failing with no caller read caches the error for 60s', async () => {
+  let time = 100_000;
+  const cache = createAccountUsageCache({ now: () => time });
+  let liveCalls = 0;
+  cache.subscribe('account', () => {}, async () => {
+    liveCalls++;
+    throw new Error('dying session error');
+  });
+
+  await assert.rejects(cache.fetch('account'), /dying session error/);
+  assert.equal(liveCalls, 1);
+
+  time += ACCOUNT_USAGE_REFRESH_MS - 1;
+  await assert.rejects(cache.fetch('account', async () => ({ five_hour: { utilization: 5 } })), /dying session error/);
+  assert.equal(liveCalls, 1, 'cached error is rethrown during 60s backoff');
+});

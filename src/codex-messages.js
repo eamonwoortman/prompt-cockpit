@@ -152,6 +152,27 @@ function usageFromTokenUpdate(params) {
   return legacy ? { last: legacy, total: null, contextUsage: null } : null;
 }
 
+function asyncQuestionsText(questions) {
+  if (!Array.isArray(questions)) return '';
+  return questions.map((q) => {
+    if (!q || typeof q !== 'object') return typeof q === 'string' ? q : '';
+    const options = Array.isArray(q.options) ? q.options : [];
+    return [
+      q.title,
+      ...options.map((o) => {
+        if (typeof o === 'string') return o ? `- ${o}` : '';
+        const label = o?.label;
+        return label ? `- ${label}` : '';
+      }),
+    ].filter(Boolean).join('\n');
+  }).filter(Boolean).join('\n\n');
+}
+
+function agentMessageText(item) {
+  return item?.text || textParts(item?.content)
+    || (Array.isArray(item?.questions) ? asyncQuestionsText(item.questions) : '');
+}
+
 export function codexItemToMessages(item, sessionId, { model, phase = 'both' } = {}) {
   if (!item || !item.type) return [];
   if (!ITEM_PHASES.has(phase)) throw new Error(`invalid Codex item phase: ${phase}`);
@@ -161,7 +182,7 @@ export function codexItemToMessages(item, sessionId, { model, phase = 'both' } =
     return text ? [{ type: 'user', session_id: sessionId, message: { role: 'user', content: text } }] : [];
   }
   if (item.type === 'agentMessage') {
-    const text = item.text || textParts(item.content);
+    const text = agentMessageText(item);
     return text ? [assistantMessage(sessionId, [{ type: 'text', text }], model)] : [];
   }
   if (item.type === 'reasoning') {
@@ -323,7 +344,7 @@ export function codexNotificationToMessages(method, params, sessionId, {
     // Async questions are delivered as completed agent messages, not as
     // requestUserInput approvals, and may have no streamed text deltas.
     if (params.item?.type === 'agentMessage' && params.item.delivery === 'async' && Array.isArray(params.item.questions)) {
-      const text = params.item.text || textParts(params.item.content) || params.item.questions.map((q) => [q.title, ...(q.options || []).map((o) => `- ${typeof o === 'string' ? o : o.label}`)].filter(Boolean).join('\n')).join('\n\n');
+      const text = agentMessageText(params.item);
       return text ? [assistantMessage(sessionId, [{ type: 'text', text }], model)] : [];
     }
     // User input is already echoed by pushInput(), while agent text and

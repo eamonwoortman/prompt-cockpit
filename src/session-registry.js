@@ -30,6 +30,7 @@ import { getProvider, parseProvider } from './provider-registry.js';
 import { createDelegation } from './delegation.js';
 import { accountUsageCache } from './account-usage-cache.js';
 import { nextTargets, ownTarget, normalizeChainOptions, looksLikeRateLimit, isRateLimitFailure, quotaCountdownMs } from './chain-policy.js';
+import { normalizeChainList } from './chain.js';
 import { describeSessionError } from './session-error.js';
 import { appendChainLog } from './chain-log.js';
 import * as presence from './presence.js';
@@ -230,8 +231,10 @@ export function createSession({ cwd, resume, name, model, permissionMode, histor
     // brand-new attach draw from the same source instead of two separate
     // buffers that could drift apart.
     eventLog: createEventLog(),
+    historyInitialTotal: history ? history.length : (resume ? null : 0),
     historyTotal: history ? history.length : 0,
     historyShownCount, // fixed at creation - distinct from the event log, which keeps growing with live traffic
+    earlierHistoryInFlight: null,
     // Unresolved approval requests in arrival order - a single field would
     // drop the earlier banner (and strand that tool call) whenever two
     // gated tools wait at once. A reconnecting client replays the whole list.
@@ -290,9 +293,11 @@ export function createSession({ cwd, resume, name, model, permissionMode, histor
     // tool_use id -> { kind, input } for a Task* call whose result hasn't
     // arrived yet - applyTaskOp needs the ORIGINAL input (TaskUpdateOutput
     // only reports which field names changed, not their new values) matched
-    // against the tool_result that confirms it succeeded. A call that never
-    // gets a result just lingers harmlessly for the row's lifetime.
+    // against the tool_result that confirms it succeeded. Bounded to
+    // MAX_PENDING_TASK_OPS so orphaned tool_use blocks cannot accumulate forever.
     pendingTaskOps: new Map(),
+    passthroughSeq: 0,
+    passthroughAppliedSeq: new Map(),
     // Visible input queue, kept live by session.js's onQueueChange: [{id,
     // text}], ordered. Not seeded from `history` on resume, same as `tasks`
     // above - a queue only ever holds turns pushed this process's lifetime.
@@ -368,12 +373,12 @@ export function createSession({ cwd, resume, name, model, permissionMode, histor
       onMcpAuthResolved: () => broadcastMcpAuth(id),
     });
   } catch (err) {
-    row.terminalOutput?.close();
+    cleanupClosedRow(row);
     sessions.delete(id);
     throw err;
   }
 
-  if (providerDescriptor.accountLimitsKey) {
+  if (sessions.get(id) === row && providerDescriptor.accountLimitsKey) {
     const query = row.handle?.query;
     const read = providerDescriptor.supportsLiveAccountLimits?.(query)
       ? () => providerDescriptor.readAccountLimits(query) : undefined;
@@ -479,12 +484,7 @@ function pushTurn(row, text, tag = null) {
   return queueId;
 }
 
-// Ends a session's live query() and drops its row. Nothing currently calls
-// this automatically (see server.js's DELETE route comment) - sessions
-// otherwise accumulate for the cockpit process's entire lifetime.
-export function closeSession(id) {
-  const row = sessions.get(id);
-  if (!row) return false;
+function cleanupClosedRow(row) {
   clearAutoContinueTimer(row);
   clearChainWatch(row);
   clearUsageBroadcastTimer(row);
@@ -496,9 +496,33 @@ export function closeSession(id) {
   // not failed explicitly here first.
   delegation.failPendingDelegations(row, 'the target session was closed before it replied');
   row.terminalOutput?.close();
+}
+
+// Ends a session's live query() and drops its row. Nothing currently calls
+// this automatically (see server.js's DELETE route comment) - sessions
+// otherwise accumulate for the cockpit process's entire lifetime.
+export function closeSession(id) {
+  const row = sessions.get(id);
+  if (!row) return false;
+  cleanupClosedRow(row);
   row.handle.close();
   removeSession(id, 'closed');
   return true;
+}
+
+// Closes every active session (used on server shutdown so spawned provider
+// subprocesses are torn down instead of orphaned).
+export function closeAllSessions() {
+  let closed = 0;
+  for (const id of [...sessions.keys()]) {
+    try {
+      if (closeSession(id)) closed += 1;
+    } catch {
+      // Best-effort per-session teardown: one throwing handle must not strand others.
+      sessions.delete(id);
+    }
+  }
+  return closed;
 }
 
 // Test-only: drop all rows so test files don't leak state into each other
@@ -688,8 +712,20 @@ export async function sendInput(id, text) {
 async function queryPassthrough(id, action, patch) {
   const row = sessions.get(id);
   if (!row) throw new Error(`unknown session: ${id}`);
+  const seq = patch ? ++row.passthroughSeq : 0;
   await action(row);
-  if (patch) Object.assign(row, patch);
+  if (sessions.get(id) !== row || row.state === 'closed') return;
+  if (patch) {
+    let applied = false;
+    for (const [key, value] of Object.entries(patch)) {
+      if ((row.passthroughAppliedSeq.get(key) ?? 0) < seq) {
+        row[key] = value;
+        row.passthroughAppliedSeq.set(key, seq);
+        applied = true;
+      }
+    }
+    if (!applied) return;
+  }
   broadcastSummary(id);
 }
 
@@ -708,8 +744,23 @@ export async function interruptTurn(id) {
   await queryPassthrough(id, async (row) => {
     const queued = row.handle.listQueue();
     dropped = recoverableTexts(row, queued);
-    await row.handle.interrupt();
-    for (const { id: queueId } of queued) failDroppedTurn(row, queueId);
+    const epochBefore = row.handle.turns?.epoch;
+    const pendingBefore = row.handle.turns?.pendingQueueIds?.() ?? [];
+    try {
+      await row.handle.interrupt();
+    } finally {
+      for (const { id: queueId } of queued) failDroppedTurn(row, queueId);
+      // Grok/Antigravity call resultEpoch.forceIdle() inside interrupt(),
+      // bumping epoch and moving the in-flight turn to `abandoned`. Its late
+      // result (if any) arrives with `_cockpitStale = true`, so fail any
+      // orphaned in-flight delegation tag here rather than stranding the origin.
+      if (row.handle.turns && epochBefore !== undefined && row.handle.turns.epoch !== epochBefore) {
+        for (const queueId of pendingBefore) {
+          const tag = row.handle.turns.claimTag?.(queueId);
+          if (tag) delegation.relayDelegationResult(row, tag, { ok: false, errorText: 'the delegated task was interrupted before it replied' });
+        }
+      }
+    }
   });
   return dropped;
 }
@@ -826,6 +877,7 @@ export async function chainSession(idOrRow, target, { trigger = 'manual' } = {})
   const row = typeof idOrRow === 'string' ? sessions.get(idOrRow) : idOrRow;
   if (!row) throw new Error(`unknown session: ${idOrRow}`);
   if (!chainRunner) throw new Error('chaining is not available');
+  if (row.chainedTo) throw new Error('this session has already been chained');
   const to = target || chainCandidates(row)[0];
   if (!to) throw new Error('no further account in the chain list');
   if (isHiddenTarget(to)) throw new Error('that account is hidden in Settings > Server > Accounts');
@@ -843,7 +895,7 @@ export async function chainSession(idOrRow, target, { trigger = 'manual' } = {})
     return result;
   } finally {
     row.chaining = false;
-    broadcastSummary(row.id);
+    broadcastRow(row, { type: 'cockpit:state', session: toSummary(row) });
   }
 }
 
@@ -855,9 +907,7 @@ function logChain(row, entry) {
 // session that died on its limit), which broadcast(id) cannot.
 function broadcastRow(row, payload) {
   const data = JSON.stringify(payload);
-  for (const ws of row.clients) {
-    if (ws.readyState === ws.OPEN) ws.send(data);
-  }
+  for (const ws of row.clients) sendRaw(ws, data);
 }
 
 // Automatic hop: walk the remaining accounts in list order and take the
@@ -875,6 +925,7 @@ async function autoChain(idOrRow) {
       try {
         // eslint-disable-next-line no-await-in-loop -- strictly one attempt at a time, in list order
         if (!(await getProvider(candidate.provider).isAvailable())) throw new Error(`${candidate.provider} is not available on this machine`);
+        if (row.chaining || row.chainedTo) break;
         // eslint-disable-next-line no-await-in-loop
         const result = await chainSession(row, candidate, { trigger: 'auto' });
         broadcastRow(row, { type: 'cockpit:chained', session: { id: result.id, token: result.token }, auto: true });
@@ -884,11 +935,12 @@ async function autoChain(idOrRow) {
         logChain(row, { event: 'chain-failed', to: candidate, detail: String(err.message || err) });
       }
     }
+    if (row.chaining || row.chainedTo) return;
     row.chainError = candidates.length
       ? `No account in the chain list could take over: ${String(lastError?.message || lastError)}`
       : 'The chain list is used up: no further account to chain to.';
     logChain(row, { event: 'chain-stopped', detail: row.chainError });
-    if (sessions.get(row.id) === row) broadcastSummary(row.id);
+    broadcastRow(row, { type: 'cockpit:state', session: toSummary(row) });
   } finally {
     row.autoChaining = false;
   }
@@ -949,7 +1001,7 @@ export async function setChainPolicy(id, { rateLimitAction, chainList, chainOpti
   const row = sessions.get(id);
   if (!row) throw new Error(`unknown session: ${id}`);
   row.rateLimitAction = rateLimitAction;
-  row.chainList = Array.isArray(chainList) ? chainList : [];
+  row.chainList = chainList == null ? [] : normalizeChainList(chainList);
   row.chainOptions = normalizeChainOptions(chainOptions || row.chainOptions);
   row.chainError = null; // a new choice supersedes the last attempt's failure
   if (rateLimitAction !== 'chain') clearChainWatch(row);
@@ -1000,14 +1052,29 @@ export async function loadEarlierHistory(id, fetchHistoryImpl) {
   if (!row) throw new Error(`unknown session: ${id}`);
   if (!row.providerSessionId) throw new Error('session has no provider session id yet');
 
-  const fetchHistory = fetchHistoryImpl || getProvider(row.provider).fetchHistory;
-  const full = await fetchHistory(row.providerSessionId, row.cwd, { subscription: row.subscription });
-  const earlier = full.slice(0, Math.max(0, full.length - row.historyShownCount));
-  row.historyTotal = full.length;
-  row.historyShownCount = full.length;
-  broadcastSummary(id); // hasEarlierHistory flips to false for every connected tab, not just the requester
+  const run = async () => {
+    const fetchHistory = fetchHistoryImpl || getProvider(row.provider).fetchHistory;
+    const full = await fetchHistory(row.providerSessionId, row.cwd, { subscription: row.subscription });
+    // Live turns appended after resume extend `full` at the tail; slice against
+    // the initial on-disk total when known so already-rendered messages are not resent.
+    const baseline = row.historyInitialTotal != null ? Math.min(full.length, row.historyInitialTotal) : full.length;
+    const earlier = full.slice(0, Math.max(0, baseline - row.historyShownCount));
+    if (row.historyInitialTotal == null) row.historyInitialTotal = baseline;
+    row.historyTotal = baseline;
+    row.historyShownCount = baseline;
+    broadcastSummary(id); // hasEarlierHistory flips to false for every connected tab, not just the requester
+    return earlier;
+  };
 
-  return earlier;
+  const prev = row.earlierHistoryInFlight || Promise.resolve();
+  const next = prev.then(run, run);
+  const settled = next.catch(() => {});
+  row.earlierHistoryInFlight = settled;
+  try {
+    return await next;
+  } finally {
+    if (row.earlierHistoryInFlight === settled) row.earlierHistoryInFlight = null;
+  }
 }
 
 // Fork the conversation at `userMessageId` into a new, independent cockpit
@@ -1062,7 +1129,12 @@ export async function toggleMcpServer(id, name, enabled) {
 }
 
 export async function reconnectMcpServer(id, name) {
-  return queryPassthrough(id, (row) => row.handle.query.reconnectMcpServer(name));
+  return queryPassthrough(id, (row) => {
+    if (typeof row.handle.query?.reconnectMcpServer !== 'function') {
+      throw new Error('reconnectMcpServer is not supported by this provider');
+    }
+    return row.handle.query.reconnectMcpServer(name);
+  });
 }
 
 export async function mcpOauthLogin(id, name) {
@@ -1106,8 +1178,7 @@ function setState(id, state) {
   // cleanup and delete - reaping here first would leave handleError's row
   // lookup empty and silently skip that cleanup.
   if (state === 'closed') {
-    row.unsubscribeAccountLimits?.();
-    row.terminalOutput?.close();
+    cleanupClosedRow(row);
     removeSession(id, 'closed');
   }
 }
@@ -1152,7 +1223,8 @@ function handleMessage(id, message) {
   // actually rejected or un-rejected. 'rejected' is the only status that
   // blocks a turn - the other statuses clear whatever hit was recorded,
   // since a limit can lift between events without us doing anything.
-  if (message.type === 'rate_limit_event' && message.rate_limit_info) {
+  const { capabilities } = getProvider(row.provider);
+  if (capabilities.rateLimitEvents && message.type === 'rate_limit_event' && message.rate_limit_info) {
     const info = message.rate_limit_info;
     if (info.status === 'rejected') {
       // SDKRateLimitInfo.resetsAt is epoch *seconds* (confirmed against a
@@ -1160,7 +1232,7 @@ function handleMessage(id, message) {
       // by 1000 - Date.now()/setTimeout/Date() all want ms). Converted once
       // here so rateLimitHit.resetsAt is plain epoch-ms everywhere below and
       // in app.js, instead of every reader having to remember the *1000.
-      row.rateLimitHit = { resetsAt: info.resetsAt ? info.resetsAt * 1000 : null, rateLimitType: info.rateLimitType || null };
+      row.rateLimitHit = { resetsAt: info.resetsAt ? info.resetsAt * 1000 + AUTO_CONTINUE_BUFFER_MS : null, rateLimitType: info.rateLimitType || null };
       onRateLimitHit(id, { detail: info.rateLimitType || 'rejected' });
     } else if (row.rateLimitHit) {
       row.rateLimitHit = null;
@@ -1184,7 +1256,7 @@ function handleMessage(id, message) {
         onRateLimitHit(id, { detail: block.text });
         broadcastSummary(id);
       }
-      const countdown = row.provider !== 'claude' ? quotaCountdownMs(block.text) : null;
+      const countdown = !capabilities.rateLimitEvents ? quotaCountdownMs(block.text) : null;
       if (countdown != null) {
         // The message can repeat (one per failed subagent): report it once.
         const known = row.rateLimitHit?.rateLimitType === 'quota_text';
@@ -1203,7 +1275,7 @@ function handleMessage(id, message) {
   // schema); anything else is matched on the error text (chain-policy.js's
   // phrase list, still unverified for Grok - the raw text goes to the chain
   // log). A later successful result lifts a hit recorded this way.
-  if (row.provider !== 'claude' && message.type === 'result') {
+  if (!capabilities.rateLimitEvents && message.type === 'result') {
     const text = message.is_error ? String(message.error || message.result || '') : '';
     if (isRateLimitFailure({ code: message.codex_error_info, text })) {
       const countdown = quotaCountdownMs(text);
@@ -1227,11 +1299,16 @@ function handleMessage(id, message) {
     // Which turn just finished is decided by the turn tracker, never
     // position: every provider stamps `_cockpitQueueId` onto its result,
     // so an interleaved human turn or a late force-idled result stays
-    // harmless. `_cockpitStale` means the tag was already failed at
-    // force-idle time, so there's nothing to claim.
-    if (message._cockpitStale !== true) {
-      const tag = row.handle.turns?.claimTag(message._cockpitQueueId);
-      if (tag) delegation.relayDelegationResult(row, tag, { ok: true, message });
+    // harmless. `_cockpitStale` normally means the tag was already failed at
+    // force-idle/interrupt time, so claimTag returns null; if a stale tag
+    // somehow still lingered, fail it cleanly rather than stranding its origin.
+    const tag = row.handle.turns?.claimTag(message._cockpitQueueId);
+    if (tag) {
+      if (message._cockpitStale === true) {
+        delegation.relayDelegationResult(row, tag, { ok: false, errorText: 'the delegated task was interrupted before it replied' });
+      } else {
+        delegation.relayDelegationResult(row, tag, { ok: true, message });
+      }
     }
     refreshContextUsage(id); // a real round trip to the CLI - once per finished turn, not per message
     refreshRateLimits(id);
@@ -1294,6 +1371,27 @@ function applyAssistantUsage(row, message) {
   return true;
 }
 
+export const MAX_PENDING_TASK_OPS = 200;
+export const MAX_TASKS = 500;
+
+function recordPendingTaskOp(row, toolUseId, op) {
+  if (!toolUseId) return;
+  if (row.pendingTaskOps.has(toolUseId)) row.pendingTaskOps.delete(toolUseId);
+  while (row.pendingTaskOps.size >= MAX_PENDING_TASK_OPS) {
+    row.pendingTaskOps.delete(row.pendingTaskOps.keys().next().value);
+  }
+  row.pendingTaskOps.set(toolUseId, op);
+}
+
+function setTaskBounded(row, taskId, task) {
+  if (!row.tasks.has(taskId)) {
+    while (row.tasks.size >= MAX_TASKS) {
+      row.tasks.delete(row.tasks.keys().next().value);
+    }
+  }
+  row.tasks.set(taskId, task);
+}
+
 // Watches one SDK message for Task* tool activity, returning whether
 // row.tasks changed. Shared by the live stream and history-seed path.
 // Stashes Task* tool_use blocks so the matching tool_result - a separate
@@ -1303,11 +1401,11 @@ function deriveTaskUpdate(row, message) {
   if (message.type === 'assistant' && message.message && Array.isArray(message.message.content)) {
     for (const block of message.message.content) {
       if (block.type !== 'tool_use') continue;
-      if (block.name === 'TaskCreate') row.pendingTaskOps.set(block.id, { kind: 'create', input: block.input || {} });
-      else if (block.name === 'TaskUpdate') row.pendingTaskOps.set(block.id, { kind: 'update', input: block.input || {} });
-      else if (block.name === 'TaskList') row.pendingTaskOps.set(block.id, { kind: 'list', input: {} });
+      if (block.name === 'TaskCreate') recordPendingTaskOp(row, block.id, { kind: 'create', input: block.input || {} });
+      else if (block.name === 'TaskUpdate') recordPendingTaskOp(row, block.id, { kind: 'update', input: block.input || {} });
+      else if (block.name === 'TaskList') recordPendingTaskOp(row, block.id, { kind: 'list', input: {} });
       else if (block.name === 'todo_write' || block.name === 'TodoWrite') {
-        row.pendingTaskOps.set(block.id, { kind: 'todos', input: block.input || {} });
+        recordPendingTaskOp(row, block.id, { kind: 'todos', input: block.input || {} });
       }
     }
   }
@@ -1351,7 +1449,7 @@ function applyTaskOp(row, op, resultBlock, data) {
     for (const todo of todos) {
       const id = todo.id || todo.content;
       if (!id) continue;
-      row.tasks.set(id, {
+      setTaskBounded(row, id, {
         id,
         subject: todo.content || todo.subject || String(id),
         status: grokTodoStatus(todo.status),
@@ -1371,7 +1469,7 @@ function applyTaskOp(row, op, resultBlock, data) {
     if (row.tasks.size > 0 && [...row.tasks.values()].every((t) => t.status === 'completed')) {
       row.tasks.clear();
     }
-    row.tasks.set(data.task.id, {
+    setTaskBounded(row, data.task.id, {
       id: data.task.id,
       subject: data.task.subject || op.input.subject || '',
       status: 'pending',
@@ -1393,9 +1491,13 @@ function applyTaskOp(row, op, resultBlock, data) {
     return true;
   }
   if (op.kind === 'list' && Array.isArray(data.tasks)) {
-    row.tasks = new Map(data.tasks.map((t) => [t.id, {
-      id: t.id, subject: t.subject, status: t.status, owner: t.owner || null, blockedBy: t.blockedBy || [],
-    }]));
+    row.tasks.clear();
+    for (const t of data.tasks) {
+      if (!t || !t.id) continue;
+      setTaskBounded(row, t.id, {
+        id: t.id, subject: t.subject, status: t.status, owner: t.owner || null, blockedBy: t.blockedBy || [],
+      });
+    }
     return true;
   }
   return false;
@@ -1548,7 +1650,7 @@ function scheduleAutoContinue(id) {
       row.autoContinueTimer = setTimeout(async () => {
         row.autoContinueTimer = null;
         await refreshRateLimits(id);
-        if (sessions.get(id) === row && row.autoContinue && row.rateLimitHit && !row.autoContinueTimer) scheduleAutoContinue(id);
+        if (sessions.get(id) === row && row.state !== 'closed' && row.autoContinue && row.rateLimitHit && !row.autoContinueTimer) scheduleAutoContinue(id);
       }, 60_000);
     }
     return;
@@ -1557,12 +1659,20 @@ function scheduleAutoContinue(id) {
   row.autoContinueTimer = setTimeout(() => {
     row.autoContinueTimer = null;
     // Re-check rather than trusting the closure: the checkbox may have been
-    // turned off, or the limit may already have cleared, in the time this
-    // timer sat waiting.
+    // turned off, the session may have closed, or the limit may already have
+    // cleared in the time this timer sat waiting.
+    if (sessions.get(row.id) !== row || row.state === 'closed') return;
     if (!row.autoContinue || !row.rateLimitHit) return;
+    let pushed;
+    try {
+      pushed = pushTurn(row, 'Continue'); // Must go through pushTurn, not handle.pushInput directly - see its comment
+    } catch (err) {
+      console.error(`[cockpit] auto-continue pushTurn failed for ${id}:`, err);
+      return;
+    }
+    if (pushed === null) return;
     row.rateLimitHit = null;
     row.chainOffer = false;
-    pushTurn(row, 'Continue'); // Must go through pushTurn, not handle.pushInput directly - see its comment
     broadcastSummary(id);
   }, delay);
 }
@@ -1717,11 +1827,12 @@ function handleError(id, err) {
   // and broadcast a ghost 'running' state.
   clearAutoContinueTimer(row);
   clearChainWatch(row);
-  // A Grok prompt failure ends the row here. If it was a rate limit and the
-  // user is away with automatic chaining on, hand the work on before the row
-  // disappears (a present user just sees the error; the row is dead, so there
-  // is nothing left to offer a button on).
-  if (row.provider !== 'claude' && looksLikeRateLimit(String((err && err.message) || err))) {
+  // Providers without native rate_limit_event can end the row on a prompt
+  // failure whose error text signals a rate limit. If the user is away with
+  // automatic chaining on, hand the work on before the row disappears (a
+  // present user just sees the error; the row is dead, so there is nothing
+  // left to offer a button on).
+  if (!getProvider(row.provider).capabilities.rateLimitEvents && looksLikeRateLimit(String((err && err.message) || err))) {
     const detail = String((err && err.message) || err);
     logChain(row, { event: 'limit-hit', detail });
     if (row.rateLimitAction === 'chain' && !row.chainedTo && presence.isAway(row.chainOptions.awayMinutes)) autoChain(row);
@@ -1760,15 +1871,22 @@ export function notifyClients(id, frame) {
   broadcast(id, frame);
 }
 
-function broadcast(id, payload) {
-  const row = sessions.get(id);
-  if (!row) return;
-  const data = JSON.stringify(payload);
-  for (const ws of row.clients) {
-    if (ws.readyState === ws.OPEN) ws.send(data);
+function sendRaw(ws, data) {
+  if (ws.readyState !== ws.OPEN) return;
+  try {
+    ws.send(data);
+  } catch {
+    // broken or closing socket — never abort sibling deliveries or throw out of callbacks
   }
 }
 
+function broadcast(id, payload) {
+  const row = sessions.get(id);
+  if (!row) return;
+  broadcastRow(row, payload);
+}
+
 function send(ws, payload) {
-  if (ws.readyState === ws.OPEN) ws.send(JSON.stringify(payload));
+  if (ws.readyState !== ws.OPEN) return;
+  sendRaw(ws, JSON.stringify(payload));
 }

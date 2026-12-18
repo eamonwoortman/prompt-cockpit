@@ -1,7 +1,7 @@
 import { test, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { tmpdir } from 'node:os';
-import { fetchClaudeRateLimits, _resetCacheForTests } from '../src/claude-rate-limits.js';
+import { fetchClaudeRateLimits, readClaudeAccountLimits, _resetCacheForTests } from '../src/claude-rate-limits.js';
 import { resolveClaudeSubscription } from '../src/claude-subscriptions.js';
 import { useTestSubscriptionSettings } from './helpers/subscription-settings.mjs';
 
@@ -184,4 +184,10 @@ test('Claude turns reuse fresh account quota, then refresh it after 60 seconds',
   const launcher = await fetchClaudeRateLimits({ subscription: 'gmail', queryImpl() { throw new Error('must reuse the live account cache'); } });
   assert.equal(launcher, updated);
   assert.equal(reads, 2);
+});
+
+test('readClaudeAccountLimits returns null when SDK usage is null or undefined', async () => {
+  assert.equal(await readClaudeAccountLimits({ usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET: async () => null }), null);
+  assert.equal(await readClaudeAccountLimits({ usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET: async () => undefined }), null);
+  assert.equal(await readClaudeAccountLimits({ usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET: async () => ({ rate_limits_available: true }) }), null);
 });

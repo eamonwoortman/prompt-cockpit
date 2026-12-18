@@ -1,9 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, writeFile, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, mkdir, writeFile, readFile, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { readEnabledPlugins, setPluginEnabled } from '../src/plugin-settings.js';
+import { readEnabledPlugins, setPluginEnabled, InvalidPluginKeyError } from '../src/plugin-settings.js';
 
 async function makeTmpDir() {
   return mkdtemp(path.join(tmpdir(), 'cockpit-plugin-settings-'));
@@ -82,6 +82,52 @@ test('concurrent setPluginEnabled calls for different keys do not clobber each o
       setPluginEnabled(cwd, 'c@z', true),
     ]);
     assert.deepEqual(await readEnabledPlugins(cwd), { 'a@x': true, 'b@y': true, 'c@z': true });
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+test('setPluginEnabled rejects prototype-pollution and empty/non-string keys without writing', async () => {
+  const cwd = await makeTmpDir();
+  try {
+    for (const badKey of ['__proto__', 'constructor', 'prototype', '', '   ', null, undefined, 123, {}]) {
+      await assert.rejects(
+        () => setPluginEnabled(cwd, badKey, true),
+        (err) => err instanceof InvalidPluginKeyError && /invalid pluginKey/.test(err.message),
+      );
+    }
+    await assert.rejects(() => stat(path.join(cwd, '.claude', 'settings.local.json')), { code: 'ENOENT' });
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+test('readEnabledPlugins and setPluginEnabled sanitize poisoned prototype keys and non-object values on disk', async () => {
+  const cwd = await makeTmpDir();
+  try {
+    await mkdir(path.join(cwd, '.claude'), { recursive: true });
+    await writeFile(
+      path.join(cwd, '.claude', 'settings.local.json'),
+      '{"enabledPlugins":{"__proto__":{"polluted":true},"constructor":true,"prototype":false,"good@x":true}}',
+      'utf-8',
+    );
+    const readBack = await readEnabledPlugins(cwd);
+    assert.deepEqual(readBack, { 'good@x': true });
+    assert.equal(Object.hasOwn(readBack, '__proto__'), false);
+    assert.equal(Object.hasOwn(readBack, 'constructor'), false);
+    assert.equal(Object.hasOwn(readBack, 'prototype'), false);
+    assert.equal(({}).polluted, undefined);
+
+    const updated = await setPluginEnabled(cwd, 'other@y', false);
+    assert.deepEqual(updated, { 'good@x': true, 'other@y': false });
+    assert.equal(Object.hasOwn(updated, '__proto__'), false);
+
+    await writeFile(
+      path.join(cwd, '.claude', 'settings.local.json'),
+      JSON.stringify({ enabledPlugins: ['bad'] }),
+      'utf-8',
+    );
+    assert.deepEqual(await readEnabledPlugins(cwd), {});
   } finally {
     await rm(cwd, { recursive: true, force: true });
   }

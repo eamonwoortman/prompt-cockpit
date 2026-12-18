@@ -65,7 +65,9 @@ export function createDelegation({ sessions, pushTurn, broadcast, broadcastSumma
   // the reply to attach to (see relayDelegationResult). Same-cwd lookup
   // first, then falls back to any session in the same handshake-trust group.
   function resolveTarget(origin, targetName) {
-    return findByName(origin.cwd, targetName) || findTrustedByName(targetName);
+    const local = findByName(origin.cwd, targetName);
+    if (local && isSessionTrusted(local)) return local;
+    return findTrustedByName(targetName) || local;
   }
 
   // Follows the "is blocked waiting on" edges (row.awaitingOn, set while an
@@ -173,7 +175,7 @@ export function createDelegation({ sessions, pushTurn, broadcast, broadcastSumma
     const finalText = finalAnswerText(tag, message) || fullText;
     const wrapped = buildDelegatedHeader('result', targetRow.name || 'session', finalText, tag.task);
     const queueId = pushTurn(origin, wrapped); // not tagged - this is a plain turn for origin, not itself a delegation
-    if (fullText !== finalText) {
+    if (queueId !== null && fullText !== finalText) {
       const marker = {
         type: 'cockpit:delegate-full-trace',
         queueId,
@@ -202,11 +204,11 @@ export function createDelegation({ sessions, pushTurn, broadcast, broadcastSumma
 
   // Shared prose wrapper for both delegation directions. Header line stays
   // machine-parseable (stream-view.js's DELEGATED_HEADER_RE) so the UI can
-  // split a clean from-name/body for the bubble label. `sanitizeName` only
-  // guards the quoted name from a stray `"` breaking that regex; body text
-  // goes through unescaped, same low-severity risk any relay design has.
+  // split a clean from-name/body for the bubble label. `sanitizeName` keeps
+  // quotes, newlines, and control characters out of header fields so an
+  // injected name or multi-line task cannot break the header or delimiter.
   function buildDelegatedHeader(kind, name, body, task, { viaTool = false } = {}) {
-    const safeName = sanitizeName(name);
+    const safeName = sanitizeName(name) || 'session';
     // The sibling's own model chose to ask (its operator approved the tool
     // call), so claiming the operator typed this would be false - say what
     // actually happened and don't borrow the operator's authority for it.
@@ -243,7 +245,11 @@ export function createDelegation({ sessions, pushTurn, broadcast, broadcastSumma
   }
 
   function sanitizeName(s) {
-    return String(s).replace(/"/g, "'");
+    return String(s ?? '')
+      .replace(/"/g, "'")
+      .replace(/[\r\n\t\u2028\u2029]+/g, ' ')
+      .replace(/[\x00-\x1f\x7f]/g, '')
+      .trim();
   }
 
   // Watches one assistant message for delegated-turn text while this row

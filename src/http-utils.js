@@ -18,50 +18,86 @@ export class BodyTooLargeError extends Error {
   }
 }
 
-// A caller-supplied `maxBytes` (a route expecting larger bodies) drains an
-// oversized request rather than destroying it, so the caller can still answer
-// on the same connection; the default cap destroys the request.
-export async function readJsonBody(req, { maxBytes } = {}) {
-  const limit = maxBytes ?? MAX_BODY_BYTES;
-  const chunks = [];
-  let total = 0;
-  let tooLarge = false;
-  for await (const chunk of req) {
-    if (tooLarge) continue;
-    total += chunk.length;
-    if (total > limit) {
-      if (maxBytes == null) {
-        req.destroy();
-        throw new BodyTooLargeError('request body exceeds 1MB limit');
+export class InvalidJsonError extends Error {
+  constructor(message = 'invalid JSON body', { parseError = false } = {}) {
+    super(message);
+    this.status = 400;
+    this.statusCode = 400;
+    this.parseError = Boolean(parseError);
+  }
+}
+
+export function readJsonBody(req, maxBytes = MAX_BODY_BYTES) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let total = 0;
+    let settled = false;
+
+    const cleanup = () => {
+      req.removeListener('data', onData);
+      req.removeListener('end', onEnd);
+      req.removeListener('close', onClose);
+    };
+
+    const onData = (chunk) => {
+      if (settled) return;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      total += buf.length;
+      if (total > maxBytes) {
+        settled = true;
+        chunks.length = 0;
+        cleanup();
+        // Let the stream drain without buffering and without destroying the
+        // socket synchronously, so server.js can still write the 413 reply.
+        if (typeof req.resume === 'function') req.resume();
+        reject(new BodyTooLargeError(maxBytes === MAX_BODY_BYTES
+          ? 'request body exceeds 1MB limit'
+          : `request body too large (max ${maxBytes} bytes)`));
+        return;
       }
-      tooLarge = true;
-      chunks.length = 0;
-      continue;
-    }
-    chunks.push(chunk);
-  }
-  if (tooLarge) throw new BodyTooLargeError(`request body too large (max ${maxBytes} bytes)`);
-  if (chunks.length === 0) return {};
-  try {
-    const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
-    // A syntactically valid but non-object JSON body (`null`, `42`, `"x"`, an
-    // array) used to come back verbatim, and every route dereferences a field
-    // straight off this return value with no guard of its own (e.g.
-    // routes/sessions.js's `body.cwd`, routes/autopilot.js's
-    // validateAgainstProviders) - so a literal `null` body 500'd as a
-    // TypeError instead of 400ing like every other malformed body. Folding
-    // the guard in here, next to the JSON.parse that already special-cases
-    // failure, makes it safe everywhere at once instead of one call site at
-    // a time.
-    //
-    // Invariant this creates: every caller gets back a plain object or {},
-    // never a list or a scalar. A route whose body is legitimately an array
-    // or a bare value cannot use this helper as-is - it would silently lose
-    // that payload to the {} fallback - and needs its own parse instead.
-    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
-  } catch {
-    return {};
-  }
+      chunks.push(buf);
+    };
+
+    const onEnd = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      req.removeListener('error', onError);
+      const raw = Buffer.concat(chunks).toString('utf8');
+      if (!raw.trim()) return resolve({});
+      let parsed;
+      try {
+        parsed = JSON.parse(raw);
+      } catch {
+        return reject(new InvalidJsonError('invalid JSON body', { parseError: true }));
+      }
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        return reject(new InvalidJsonError('JSON body must be an object'));
+      }
+      resolve(parsed);
+    };
+
+    const onClose = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      req.removeListener('error', onError);
+      reject(new Error('request closed before body completed'));
+    };
+
+    const onError = (err) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      req.removeListener('error', onError);
+      reject(err);
+    };
+
+    req.on('data', onData);
+    req.on('end', onEnd);
+    req.on('close', onClose);
+    req.on('error', onError);
+  });
 }
 
 export function respondJson(res, status, body) {

@@ -70,6 +70,9 @@ async function doFetch(claudeBin, execFileImpl, subscription) {
   } catch {
     throw new Error('unexpected output from claude -p "/usage" (not JSON)');
   }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('unexpected output from claude -p "/usage" (expected JSON object)');
+  }
   if (parsed.is_error) throw new Error(parsed.result || 'claude -p "/usage" reported an error');
   return { text: parsed.result || '', fetchedAtMs: Date.now() };
 }

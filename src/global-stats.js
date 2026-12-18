@@ -6,7 +6,8 @@
 // rollout JSONL under ~/.codex/sessions (with thread/list activity as a
 // fallback for records that are no longer on disk), and Antigravity
 // transcripts under ~/.gemini/antigravity-cli/brain.
-import { createReadStream, readFileSync, realpathSync } from 'node:fs';
+import { createReadStream } from 'node:fs';
+import { readFile, realpath } from 'node:fs/promises';
 import { createInterface } from 'node:readline';
 import { homedir } from 'node:os';
 import path from 'node:path';
@@ -23,10 +24,10 @@ import { cachedScan, mapWithConcurrency, DEFAULT_SCAN_CONCURRENCY } from './scan
 
 // The login a config dir is signed into. Claude Code keeps it in .claude.json
 // inside the config dir, except for the stock ~/.claude, whose file is ~/.claude.json.
-function loginUuid(id, configDir, env, home) {
+async function loginUuid(id, configDir, env, home) {
   const dir = id === 'default' && !env.CLAUDE_CONFIG_DIR ? home : configDir;
   try {
-    return JSON.parse(readFileSync(path.join(dir, '.claude.json'), 'utf8')).oauthAccount?.accountUuid || null;
+    return JSON.parse(await readFile(path.join(dir, '.claude.json'), 'utf8')).oauthAccount?.accountUuid || null;
   } catch {
     return null;
   }
@@ -36,20 +37,20 @@ function loginUuid(id, configDir, env, home) {
 // toward the totals too. Deduped by real path: accounts sharing a dir (directly
 // or through a symlink) are scanned once and listed together, with each one's
 // login uuid so sessions can be credited to their owner.
-export function claudeProjectsDirs(subscriptions, { env = process.env, home = homedir() } = {}) {
+export async function claudeProjectsDirs(subscriptions, { env = process.env, home = homedir() } = {}) {
   const byDir = new Map();
   for (const { id, configDir } of subscriptions) {
     let dir = path.join(configDir, 'projects');
-    try { dir = realpathSync(dir); } catch { /* not created yet */ }
+    try { dir = await realpath(dir); } catch { /* not created yet */ }
     if (!byDir.has(dir)) byDir.set(dir, { dir, accounts: [], owners: {} });
     const entry = byDir.get(dir);
     entry.accounts.push(id);
-    entry.owners[id] = loginUuid(id, configDir, env, home);
+    entry.owners[id] = await loginUuid(id, configDir, env, home);
   }
   return [...byDir.values()];
 }
 
-function defaultProjectsDirs() {
+async function defaultProjectsDirs() {
   return claudeProjectsDirs(safeListClaudeSubscriptions().subscriptions);
 }
 
@@ -61,6 +62,11 @@ function creditedAccounts(accounts, owners, accountUuid) {
 }
 
 const RANGE_DAYS = { '7d': 7, '30d': 30, all: null };
+export const STATS_RANGES = Object.keys(RANGE_DAYS);
+
+function normalizeRange(range) {
+  return typeof range === 'string' && Object.hasOwn(RANGE_DAYS, range) ? range : 'all';
+}
 
 function dayKey(ts) {
   const d = new Date(ts);
@@ -136,7 +142,7 @@ async function scanSessionFile(filePath) {
 // Pure aggregation over already-scanned sessions - split out from
 // computeGlobalStats so it's unit-testable without touching the filesystem.
 export function aggregateGlobalStats(sessionScans, { range = 'all', now = Date.now() } = {}) {
-  const rangeDays = RANGE_DAYS[range] ?? null;
+  const rangeDays = RANGE_DAYS[normalizeRange(range)];
   const cutoff = rangeDays ? now - rangeDays * 86400000 : null;
 
   const dailyCounts = new Map(); // dayKey -> assistant-message count
@@ -156,6 +162,7 @@ export function aggregateGlobalStats(sessionScans, { range = 'all', now = Date.n
   let totalOutput = 0;
   let totalCacheRead = 0;
   let totalCacheWrite = 0;
+  let totalCostUsd = 0;
   let sessionsInRange = 0;
   let longestSessionMs = 0;
 
@@ -223,13 +230,14 @@ export function aggregateGlobalStats(sessionScans, { range = 'all', now = Date.n
       totalCacheWrite += cacheWrite;
       if (row.model) modelTokens.set(row.model, (modelTokens.get(row.model) || 0) + input + output);
 
-      if (row.model) {
-        const info = costForUsage(row.model, row.usage);
+      {
+        const info = costForUsage(row.model || null, row.usage);
         // info is only null when row.usage itself is missing now - an
         // unpriced model still returns its real token breakdown (cost:
         // null), so it stays in the per-model table with a $0 cost line
         // instead of getting excluded from it entirely.
         if (info) {
+          if (row.model) {
           const m = perModelStats.get(row.model)
             || { model: row.model, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, costUsd: 0, calls: 0 };
           m.inputTokens += info.inputTokens;
@@ -240,6 +248,8 @@ export function aggregateGlobalStats(sessionScans, { range = 'all', now = Date.n
           else m.costUsd += info.cost;
           m.calls += 1;
           perModelStats.set(row.model, m);
+          }
+          if (info.cost != null) totalCostUsd += info.cost;
           if (provider && perProvider[provider]) {
             perProvider[provider].inputTokens += info.inputTokens;
             perProvider[provider].outputTokens += info.outputTokens;
@@ -267,7 +277,7 @@ export function aggregateGlobalStats(sessionScans, { range = 'all', now = Date.n
     // a cost table.
     .filter((m) => m.totalTokens > 0)
     .sort((a, b) => b.costUsd - a.costUsd);
-  const totalCostUsd = perModel.reduce((sum, m) => sum + m.costUsd, 0);
+
 
   return {
     dailyCounts: Object.fromEntries(dailyCounts),
@@ -327,6 +337,7 @@ function computeStreaks(sortedDayKeys, now) {
 // `projectsDir` is the real default, so tests passing their own dir always
 // get a fresh scan.
 const STATS_CACHE_TTL_MS = 15_000;
+const MAX_STATS_CACHE_ENTRIES = 16;
 const statsCache = new Map(); // range -> { result, atMs }
 const statsInFlight = new Map(); // range -> Promise
 
@@ -338,29 +349,31 @@ const statsInFlight = new Map(); // range -> Promise
 // once anything has been cached once) but kicks a background refresh,
 // deduped against any refresh already in flight. Only a key with no cached
 // value at all blocks on the real scan - there's nothing else to serve.
-export async function getCachedStats(cache, inFlight, key, ttlMs, scanFn, now = Date.now()) {
+export async function getCachedStats(cache, inFlight, key, ttlMs, scanFn, now = Date.now(), maxEntries = MAX_STATS_CACHE_ENTRIES) {
   const hit = cache.get(key);
   if (hit) {
     if (now - hit.atMs < ttlMs) return hit.result;
-    scheduleBackgroundRefresh(cache, inFlight, key, scanFn);
+    scheduleBackgroundRefresh(cache, inFlight, key, scanFn, maxEntries);
     return hit.result;
   }
   const pending = inFlight.get(key);
   if (pending) return pending;
-  return trackRefresh(cache, inFlight, key, scanFn);
+  return trackRefresh(cache, inFlight, key, scanFn, maxEntries);
 }
 
-function scheduleBackgroundRefresh(cache, inFlight, key, scanFn) {
+function scheduleBackgroundRefresh(cache, inFlight, key, scanFn, maxEntries = MAX_STATS_CACHE_ENTRIES) {
   if (inFlight.has(key)) return; // a refresh for this key is already running
   // Fire-and-forget: nothing is awaiting this branch, and a failed
   // background refresh just leaves the existing stale value in place for
   // the next request to retry, rather than surfacing an error nobody asked
   // for right now.
-  trackRefresh(cache, inFlight, key, scanFn).catch(() => {});
+  trackRefresh(cache, inFlight, key, scanFn, maxEntries).catch(() => {});
 }
 
-function trackRefresh(cache, inFlight, key, scanFn) {
+function trackRefresh(cache, inFlight, key, scanFn, maxEntries = MAX_STATS_CACHE_ENTRIES) {
   const tracked = scanFn().then((result) => {
+    if (cache.has(key)) cache.delete(key);
+    while (cache.size >= maxEntries) cache.delete(cache.keys().next().value);
     cache.set(key, { result, atMs: Date.now() });
     return result;
   }).finally(() => inFlight.delete(key));
@@ -421,10 +434,11 @@ export async function computeGlobalStats(projectsDirArg, {
   range = 'all', now = Date.now(), grokSessionsDir, scanCodexSessions, antigravityDataDir: agyDirArg,
   hidden: hiddenArg,
 } = {}) {
+  const normalizedRange = normalizeRange(range);
   const isDefault = projectsDirArg === undefined;
   const hidden = hiddenArg ?? (isDefault ? await readHiddenAccounts() : []);
   const shown = (provider) => !hidden.includes(provider);
-  const projectsDir = !isDefault ? projectsDirArg : shown('claude') ? defaultProjectsDirs() : [];
+  const projectsDir = !isDefault ? projectsDirArg : shown('claude') ? await defaultProjectsDirs() : [];
   const grokDir = !shown('grok') ? null : grokSessionsDir === undefined
     ? (isDefault ? grokSessionsRoot() : null)
     : grokSessionsDir;
@@ -438,7 +452,7 @@ export async function computeGlobalStats(projectsDirArg, {
     const scans = (await scanAllProviders(projectsDir, grokDir, codexScan, agyDir))
       .filter((scan) => scan.provider !== 'claude' || (shown('claude') && !isHiddenClaudeScan(scan, hidden)));
     return {
-      ...aggregateGlobalStats(scans, { range, now: at }),
+      ...aggregateGlobalStats(scans, { range: normalizedRange, now: at }),
       hiddenProviders: STATS_PROVIDERS.filter((id) => !shown(id)),
     };
   };
@@ -453,6 +467,6 @@ export async function computeGlobalStats(projectsDirArg, {
   // route never passes an explicit `now` and the blocking first-ever-call
   // path runs immediately anyway.
   // Keyed by the hidden list too, so toggling an account never serves the old totals.
-  const key = JSON.stringify([range, hidden]);
+  const key = JSON.stringify([normalizedRange, hidden]);
   return getCachedStats(statsCache, statsInFlight, key, STATS_CACHE_TTL_MS, () => aggregate(Date.now()), now);
 }

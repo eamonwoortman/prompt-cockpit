@@ -52,7 +52,7 @@ export function initStatsPanel({ el }) {
       parts.push(contextBar(context));
     }
     if (usage.unpriced && usage.unpriced.length) {
-      parts.push(`<span class="stat-warn" title="No pricing entry for: ${usage.unpriced.join(', ')} - cost shown may be understated">⚠ unpriced model</span>`);
+      parts.push(`<span class="stat-warn" title="No pricing entry for: ${escapeHtml(usage.unpriced.join(', '))} - cost shown may be understated">⚠ unpriced model</span>`);
     }
     // Best-effort plan quota from the provider adapter. It is absent when the
     // provider/account cannot report limits, and never affects token/cost

@@ -9,9 +9,40 @@ import {
 } from './antigravity-acp.js';
 
 const DEFAULT_TIMEOUT_MS = 30_000;
+const DEFAULT_MAX_BUFFER_BYTES = 1024 * 1024;
 
 export function antigravityDataDir() {
   return process.env.AGY_APP_DATA_DIR || path.join(homedir(), '.gemini', 'antigravity-cli');
+}
+
+function findMatchingJsonEnd(text, start) {
+  const open = text[start];
+  const close = open === '{' ? '}' : ']';
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  for (let i = start; i < text.length; i += 1) {
+    const ch = text[i];
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+    } else if (ch === open) {
+      depth += 1;
+    } else if (ch === close) {
+      depth -= 1;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
 }
 
 export function parseJsonOutput(text) {
@@ -20,13 +51,34 @@ export function parseJsonOutput(text) {
   try {
     return JSON.parse(trimmed);
   } catch {
-    const brace = trimmed.indexOf('{');
-    const bracket = trimmed.indexOf('[');
-    let start = -1;
-    if (brace >= 0 && (bracket < 0 || brace < bracket)) start = brace;
-    else if (bracket >= 0) start = bracket;
-    if (start < 0) throw new Error('agy produced no JSON');
-    return JSON.parse(trimmed.slice(start));
+    // Scan candidate `{`/`[` positions so `[INFO]`/`[warn]` prefixes don't
+    // trap parsing on their opening `[`.
+    for (let i = 0; i < trimmed.length; i += 1) {
+      const ch = trimmed[i];
+      if (ch !== '{' && ch !== '[') continue;
+      try {
+        return JSON.parse(trimmed.slice(i));
+      } catch {
+        // Keep scanning past log prefixes.
+      }
+    }
+    // Fallback when trailing log lines follow the JSON payload; require only
+    // whitespace after the closing delimiter on its line so inline log tags
+    // like `[123] starting` aren't parsed as JSON.
+    for (let i = 0; i < trimmed.length; i += 1) {
+      const ch = trimmed[i];
+      if (ch !== '{' && ch !== '[') continue;
+      const end = findMatchingJsonEnd(trimmed, i);
+      if (end < 0) continue;
+      const restOfLine = trimmed.slice(end + 1).split(/\r?\n/, 1)[0];
+      if (restOfLine.trim() !== '') continue;
+      try {
+        return JSON.parse(trimmed.slice(i, end + 1));
+      } catch {
+        // Not valid JSON; continue scanning.
+      }
+    }
+    throw new Error('agy produced no JSON');
   }
 }
 
@@ -40,6 +92,7 @@ export function runAntigravityCommand(args, {
   cwd,
   spawnImpl = spawn,
   timeoutMs = DEFAULT_TIMEOUT_MS,
+  maxBuffer = DEFAULT_MAX_BUFFER_BYTES,
   resolveBin,
 } = {}) {
   return new Promise((resolve, reject) => {
@@ -52,8 +105,10 @@ export function runAntigravityCommand(args, {
       windowsHide: true,
       shell: false,
     });
-    let stdout = '';
-    let stderr = '';
+    const streams = {
+      stdout: { text: '', bytes: 0 },
+      stderr: { text: '', bytes: 0 },
+    };
     let settled = false;
     const timer = setTimeout(() => {
       try { killAntigravityProcess(proc); } catch { /* already gone */ }
@@ -68,16 +123,30 @@ export function runAntigravityCommand(args, {
       else resolve(value);
     }
 
+    function appendChunk(streamName, chunk) {
+      if (settled) return;
+      const buf = streams[streamName];
+      const text = Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk);
+      const bytes = Buffer.isBuffer(chunk) ? chunk.length : Buffer.byteLength(text);
+      buf.bytes += bytes;
+      if (buf.bytes > maxBuffer) {
+        try { killAntigravityProcess(proc); } catch { /* already gone */ }
+        finish(new Error(`agy ${args.join(' ')} ${streamName} exceeded maxBuffer (${maxBuffer} bytes)`));
+        return;
+      }
+      buf.text += text;
+    }
+
     proc.on('error', (err) => finish(err));
-    proc.stdout?.on('data', (chunk) => { stdout += String(chunk); });
-    proc.stderr?.on('data', (chunk) => { stderr += String(chunk); });
+    proc.stdout?.on('data', (chunk) => appendChunk('stdout', chunk));
+    proc.stderr?.on('data', (chunk) => appendChunk('stderr', chunk));
     proc.on('close', (code) => {
       if (code !== 0) {
-        const detail = stderr.trim() || stdout.trim() || `exit ${code}`;
+        const detail = streams.stderr.text.trim() || streams.stdout.text.trim() || `exit ${code}`;
         finish(new Error(`agy ${args.join(' ')} failed: ${detail}`));
         return;
       }
-      finish(null, stdout);
+      finish(null, streams.stdout.text);
     });
   });
 }

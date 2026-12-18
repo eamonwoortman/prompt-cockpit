@@ -8,6 +8,7 @@ import { createInterface } from 'node:readline';
 import { antigravityDataDir } from './antigravity-cli.js';
 import { spawnAntigravityAgent, killAntigravityProcess } from './antigravity-acp.js';
 import { agyUpdateToMessages } from './antigravity-messages.js';
+import { coalesceAssistantMessages } from './grok-messages.js';
 
 const PACKAGE_VERSION = JSON.parse(
   readFileSync(new URL('../package.json', import.meta.url), 'utf8'),
@@ -25,6 +26,17 @@ export function normalizeAgyCwd(rawCwd, platform = process.platform) {
   return rawCwd;
 }
 
+function wireProcessFailure(connection, label) {
+  const { client, proc } = connection;
+  proc?.on('exit', (code) => {
+    const stderr = connection.getStderr?.();
+    client.rejectAll(new Error(`${label} exited ${code}${stderr ? `: ${stderr}` : ''}`));
+  });
+  proc?.on('error', (err) => {
+    client.rejectAll(err);
+  });
+}
+
 export async function listAntigravitySessions({
   connectImpl = spawnAntigravityAgent,
   killImpl = killAntigravityProcess,
@@ -32,6 +44,7 @@ export async function listAntigravitySessions({
   timeoutMs = ACP_HISTORY_TIMEOUT_MS,
 } = {}) {
   const connection = connectImpl({ cwd });
+  wireProcessFailure(connection, 'listAntigravitySessions');
   try {
     await connection.client.request('initialize', {
       protocolVersion: 1,
@@ -46,9 +59,10 @@ export async function listAntigravitySessions({
         sessionId: s.sessionId,
         cwd: normalizeAgyCwd(s.cwd),
         label: (typeof s.title === 'string' && s.title.trim()) ? s.title.trim() : s.sessionId,
-        mtime: s.updatedAt ? Date.parse(s.updatedAt) || 0 : 0,
+        mtimeMs: s.updatedAt ? Date.parse(s.updatedAt) || 0 : 0,
+        provider: 'antigravity',
       }))
-      .sort((a, b) => b.mtime - a.mtime);
+      .sort((a, b) => b.mtimeMs - a.mtimeMs);
   } catch {
     return [];
   } finally {
@@ -64,6 +78,7 @@ export async function fetchAntigravitySessionHistory(sessionId, cwd, {
 } = {}) {
   if (!sessionId) return [];
   const connection = connectImpl({ cwd: cwd || tmpdir() });
+  wireProcessFailure(connection, 'fetchAntigravitySessionHistory');
   const replayedUpdates = [];
   let loadedModel = null;
 
@@ -86,8 +101,6 @@ export async function fetchAntigravitySessionHistory(sessionId, cwd, {
     }, { timeoutMs });
     loadedModel = loaded?.models?.currentModelId || null;
     await connection.client.request('session/close', { sessionId }, { timeoutMs: 3000 }).catch(() => {});
-  } catch {
-    return [];
   } finally {
     connection.client.rejectAll(new Error('fetchAntigravitySessionHistory closed'));
     try { killImpl(connection.proc); } catch { /* already gone */ }
@@ -97,7 +110,7 @@ export async function fetchAntigravitySessionHistory(sessionId, cwd, {
   for (const update of replayedUpdates) {
     messages.push(...agyUpdateToMessages(update, sessionId, { model: loadedModel }));
   }
-  return messages;
+  return coalesceAssistantMessages(messages);
 }
 
 // One transcript per conversation, subagent conversations included.

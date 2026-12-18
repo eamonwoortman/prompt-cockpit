@@ -37,6 +37,13 @@ export async function readGrokAccountLimits({
   timeoutMs = 20_000,
 } = {}) {
   const connection = connectImpl({ cwd });
+  const onProcError = (err) => connection.client.rejectAll(err);
+  const onProcExit = (code) => {
+    const detail = connection.getStderr?.();
+    connection.client.rejectAll(new Error(`grok agent exited ${code}${detail ? `: ${detail}` : ''}`));
+  };
+  connection.proc?.on?.('error', onProcError);
+  connection.proc?.on?.('exit', onProcExit);
   let timer;
   const reading = (async () => {
     await connection.client.request('initialize', {
@@ -59,6 +66,8 @@ export async function readGrokAccountLimits({
     ]);
   } finally {
     clearTimeout(timer);
+    connection.proc?.off?.('error', onProcError);
+    connection.proc?.off?.('exit', onProcExit);
     try { connection.client.rejectAll(new Error('Grok usage lookup closed')); } catch { /* already gone */ }
     try { killImpl(connection.proc); } catch { /* already gone */ }
   }

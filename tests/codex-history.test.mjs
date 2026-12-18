@@ -288,3 +288,115 @@ test('Codex history reads full turns without starting or resuming a thread', asy
   assert.equal(messages[0].message.content[0].text, 'saved answer');
   assert.equal(messages[0].message.model, undefined);
 });
+
+test('scanCodexUsageSessions clones cached scans so repeated calls do not inflate rows or mutate cached entries', async () => {
+  _resetScanCache();
+  const root = await mkdtemp(path.join(tmpdir(), 'codex-cache-clone-'));
+  try {
+    const day = path.join(root, '2026', '09', '08');
+    await mkdir(day, { recursive: true });
+    const fileA = path.join(day, 'rollout-a.jsonl');
+    const fileB = path.join(day, 'rollout-b.jsonl');
+    const fileFallback = path.join(day, 'rollout-c.jsonl');
+
+    await writeFile(fileA, [
+      JSON.stringify({
+        timestamp: '2026-09-08T10:00:00.000Z',
+        type: 'session_meta',
+        payload: { session_id: 'shared-session' },
+      }),
+      JSON.stringify({
+        timestamp: '2026-09-08T10:01:00.000Z',
+        type: 'token_usage_record',
+        payload: { usage: { input_tokens: 100, output_tokens: 10 } },
+      }),
+    ].join('\n') + '\n');
+
+    await writeFile(fileB, [
+      JSON.stringify({
+        timestamp: '2026-09-08T10:02:00.000Z',
+        type: 'session_meta',
+        payload: { session_id: 'shared-session' },
+      }),
+      JSON.stringify({
+        timestamp: '2026-09-08T10:03:00.000Z',
+        type: 'token_usage_record',
+        payload: { usage: { input_tokens: 200, output_tokens: 20 } },
+      }),
+    ].join('\n') + '\n');
+
+    await writeFile(fileFallback, JSON.stringify({
+      timestamp: '2026-09-08T09:00:00.000Z',
+      type: 'session_meta',
+      payload: { session_id: 'fallback-session' },
+    }) + '\n');
+
+    let threadModel = 'gpt-5.4';
+    let threadUpdatedAt = Date.parse('2026-09-08T11:00:00.000Z') / 1000;
+    const manager = {
+      async request() {
+        return {
+          data: [
+            { id: 'shared-session', model: threadModel, createdAt: Date.parse('2026-09-08T09:59:00.000Z') / 1000, updatedAt: threadUpdatedAt },
+            { id: 'fallback-session', model: threadModel, createdAt: Date.parse('2026-09-08T09:00:00.000Z') / 1000, updatedAt: threadUpdatedAt },
+          ],
+        };
+      },
+    };
+
+    const first = await scanCodexUsageSessions(manager, { sessionsDir: root });
+    const firstShared = first.find((s) => s.sessionId === 'shared-session');
+    const firstFallback = first.find((s) => s.sessionId === 'fallback-session');
+    assert.equal(firstShared.rows.length, 2);
+    assert.equal(firstShared.rows[0].model, 'gpt-5.4');
+    assert.equal(firstFallback.rows[0].ts, threadUpdatedAt * 1000);
+
+    // Second call with different thread metadata must still see 2 rows (not 3+)
+    // and reflect the updated thread metadata rather than stale mutated cache.
+    threadModel = 'gpt-5.5';
+    threadUpdatedAt = Date.parse('2026-09-08T12:00:00.000Z') / 1000;
+    const second = await scanCodexUsageSessions(manager, { sessionsDir: root });
+    const secondShared = second.find((s) => s.sessionId === 'shared-session');
+    const secondFallback = second.find((s) => s.sessionId === 'fallback-session');
+    assert.equal(secondShared.rows.length, 2);
+    assert.equal(secondShared.rows[0].model, 'gpt-5.5');
+    assert.equal(secondShared.rows[1].model, 'gpt-5.5');
+    assert.equal(secondFallback.rows[0].ts, threadUpdatedAt * 1000);
+    assert.equal(secondFallback.rows[0].model, 'gpt-5.5');
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('scanCodexUsageFile skips null and primitive JSON lines without aborting the rollout file', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'codex-rollout-nonobject-'));
+  const filePath = path.join(root, 'rollout-nonobject.jsonl');
+  await writeFile(filePath, [
+    'null',
+    '123',
+    'true',
+    '"just a string"',
+    JSON.stringify({
+      timestamp: '2026-09-08T10:00:00.000Z',
+      type: 'session_meta',
+      payload: { session_id: 'thread-nonobject', base_instructions: { provenance: { model: 'gpt-5.4' } } },
+    }),
+    'null',
+    JSON.stringify({
+      timestamp: '2026-09-08T10:01:00.000Z',
+      type: 'token_usage_record',
+      payload: { usage: { input_tokens: 100, cached_input_tokens: 20, output_tokens: 15 } },
+    }),
+  ].join('\n') + '\n');
+
+  try {
+    const scan = await scanCodexUsageFile(filePath);
+    assert.equal(scan.sessionId, 'thread-nonobject');
+    assert.equal(scan.rows.length, 1);
+    assert.equal(scan.rows[0].model, 'gpt-5.4');
+    assert.equal(scan.rows[0].usage.input_tokens, 80);
+    assert.equal(scan.rows[0].usage.output_tokens, 15);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});

@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { foldFileEdits, segmentsToLines, parseUnifiedDiff, countLines, diffFromResponse, formatDiffSelection } from '../public/changes-model.js';
+import { foldFileEdits, segmentsToLines, parseUnifiedDiff, countLines, diffFromResponse, formatDiffSelection, writeContentLines, unquoteGitPath } from '../public/changes-model.js';
 
 const edit = (file_path, old_string, new_string) => ({ name: 'Edit', input: { file_path, old_string, new_string } });
 
@@ -95,4 +95,23 @@ test('diffFromResponse passes an OK body through and turns failures into errors'
   assert.equal((await diffFromResponse(reply(401, { error: 'invalid or missing session token' }))).error, 'invalid or missing session token');
   assert.equal((await diffFromResponse(reply(500, { message: 'x' }))).error, 'HTTP 500');
   assert.equal((await diffFromResponse(reply(502, undefined))).error, 'HTTP 502');
+});
+
+test('unquoteGitPath handles a dangling trailing backslash without emitting "undefined"', () => {
+  assert.equal(unquoteGitPath('"b/foo\\"'), 'b/foo\\');
+  assert.equal(unquoteGitPath('"b/a\\tb\\\\"'), 'b/a\tb\\');
+});
+
+test('Write line counts match writeContentLines and segmentsToLines across trailing-newline and empty inputs', () => {
+  for (const [content, expectedAdded] of [
+    ['one\ntwo\n', 2],
+    ['one\ntwo', 2],
+    ['\n', 1],
+    ['', 0],
+  ]) {
+    assert.equal(writeContentLines(content).length, expectedAdded);
+    const segCount = countLines(segmentsToLines([{ old: null, new: content }]));
+    assert.equal(segCount.added, expectedAdded, `segmentsToLines mismatch for ${JSON.stringify(content)}`);
+    assert.equal(segCount.removed, 0);
+  }
 });

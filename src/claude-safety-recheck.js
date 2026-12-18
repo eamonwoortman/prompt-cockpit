@@ -17,17 +17,17 @@ function callKey({ tool_name: toolName, tool_input: toolInput }) {
 
 // Bounds the loop when the model keeps re-wording a refused call.
 const MAX_NOTES_PER_TURN = 3;
+// Bounds the remembered refused-call keys in long-running sessions.
+const MAX_REFUSED_KEYS = 200;
 
 export function createSafetyRecheck({ getMode, setCliMode, onRestoreError }) {
   const calls = new Map(); // tool_use_id -> key, until its batch resolves
   const refused = new Set(); // keys to evaluate in `default` next time
   const owedNotes = new Map(); // agent id ('' = main thread) -> refused tool_use_id
   let notesThisTurn = 0;
-  let downgradedFor = null; // tool_use_id currently evaluated in `default`
+  const downgradedIds = new Set(); // tool_use_ids currently evaluated in `default`
 
-  async function restore() {
-    if (downgradedFor === null) return;
-    downgradedFor = null;
+  async function restoreMode() {
     try {
       await setCliMode(getMode());
     } catch (err) {
@@ -35,24 +35,40 @@ export function createSafetyRecheck({ getMode, setCliMode, onRestoreError }) {
     }
   }
 
+  async function restore(toolUseId) {
+    if (toolUseId !== undefined) {
+      if (!downgradedIds.delete(toolUseId) || downgradedIds.size > 0) return;
+      await restoreMode();
+      return;
+    }
+    if (downgradedIds.size === 0) return;
+    downgradedIds.clear();
+    await restoreMode();
+  }
+
   return {
     // True while the CLI is in `default` although the session is in auto.
-    isDowngraded: () => downgradedFor !== null,
-    isDowngradedFor: (toolUseId) => downgradedFor !== null && downgradedFor === toolUseId,
+    isDowngraded: () => downgradedIds.size > 0,
+    isDowngradedFor: (toolUseId) => downgradedIds.has(toolUseId),
     restore,
-    // An interrupted turn never reaches PostToolBatch, so restore here too.
+    // An interrupted turn never reaches PostToolBatch, so restore and clear per-turn state here too.
     endTurn() {
       notesThisTurn = 0;
+      calls.clear();
+      owedNotes.clear();
       return restore();
     },
     // The operator picked a mode themselves; there is nothing left to restore.
-    cancel() { downgradedFor = null; },
+    cancel() { downgradedIds.clear(); },
 
     noteDenied(message) {
       if (message.decision_reason_type !== 'safetyCheck' || getMode() !== 'auto') return;
       const key = calls.get(message.tool_use_id);
       // Only ask for one retry per call, so a failed recheck cannot loop.
       if (!key || refused.has(key)) return;
+      if (refused.size >= MAX_REFUSED_KEYS) {
+        refused.delete(refused.values().next().value);
+      }
       refused.add(key);
       owedNotes.set(message.agent_id || '', message.tool_use_id);
     },
@@ -61,11 +77,11 @@ export function createSafetyRecheck({ getMode, setCliMode, onRestoreError }) {
       const key = callKey(input);
       calls.set(input.tool_use_id, key);
       if (refused.has(key) && getMode() === 'auto') {
-        downgradedFor = input.tool_use_id;
+        downgradedIds.add(input.tool_use_id);
         try {
           await setCliMode('default');
         } catch (err) {
-          downgradedFor = null;
+          downgradedIds.delete(input.tool_use_id);
           throw err;
         }
       }
@@ -74,7 +90,11 @@ export function createSafetyRecheck({ getMode, setCliMode, onRestoreError }) {
 
     async postToolBatch(input) {
       const ids = (input.tool_calls || []).map((call) => call.tool_use_id);
-      if (ids.includes(downgradedFor)) await restore();
+      let removed = false;
+      for (const id of ids) {
+        if (downgradedIds.delete(id)) removed = true;
+      }
+      if (removed && downgradedIds.size === 0) await restoreMode();
       for (const id of ids) calls.delete(id);
       const agent = input.agent_id || '';
       const owed = owedNotes.get(agent);

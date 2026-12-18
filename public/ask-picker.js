@@ -59,7 +59,8 @@ export function initAskPicker({ textarea, dropdown, listSessions, getSelfId, get
     try {
       sessions = await listSessions();
     } catch {
-      return close();
+      if (my === gen) close();
+      return;
     }
     if (my !== gen) return;
 
@@ -150,6 +151,7 @@ export function initAskPicker({ textarea, dropdown, listSessions, getSelfId, get
   }
 
   function close() {
+    gen++;
     dropdown.classList.remove('show');
     dropdown.innerHTML = '';
     items = [];

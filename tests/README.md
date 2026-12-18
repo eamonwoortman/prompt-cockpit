@@ -1,9 +1,9 @@
 # Tests
 
-`npm test` runs every `tests/*.test.mjs` file (40+ and growing - see the
+`npm test` runs every `tests/*.test.mjs` file (85+ and growing - see the
 directory listing rather than a hand-maintained list here, which drifted
 stale in an earlier version of this doc) via Node's built-in test runner.
-Fast, free, no network calls, no Claude/Grok/Codex CLI spawned - the
+Fast, free, no network calls, no Claude/Grok/Codex/Antigravity CLI spawned - the
 registry tests inject a stubbed `startSessionImpl`, and `session.test.mjs`
 injects a stubbed `queryImpl` (same pattern, one level deeper -
 `startSession` now takes it the same way `createSession` takes
@@ -72,16 +72,18 @@ accumulate but get flagged in `usage.unpriced` instead of costing silently
 at $0.
 
 **Not covered by unit tests, hand-verified only:** `refreshContextUsage`'s
-`getContextUsage()` round trip (same tradeoff as `rewind()`/
-`loadEarlierHistory()` - it calls the SDK's `Query` handle directly, not
-through an injectable stub) and everything client-side in
-`public/stats-panel.js`/`public/history-pane.js` (real websocket messages,
-DOM rendering). Verified by hand per the plan's MVP4 Verification section:
-cost/tokens/context percentage track a live turn and the header strip
-updates as it runs; two sessions open at once each show their own numbers;
-`/api/history/:sessionId` renders a past (non-resumed) session read-only
-via the resume list's "View" button, with no rewind affordance since
-there's no live registry row backing it.
+`getContextUsage()` round trip and `loadEarlierHistory()`'s `getSessionMessages`
+round trip (both call the SDK's `Query`/storage functions directly rather than
+through an injectable stub; `src/rewind.js` now takes an injectable `storageOp`
+and is covered by `rewind.test.mjs`). In the frontend, `stats-panel.js`
+formatting/thresholds/XSS escaping and `history-pane.js` missing-`cwd` guards
+and Blob export are now unit-tested in `frontend-criticals.test.mjs` and
+`frontend-panels.test.mjs`, while live WebSocket updates and full browser
+rendering remain hand-verified: cost/tokens/context percentage track a live
+turn and the header strip updates as it runs; two sessions open at once each
+show their own numbers; `/api/history/:sessionId` renders a past (non-resumed)
+session read-only via the resume list's "View" button, with no rewind affordance
+since there's no live registry row backing it.
 
 ## Auto-compact status precision
 
@@ -137,10 +139,11 @@ content-disposition headers and its graceful-empty behavior on an unknown
 session id (same as the underlying SDK read - it doesn't throw, so neither
 does this route).
 
-**Not covered by unit tests, hand-verified only:** `#copyLastBtn`/
-`#exportBtn` (`public/app.js`) and the history pane's export link
-(`public/history-pane.js`). Verified via Playwright against this session's
-own real transcript: the export link's href carries the right session
+**Not covered by unit tests, hand-verified only:** `#copyLastBtn` (`public/app.js`).
+`#exportBtn` and `public/history-pane.js` Blob-based markdown export (without
+`?op=`) and missing-`cwd` guards are covered by `frontend-criticals.test.mjs`
+and `frontend-panels.test.mjs`. Verified via Playwright against this session's
+own real transcript: the export fetch carries the right session
 id/cwd/provider and downloading it returns real transcript content with
 the correct headers; copy-last-reply reads the *last* `.msg.assistant
 .body` node specifically (not the first) and writes its exact text to the
@@ -192,7 +195,7 @@ text, not markup, both in prose and inside inline code spans.
 integration in `stream-view.js` (that assistant text blocks and delegated
 `/ask` replies get run through `renderMarkdown` and mounted under
 `.markdown-body`; tool args/results/thinking/plain user messages do not)
-and the CSS in `style.css` (`.markdown-body p`'s `white-space: pre-wrap`,
+and the CSS in `style-transcript.css` (`.markdown-body p`'s `white-space: pre-wrap`,
 which is what makes multi-line paragraphs break visually - the renderer
 itself just joins lines with `\n` and relies on that CSS, so a
 soft-break-vs-hard-break distinction was deliberately not implemented; see
@@ -250,18 +253,17 @@ invalid `alwaysAllow` value, 404 on an unknown approval requestId, and that
 `alwaysAllow: 'project'` persists a rule to `settings.local.json` while
 `'session'` does not.
 
-**Not covered by unit tests, hand-verified only (partially):** the approval
-banner's `<select>` and the Settings modal's revoke list
-(`public/app.js`/`index.html`) - Playwright confirmed both render with the
-correct structure (the select's three options, the rules-list container).
-The full live flow (choosing "always in this project" on a real approval,
-seeing it land in the Settings list, revoking it) is not hand-verified
-live - reaching a real approval prompt requires a live CLI session
-mid-tool-call, which isn't a quick manual pass - but every step of that
-flow's server-side logic (scope persistence, the list GET, the revoke
-DELETE) is exercised by the integration tests above against the real
-`server.js` route dispatch, just with a stubbed session in place of a live
-CLI process.
+**Not covered by unit tests, hand-verified only (partially):** the live end-to-end
+flow against a real CLI session (choosing "always in this project" on a real
+approval, seeing it land in the Settings list, revoking it). The approval
+banner's `<select>` and question form live in `public/approval-panel.js`
+(`frontend-criticals.test.mjs` covers in-flight button disabling and error
+banners), and the Settings revoke list lives in `public/session-controls-panel.js`
+(`frontend-panels.test.mjs` covers rendering and revoking rules); Playwright
+also confirmed both render with the correct structure, and every step of the
+server-side flow (scope persistence, the list GET, the revoke DELETE) is
+exercised by the integration tests above against the real `server.js` route
+dispatch with a stubbed session.
 
 Root cause (found by an investigation agent, confirmed against the running
 process and the CLI's own tool definition): `AskUserQuestion` is an ordinary
@@ -281,10 +283,10 @@ under `acceptEdits` specifically, the mode most likely to have silently
 swallowed it), while every other tool's auto-allow behavior is unchanged
 (also directly tested, so the fix couldn't accidentally widen into "nothing
 auto-allows anymore"). **Not covered by unit tests, hand-verified only:**
-`public/app.js`'s `renderQuestionForm` (the actual question/option UI,
+`public/approval-panel.js`'s `renderQuestionForm` (the actual question/option UI,
 single- vs multi-select toggling, the free-text "Other" fallback, and that
-`answers` is built keyed by exact question text) - same client-side tradeoff
-as the rest of this app. Verify by hand: trigger a real `AskUserQuestion`
+`answers` is built keyed by exact question text - `frontend-criticals.test.mjs`
+covers submit/skip disabling and failure notices). Verify by hand: trigger a real `AskUserQuestion`
 call and confirm the form renders with real options, an answer round-trips
 correctly, and Skip denies cleanly instead of parking.
 
@@ -333,10 +335,12 @@ connection auto-reconnects with backoff and catches up; two tabs on one
 session both render and either can send; an unfocused tab whose turn
 finishes shows the needs-attention favicon/title, cleared on refocus.
 
-**Not covered by unit tests:** `registry.rewind()` and `registry.loadEarlierHistory()`
-(both call SDK functions - `forkSession`, `getSessionMessages` - imported
-directly rather than dependency-injected like `startSessionImpl` is), and
-the live `canUseTool`/plan-mode wiring in `src/session.js` itself. Both
+**Not covered by unit tests:** `registry.loadEarlierHistory()`'s SDK
+`getSessionMessages` round trip (unlike `startSessionImpl` and `rewind.js`'s
+`storageOp`, it calls `getSessionMessages` directly without an injectable stub),
+and the live `canUseTool`/plan-mode wiring in `src/session.js` itself.
+(`src/rewind.js` is now unit-tested via `storageOp` in `rewind.test.mjs`,
+alongside `codex-rewind.test.mjs` and `grok-rewind.test.mjs`.) Both
 were verified by hand against a real session while building MVP2 - see the
 session.js comment above `canUseTool` for what was confirmed live (default
 mode auto-denies with no callback configured; `acceptEdits`/`bypassPermissions`
@@ -774,10 +778,10 @@ still runs on the target and its answer is discarded.
 model, whether Off works (always / only at low-high effort / never) and
 whether the 4k/10k/32k presets mean anything. Unit-tested in
 `thinking-rules.test.mjs`. The `thinking` and `effort` routes reject an Off
-or effort choice the rules block; the routes and the dropdown wiring in
-`public/app.js` (`applyThinkingRules`, the "thinking on (off ignored)" badge)
-are hand-verified only - no jsdom, and the route handlers have no test
-harness.
+or effort choice the rules block (`routes-coverage.test.mjs` and
+`server-auth.test.mjs` exercise HTTP route dispatch with stubbed sessions);
+the `public/app.js` dropdown wiring (`applyThinkingRules`, the "thinking on
+(off ignored)" badge) is hand-verified only - no jsdom.
 
 Three manual probes back the rules; none run in `npm test`, each costs a few
 cents, and from WSL they need Windows node (`node_modules` only holds the
@@ -802,20 +806,24 @@ Unit-tested:
   `/diff` replies become errors, never "No changes.") and the no-phantom-line
   rule for Write content ending in a newline.
 
-Hand-verified only (no jsdom): the source dropdown, file drilldown, Refresh
-button and the "Loading diff..." state in `detail-pane.js`. The session net
-diff is rebuilt from the edit calls, not read from disk, so edits made by
-Bash or outside the session only show under the Git sources.
+`frontend-panels.test.mjs` covers `detail-pane.js` Changes-tab scroll/focus/diff
+preservation, `followLive`, `showWorkspaceDiff` null guarding, and listener
+teardown. Hand-verified only: the full browser layout, source dropdown click-through,
+and Refresh button in `detail-pane.js`. The session net diff is rebuilt from the
+edit calls, not read from disk, so edits made by Bash or outside the session only
+show under the Git sources.
 
 ## Drop/paste uploads
 
 `uploads.test.mjs` covers `src/uploads.js`: filename sanitizing (path
 traversal, odd characters, length), the self-ignoring `.gitignore` in
-`.claude/cockpit-uploads/`, and the raw-body size cap.
+`.claude/cockpit-uploads/`, and the raw-body size cap. `routes-coverage.test.mjs`
+covers `POST /api/sessions/:id/upload` (auth, 413 over-limit, 400 empty body,
+symlink safety, and saving valid files), and `frontend-panels.test.mjs` covers
+`public/drop-target.js` caret preservation and session-switch token guards.
 
-**Hand-verified only (no jsdom):** `public/drop-target.js`'s paste/drop
-handlers and caret-span replacement, and the `POST /api/sessions/:id/upload`
-route wiring in `session-actions.js` (413 on over-limit, 400 on empty body).
+**Hand-verified only (no jsdom):** live browser drag/drop and clipboard paste
+interactions in `public/drop-target.js`.
 
 ## Tab title states and tool-call visibility
 
@@ -846,13 +854,12 @@ detection and its recovery, one in-flight chain per session, reset keeping the p
 the chain log, and `chain.js`'s session start (same folder, the folder's
 permission mode or inherit, accounts-used list passed on).
 
-**Hand-verified only:** `public/chain-ui.js` was exercised in a real browser
-against a synthetic session summary (list edit, add, remove, away button, the
-offer label, option fields). Not exercised: a real rate limit, a real
-cross-provider start, the Grok/Codex limit wording (neither CLI was installed
-when this was written), the presence pings from real tab activity, the chain
-log's rendering, and the `POST chain` / `POST chain-policy` / `GET chain-log`
-route wiring in `session-actions.js`.
+`routes-coverage.test.mjs` covers `POST chain` / `POST chain-policy` /
+`GET chain-log`, and `frontend-panels.test.mjs` covers `public/chain-ui.js`
+target encoding/decoding, state rendering, list editing, chain-now, and log
+loading. **Hand-verified only:** a real rate limit, a real cross-provider start,
+the Grok/Codex limit wording (neither CLI was installed when this was written),
+and the presence pings from real tab activity.
 
 ## `@` file picker triggering
 
@@ -861,15 +868,28 @@ route wiring in `session-actions.js`.
 Dropdown rendering and keyboard selection are hand-verified only.
 
 Git pull guard (`src/git-pull-guard.js`): `git-pull-guard.test.mjs` covers
-command recognition, the Claude hook and the server-wide switch. The Codex and
-Grok wiring, the popup and the settings checkbox are hand-verified only. The
-check reads command text, so scripts and aliases can get past it.
+command recognition, the Claude hook and the server-wide switch, and
+`routes-coverage.test.mjs` covers `/api/pull-guard`. `provider-guards.test.mjs`
+covers Codex, Grok, and Antigravity session enforcement; the popup and settings
+checkbox are hand-verified only. The check reads command text, so scripts and
+aliases can get past it.
+
+Git commit guard (`src/git-commit-guard.js`) and root-folder guard
+(`src/root-folder-guard.js`): `git-commit-guard.test.mjs` covers attribution
+blocking, scoped `/commit` validation, shell-wrapper unwrapping (`-c`/`-F`),
+git push detection, and global persistence in `~/.prompt-cockpit/settings.json`;
+`root-folder-guard.test.mjs` covers literal/PowerShell (`New-Item`, `ni`,
+`-Path`/`-Name`, quoted separators) directory checks. `provider-guards.test.mjs`
+verifies enforcement in Codex, Grok, and Antigravity sessions, and
+`routes-coverage.test.mjs` covers `/api/git-guard`.
 
 Command checks (`src/command-rules.js`): `command-rules.test.mjs` covers
-recognition, the server-wide switches and the Claude hooks. The Codex and Grok
-wiring, the dialog and the settings checkboxes are hand-verified only. Codex and
-Grok only see commands they ask permission for, and do not report background
-runs, so a backgrounded sleep sent for approval there is blocked too.
+recognition, the server-wide switches and the Claude hooks; `routes-coverage.test.mjs`
+covers `/api/command-rules`, and `provider-guards.test.mjs` covers Codex, Grok,
+and Antigravity session enforcement. The dialog and settings checkboxes are
+hand-verified only. Codex and Grok only see commands they ask permission for,
+and do not report background runs, so a backgrounded sleep sent for approval
+there is blocked too.
 
 ## Merge of main into feature/superagent (2026-12-10)
 
@@ -973,3 +993,93 @@ Unit-tested (all in `npm test`; the full run was 2571 tests, 0 failures, 3 skipp
 - Follow-ups to close the gaps the first pass left: `superagent-workflows.test.mjs` (a workflow prompt reached through a junction out of the workflow's folder resolves to null), `superagent-live-turn.test.mjs` (the companion block links only an http(s) url: no link for `javascript:`, `data:` or a missing url), `superagent-config.test.mjs` (`budget.perJobTokens` must be `null`, unset or a non-negative integer), `watch-only.test.mjs` (a refusal for a socket that already closed is dropped; the fake socket now carries `readyState`/`OPEN`).
 
 Not covered (no jsdom), and not yet checked in a browser: the Logs tab re-rendering its cached entries after a failed fetch (`autopilot-panel.js`), the pilot form keeping the saved provider and effort when it opens before `/api/providers` resolves (`autopilot-form.js`), the `?attach=` retry once the operator token is saved and the immediate companion poll on the capabilities frame (`app.js`), and errors that land after another job was selected staying off it (`superagent-view.js`). The POSIX process-group kill was only run through fakes on Windows; no real Grok or Codex CLI was spawned detached on Linux or macOS.
+
+## Merge of upstream main (2026-12-18)
+
+`upstream/main` (36 commits past the merge base `5f919fd`) was merged into `feature/superagent`, resolving 22 conflicted files. Test changes that came with it:
+
+- `server-shutdown.test.mjs`: the three `createShutdownHandler` tests and the `server.js` import were removed, since that second teardown path was left out (`shutdown.js` stays the one door, and `closeCodexAppServerManager` now runs as an after-close hook); the `closeAllSessions` and `closeCodexAppServerManager` tests stay.
+- `frontend-criticals.test.mjs`: `app.js` is read with CRLF folded to LF; the `sliceApp` end markers moved to `function targetValue(providerId, accountId)` and `adoptAttachedSession().then`; the keydown contexts carry `body.classList` and `isSupervisedWorker`, the `returnToLauncher` context `setWatchOnly`/`setLiveWorker`; the ARIA test now counts 4 tablists and includes `autopilotResizeHandle` (vertical), which gained `role="separator"`, and the auto-pilot tabs gained `aria-controls`.
+- `helpers/dom-stub.mjs` and the `file-picker.test.mjs` fake element gained `after(...nodes)`.
+- `session-registry.test.mjs`: the rate-limit `resetsAt` expectation adds upstream's `AUTO_CONTINUE_BUFFER_MS` (60 s).
+- `markdown.test.mjs`: both sides' tests kept.
+
+Full `npm test` after the merge: 2810 tests, 2799 pass, 7 fail, 4 skipped. All 7 also fail on plain `upstream/main` on the same Windows machine, in a separate worktree: `frontend-panels` stats-panel (the locale prints `$0,07`), `routes-coverage` upload and file-suggestions, `session-titles.test.mjs:297` and `uploads.test.mjs` (symlink creation gives `EPERM` without Developer Mode), the launcher quota endpoint in `server-auth`, and `listResumableSessions skips unreadable transcript files` (expects 1 entry, gets 2; Windows has no unreadable mode).
+
+Checked in a browser (Playwright against a temp-home Cockpit), before and again after the merge: the pilot form switches from the default to the saved `codex`/`high` once `/api/providers` resolves; a gated pilot moved to another folder shows the confirm dialog naming the new folder; the Logs tab keeps its cached rows when the logs fetch fails; `?attach=` retries once with the saved operator token (401 then 404) and not again; a failed Retry's error stays on its own job and does not land on the job selected meanwhile; Allow once locks both buttons while pending, sends one POST for a double click and unlocks after a failure; the companion block links an `http:` url but not `javascript:`; the stepper's Enter on a focused Back/Next/Edit moves one step and Edit does not submit; and the session page polls `/companion` within a few ms of the `cockpit:capabilities` frame and shows the Companion tab. Before the merge only, the API check that dismissing the gate confirm left the pilot's folder unchanged. Hand-checked with curl after the merge: unparseable JSON to `/api/autopilots` answers 400, and a non-object body to `POST /api/superagent/settings` answers 400 `ERR_INVALID_REQUEST`.
+
+## Antigravity
+
+- `antigravity.test.mjs` covers binary/shim resolution (`AGY_BIN`, Windows `.cmd`
+  `shell: true` fallback), safe arg checks, `parseAntigravityModels`, quota
+  conversion (`agyUsageToPanel`), mode mapping, `agyUpdateToMessages` /
+  `usageFromAgyResult` / `contextUsageFromAgyUpdate`, session listing/history
+  helpers, and pricing via `costForUsage`.
+- `antigravity-session.test.mjs` covers `startAntigravitySession` lifecycle:
+  init, model/effort/mode updates, `session/load` replay suppression while
+  preserving initial `usage_update`, `config_option_update` mode sync, turn
+  `lastContextUsage` reset, `sendNow` tail reordering, `resolveApproval`,
+  `supportedAgents`/`reconnectMcpServer`, and error/close guards.
+- `antigravity-modules.test.mjs` covers `antigravity-cli.js` (`parseJsonOutput`
+  log prefixes/trailing logs, `maxBuffer`), `antigravity-extensions.js`
+  (`@scope/name` plugins, `parseAgyMcpList`, CLI error surfacing, partial reload
+  counts), `antigravity-history.js` brain transcript discovery/parsing,
+  `antigravity-terminal-output.js`, and `antigravity-rate-limits.js`.
+
+## Rewind
+
+- `rewind.test.mjs` covers Claude `resolveTurnUuid`, `forkConversation` (via
+  injectable `storageOp`), `isSafeSessionId` enforcement, and `rewindFiles`.
+- `codex-rewind.test.mjs` covers `resolveCodexRewindTurn` and
+  `rewindCodexConversation` (dry-run preview, boundary verification, error
+  propagation, multi-prompt turn rejection).
+- `grok-rewind.test.mjs` covers `resolveGrokPromptIndex`.
+
+## Auth, shutdown & route coverage
+
+- `operator-auth.test.mjs` covers `tokensEqual`, `resolveOperatorToken` (env vs
+  persisted file vs minting), and `patchFetch` attaching `X-Cockpit-Operator`
+  only to same-origin `/api/` URLs while preserving `Request` headers.
+- `server-shutdown.test.mjs` covers `closeAllSessions` and
+  `closeCodexAppServerManager`. Teardown ordering, double Ctrl+C and the
+  safety exit are `shutdown.js`'s (`shutdown.test.mjs`); main's own
+  `createShutdownHandler` was dropped in the 2026-12-18 merge.
+- `routes-coverage.test.mjs` covers `src/routes/*` HTTP route behavior with
+  stubbed registry/deps: `/api/sessions/:id/upload`, `/chain` / `chain-policy` /
+  `chain-log`, `/api/stats`, `/api/hidden-accounts`, `/api/git-guard` /
+  `/api/pull-guard` / `/api/command-rules`, `/api/sessions/:id/terminal`,
+  `file-suggestions` / `file-size` symlink/traversal guards, per-provider
+  `effort` defaults, and `/mcp/:id` JSON-RPC 2.0 error envelopes.
+
+## Global stats, hidden accounts, terminal output & updates
+
+- `global-stats.test.mjs` covers `aggregateGlobalStats`, `computeStreaks`,
+  range filtering, `getCachedStats` staleness/dedupe/cache cap, and
+  `computeGlobalStats` across Claude accounts, Grok, Codex, and Antigravity
+  transcripts (plus `/api/stats` range validation).
+- `hidden-accounts.test.mjs` covers `hidden-accounts.js` visibility rules,
+  at-least-one-visible validation, stats/chain filtering, and mtime/size cache
+  invalidation against `server-settings.js`.
+- `plan-usage-panel.test.mjs` covers `public/plan-usage-panel.js` pure helpers
+  (`paceMark`, `weekShares`, `formatResetCountdown`, `oldestReadingMs`).
+- `terminal-output.test.mjs` covers `src/terminal-output.js` and
+  `createClaudeTerminalOutput` (eviction, UTF-8 multi-byte decoding, `older`
+  pagination on empty pages, concurrent compression) and
+  `agent-transcript.test.mjs` covers `src/agent-transcript.js` (non-object
+  `.meta.json` and malformed JSONL filtering).
+- `update-check.test.mjs` covers version comparison, 4h quiet-window caching,
+  snooze persistence, concurrent `check()` sharing, and non-object JSON probe
+  rejection.
+
+## Frontend criticals & panels (DOM stub)
+
+- `frontend-criticals.test.mjs` and `frontend-panels.test.mjs` use
+  `tests/helpers/dom-stub.mjs` (plus stubbed `fetch`/`WebSocket`/`localStorage`)
+  to test `app.js`, `stream-view.js`, `approval-panel.js`, `detail-pane.js`,
+  `stats-panel.js`, `history-pane.js`, `global-stats-panel.js`,
+  `plan-usage-panel.js`, `session-controls-panel.js`, `session-list-pane.js`,
+  `chain-ui.js`, `ask-picker.js`, `model-picker.js`, `list-panel.js`,
+  `mcp-panel.js`, `plugin-panel.js`, `settings.js`, `drop-target.js`,
+  `dir-browser.js`, `prompt-history.js`, `agent-liveness.js`, and `index.html`
+  WAI-ARIA attributes. Uncovered without jsdom: `turn-chart.js` SVG/slider DOM
+  interactions and full browser layout/focus behavior.

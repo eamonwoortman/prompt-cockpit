@@ -331,3 +331,24 @@ test('default options keep a malformed http link as an anchor', () => {
     '<p><a href="http://" target="_blank" rel="noopener noreferrer">x</a></p>',
   );
 });
+
+test('renderMarkdown bounds recursion on pathological sequential, nested inline, and deeply nested lists', () => {
+  // Thousands of sequential inline markers on one line (used to tail-recurse per marker)
+  const manyEscapes = Array.from({ length: 6000 }, () => '\\*x').join(' ');
+  const seqOut = html(manyEscapes);
+  assert.match(seqOut, /^<p>\*x \*x /);
+  assert.ok(seqOut.endsWith('*x</p>'));
+
+  // Deeply nested inline formatting (200 levels)
+  const nestedInline = `${'**'.repeat(200)}core${'**'.repeat(200)}`;
+  const inlineOut = html(nestedInline);
+  assert.match(inlineOut, /<strong>/);
+  assert.ok(inlineOut.includes('core'));
+
+  // Deeply nested lists (100 levels)
+  const nestedList = Array.from({ length: 100 }, (_, i) => `${'  '.repeat(i)}- item-${i}`).join('\n');
+  const listOut = html(nestedList);
+  assert.match(listOut, /^<ul>/);
+  assert.ok(listOut.includes('item-0'));
+  assert.ok(listOut.includes('item-99'));
+});

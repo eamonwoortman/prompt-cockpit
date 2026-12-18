@@ -85,6 +85,9 @@ export function createResultEpochTracker() {
     if (pendingCountHistory.length > MAX_PENDING_COUNT_HISTORY) pendingCountHistory.shift();
   }
 
+  // Oldest unconsumed turn (abandoned first, then pending) so a late
+  // FIFO message from an abandoned turn is stamped stale rather than
+  // attributed to a newly pushed live turn.
   function currentMeta() {
     return abandoned[0] || pending[0] || null;
   }
@@ -228,8 +231,11 @@ export function createResultEpochTracker() {
       recordPendingCount();
       return consumeMeta(meta || null);
     },
-    stamp(message) {
-      const meta = currentMeta();
+    clearAbandoned() {
+      abandoned.length = 0;
+    },
+    stamp(message, explicitMeta) {
+      const meta = explicitMeta !== undefined ? explicitMeta : currentMeta();
       if (meta && message && typeof message === 'object') {
         message._cockpitEpoch = meta.epoch;
         if (meta.queueId !== undefined) message._cockpitQueueId = meta.queueId;

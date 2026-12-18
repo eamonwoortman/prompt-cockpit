@@ -10,6 +10,7 @@ import { createInterface } from 'node:readline';
 import { getChildTracker, signalCliGroup, spawnCliOptions } from './child-tracker.js';
 
 const REQUEST_TIMEOUT_MS = 20 * 60 * 1000;
+const INITIALIZE_TIMEOUT_MS = 30 * 1000;
 const PACKAGE_VERSION = JSON.parse(
   readFileSync(new URL('../package.json', import.meta.url), 'utf8'),
 ).version;
@@ -128,21 +129,38 @@ export async function unwrapCodexShimAsync(command, {
   return null;
 }
 
-function resolveCodexSpawn(resolveBin = resolveCodexBin) {
-  const command = resolveBin();
-  return unwrapCodexShim(command) || { command, prefixArgs: [] };
+function fallbackSpawn(command, platform = process.platform) {
+  return {
+    command,
+    prefixArgs: [],
+    shell: platform === 'win32' && /\.(cmd|bat)$/i.test(command),
+  };
 }
 
-export async function resolveCodexSpawnAsync(resolveBin = resolveCodexBinAsync) {
+export function resolveCodexSpawn(resolveBin = resolveCodexBin, {
+  platform = process.platform,
+  unwrapShim = unwrapCodexShim,
+} = {}) {
+  const command = resolveBin();
+  const unwrapped = unwrapShim(command);
+  return unwrapped ? { ...unwrapped, shell: false } : fallbackSpawn(command, platform);
+}
+
+export async function resolveCodexSpawnAsync(resolveBin = resolveCodexBinAsync, {
+  platform = process.platform,
+  unwrapShim = unwrapCodexShimAsync,
+} = {}) {
   const command = await resolveBin();
-  return await unwrapCodexShimAsync(command) || { command, prefixArgs: [] };
+  const unwrapped = await unwrapShim(command);
+  return unwrapped ? { ...unwrapped, shell: false } : fallbackSpawn(command, platform);
 }
 
 export async function isCodexAvailable({ spawnImpl = spawn, resolveSpawn = resolveCodexSpawnAsync, timeoutMs = 5000 } = {}) {
   let command;
   let prefixArgs;
+  let shell;
   try {
-    ({ command, prefixArgs } = await resolveSpawn());
+    ({ command, prefixArgs, shell = false } = await resolveSpawn());
   } catch {
     return false;
   }
@@ -151,7 +169,7 @@ export async function isCodexAvailable({ spawnImpl = spawn, resolveSpawn = resol
     try {
       proc = spawnImpl(command, [...prefixArgs, '--version'], {
         windowsHide: true,
-        shell: false,
+        shell,
         stdio: 'ignore',
       });
     } catch {
@@ -173,6 +191,16 @@ export async function isCodexAvailable({ spawnImpl = spawn, resolveSpawn = resol
     proc.once('error', () => finish(false));
     proc.once('exit', (code) => finish(code === 0));
   });
+}
+
+function notifySubscribers(handlers, label, ...args) {
+  for (const handler of handlers) {
+    try {
+      handler(...args);
+    } catch (err) {
+      console.error(`[codex-app-server] ${label} handler error:`, err);
+    }
+  }
 }
 
 export function createCodexRpcClient({ writeLine, subscribeLine }) {
@@ -235,7 +263,7 @@ export function createCodexRpcClient({ writeLine, subscribeLine }) {
       const requestId = String(msg.params.requestId);
       if (activeServerRequests.has(requestId)) resolvedServerRequests.add(requestId);
     }
-    for (const handler of notificationHandlers) handler(msg.method, msg.params || {});
+    notifySubscribers(notificationHandlers, 'notification', msg.method, msg.params || {});
   }
 
   subscribeLine(handleLine);
@@ -243,19 +271,25 @@ export function createCodexRpcClient({ writeLine, subscribeLine }) {
   return {
     request(method, params = {}, { timeoutMs = REQUEST_TIMEOUT_MS } = {}) {
       const id = nextId++;
-      const promise = new Promise((resolve, reject) => {
+      return new Promise((resolve, reject) => {
         const timer = setTimeout(() => {
           if (!pending.has(id)) return;
           pending.delete(id);
           reject(new Error(`${method} timed out after ${timeoutMs}ms`));
         }, timeoutMs);
+        timer.unref?.();
         pending.set(id, {
           resolve: (value) => { clearTimeout(timer); resolve(value); },
           reject: (err) => { clearTimeout(timer); reject(err); },
         });
+        try {
+          send({ method, id, params });
+        } catch (err) {
+          pending.delete(id);
+          clearTimeout(timer);
+          reject(err);
+        }
       });
-      send({ method, id, params });
-      return promise;
     },
     notify(method, params = {}) {
       send({ method, params });
@@ -276,12 +310,12 @@ export function createCodexRpcClient({ writeLine, subscribeLine }) {
 }
 
 function spawnCodexAppServer({ spawnImpl = spawn, resolveSpawn = resolveCodexSpawn } = {}) {
-  const { command, prefixArgs } = resolveSpawn();
+  const { command, prefixArgs, shell = false } = resolveSpawn();
   const proc = spawnImpl(command, [...prefixArgs, 'app-server'], {
     env: process.env,
     stdio: ['pipe', 'pipe', 'pipe'],
     windowsHide: true,
-    shell: false,
+    shell,
     ...spawnCliOptions(),
   });
   proc.cliGroup = Boolean(spawnCliOptions().detached);
@@ -341,7 +375,7 @@ export function createCodexAppServerManager({ connectImpl = spawnCodexAppServer,
   let closed = false;
 
   const offNotification = connection.client.onNotification((method, params) => {
-    for (const handler of notificationHandlers) handler(method, params);
+    notifySubscribers(notificationHandlers, 'notification', method, params);
   });
   const offRequest = connection.client.onServerRequest(async (method, params, id) => {
     for (const handler of requestHandlers) {
@@ -351,7 +385,7 @@ export function createCodexAppServerManager({ connectImpl = spawnCodexAppServer,
     return { handled: false };
   });
 
-  const readyPromise = connection.client.request('initialize', { clientInfo: CLIENT_INFO })
+  const readyPromise = connection.client.request('initialize', { clientInfo: CLIENT_INFO }, { timeoutMs: INITIALIZE_TIMEOUT_MS })
     .then((result) => {
       connection.client.notify('initialized', {});
       return result;
@@ -372,7 +406,7 @@ export function createCodexAppServerManager({ connectImpl = spawnCodexAppServer,
     // app-server processes. The closed guard makes a later exit/error event
     // harmless and keeps this teardown one-shot.
     try { if (!signalCliGroup(connection.proc)) connection.proc?.kill?.(); } catch { /* already stopped */ }
-    for (const handler of closeHandlers) handler(err);
+    notifySubscribers(closeHandlers, 'close', err);
   }
 
   // A protocol-level initialize rejection leaves the child process alive but
@@ -461,7 +495,11 @@ export function getCodexAppServerManager(options) {
   return defaultManager;
 }
 
-export function _resetCodexAppServerManager() {
+export function closeCodexAppServerManager() {
   defaultManager?.close();
   defaultManager = null;
+}
+
+export function _resetCodexAppServerManager() {
+  closeCodexAppServerManager();
 }

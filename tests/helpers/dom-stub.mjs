@@ -85,6 +85,12 @@ class Element {
     return node;
   }
   prepend(...nodes) { this.children.unshift(...adopt(this, nodes)); }
+  // As in the DOM, a node with no parent ignores after().
+  after(...nodes) {
+    const parent = this.parentElement;
+    if (!parent) return;
+    parent.children.splice(parent.children.indexOf(this) + 1, 0, ...adopt(parent, nodes));
+  }
   replaceChildren(...nodes) {
     this.collapse();
     this.children = adopt(this, nodes);

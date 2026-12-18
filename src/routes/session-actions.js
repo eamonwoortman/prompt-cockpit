@@ -7,20 +7,21 @@ import * as registry from '../session-registry.js';
 import { PERMISSION_MODES } from '../permissions.js';
 import { readAllowRules, addAllowRule, removeAllowRule, formatRule } from '../permission-rules.js';
 import { setSessionTitle } from '../session-titles.js';
-import { setPluginEnabled, readEnabledPlugins } from '../plugin-settings.js';
-import { readGitGuardSettings, setGitGuardSettings, GIT_GUARD_MODES } from '../git-commit-guard.js';
+import { setPluginEnabled, readEnabledPlugins, isValidPluginKey, InvalidPluginKeyError } from '../plugin-settings.js';
+import { readGitGuardSettings, updateGitGuardSettings, InvalidGitGuardError } from '../git-commit-guard.js';
 import { setSessionDefaults } from '../session-defaults.js';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { fileSuggestions, workspaceDiff } from '../sdk-adapter.js';
-import { respondJson, readJsonBody, extractToken } from '../http-utils.js';
-import { readRawBody, saveUpload, UploadTooLargeError } from '../uploads.js';
+import { fileSuggestions, normalizeExtraFolders, workspaceDiff } from '../sdk-adapter.js';
+import { respondJson, readJsonBody, extractToken, InvalidJsonError, BodyTooLargeError } from '../http-utils.js';
+import { readRawBody, saveUpload, UploadTooLargeError, TooManyUploadsError, UploadTimeoutError, UploadPathError } from '../uploads.js';
 import { seedSessionDefaults, WATCH_ONLY_REFUSAL } from './sessions.js';
 import { RATE_LIMIT_ACTIONS, normalizeChainTarget, normalizeChainList } from '../chain.js';
 import { normalizeChainOptions } from '../chain-policy.js';
 import { readChainLog } from '../chain-log.js';
 import { getProvider } from '../provider-registry.js';
 import { offBlockedReason, effortBlockedByOffReason } from '../thinking-rules.js';
+import { isSafeGrokArg, assertSafeGrokArgs } from '../grok-acp.js';
 
 // Thrown by a handler to answer with a specific status code/body instead of
 // the dispatcher's generic 500 catch-all (see below) - the couple-dozen
@@ -34,31 +35,41 @@ class RouteError extends Error {
   }
 }
 
+const resettingIds = new Set();
+
 // Each handler receives `{ id, row, req, res, url }` and either returns a
 // value (JSON-responded as 200) or throws - a RouteError for a specific
 // status/body, or anything else for the generic 500 { error } shape.
 const ACTIONS = {
-  'POST reset': async ({ id, row }) => {
-    // Capture the live row, not the cwd-level defaults file: another tab may
-    // have changed that shared file since this session last changed its own
-    // settings. The replacement is created before the old row is closed so a
-    // failed provider spawn leaves the current session usable.
-    const replacement = registry.resetSession(id);
-    try {
-      await seedSessionDefaults(replacement, {
-        maxThinkingTokens: row.maxThinkingTokens,
-        thinkingDisplay: row.thinkingDisplay,
-        autoContinue: row.autoContinue,
-        rateLimitAction: row.rateLimitAction,
-        chainList: row.chainList,
-        chainOptions: row.chainOptions,
-      });
-    } catch (err) {
-      registry.closeSession(replacement.id);
-      throw err;
+  'POST reset': async ({ id, row, resetSession = registry.resetSession, seedDefaults = seedSessionDefaults }) => {
+    if (resettingIds.has(id)) {
+      throw new RouteError(409, { error: 'session reset already in progress' });
     }
-    registry.closeSession(id);
-    return { id: replacement.id, token: replacement.token };
+    resettingIds.add(id);
+    try {
+      // Capture the live row, not the cwd-level defaults file: another tab may
+      // have changed that shared file since this session last changed its own
+      // settings. The replacement is created before the old row is closed so a
+      // failed provider spawn leaves the current session usable.
+      const replacement = resetSession(id);
+      try {
+        await seedDefaults(replacement, {
+          maxThinkingTokens: row.maxThinkingTokens,
+          thinkingDisplay: row.thinkingDisplay,
+          autoContinue: row.autoContinue,
+          rateLimitAction: row.rateLimitAction,
+          chainList: row.chainList,
+          chainOptions: row.chainOptions,
+        });
+      } catch (err) {
+        registry.closeSession(replacement.id);
+        throw err;
+      }
+      registry.closeSession(id);
+      return { id: replacement.id, token: replacement.token };
+    } finally {
+      resettingIds.delete(id);
+    }
   },
 
   'POST mode': async ({ id, req }) => {
@@ -144,12 +155,39 @@ const ACTIONS = {
 
   'POST plugin-enabled': async ({ id, row, req }) => {
     const body = await readJsonBody(req);
-    if (!body.pluginKey) throw new RouteError(400, { error: 'pluginKey required' });
+    if (typeof body.pluginKey !== 'string' || !body.pluginKey.trim()) {
+      throw new RouteError(400, { error: 'pluginKey required' });
+    }
+    if (!isValidPluginKey(body.pluginKey)) {
+      throw new RouteError(400, { error: 'invalid pluginKey' });
+    }
     const caps = getProvider(row.provider).capabilities;
     if (caps.pluginToggleViaHandle) {
-      await registry.setHandlePluginEnabled(id, body.pluginKey, Boolean(body.enabled));
+      if (row.provider === 'grok') {
+        const pluginName = body.pluginKey.split('@')[0].trim();
+        if (!pluginName) throw new RouteError(400, { error: 'plugin name required' });
+        if (pluginName.startsWith('-')) throw new RouteError(400, { error: `invalid plugin name: ${body.pluginKey}` });
+        try {
+          assertSafeGrokArgs([pluginName]);
+        } catch (err) {
+          throw new RouteError(400, { error: err.message });
+        }
+      }
+      try {
+        await registry.setHandlePluginEnabled(id, body.pluginKey, Boolean(body.enabled));
+      } catch (err) {
+        if (/^(invalid|unknown) /i.test(err.message) || /required$/i.test(err.message) || err.message.includes('cannot be toggled')) {
+          throw new RouteError(400, { error: err.message });
+        }
+        throw err;
+      }
     } else if (caps.pluginToggleViaFile) {
-      await setPluginEnabled(row.cwd, body.pluginKey, Boolean(body.enabled));
+      try {
+        await setPluginEnabled(row.cwd, body.pluginKey, Boolean(body.enabled));
+      } catch (err) {
+        if (err instanceof InvalidPluginKeyError) throw new RouteError(400, { error: err.message });
+        throw err;
+      }
     } else {
       // Neither toggle path applies - this provider has no plugin
       // concept at all (Codex). Previously fell through to the
@@ -160,21 +198,24 @@ const ACTIONS = {
     return { enabled: Boolean(body.enabled) };
   },
 
-  'GET git-guard': async ({ row }) => readGitGuardSettings(row.cwd),
+  // Git commit guard is Cockpit-wide (stored in ~/.prompt-cockpit/settings.json).
+  // GET passes row.cwd solely for one-time migration of legacy per-project
+  // .claude/settings.local.json; POST updates the global server setting
+  // directly (never per-session/per-cwd) and returns `scope: 'global'`.
+  'GET git-guard': async ({ row }) => ({
+    ...(await readGitGuardSettings(row.cwd)),
+    scope: 'global',
+  }),
 
   'POST git-guard': async ({ row, req }) => {
     const body = await readJsonBody(req);
-    const current = await readGitGuardSettings(row.cwd);
-    const mode = body.mode ?? current.mode;
-    const validateCommitMessage = body.validateCommitMessage ?? current.validateCommitMessage;
-    if (!GIT_GUARD_MODES.includes(mode)) {
-      throw new RouteError(400, { error: `mode must be one of ${GIT_GUARD_MODES.join(', ')}` });
+    try {
+      const saved = await updateGitGuardSettings(body, { legacyCwd: row.cwd });
+      return { ...saved, scope: 'global' };
+    } catch (err) {
+      if (err instanceof InvalidGitGuardError) throw new RouteError(400, { error: err.message });
+      throw err;
     }
-    if (typeof validateCommitMessage !== 'boolean') {
-      throw new RouteError(400, { error: 'validateCommitMessage must be a boolean' });
-    }
-    await setGitGuardSettings(row.cwd, { mode, validateCommitMessage });
-    return { mode, validateCommitMessage };
   },
 
   // Pastes a handshake value onto THIS row -
@@ -188,8 +229,14 @@ const ACTIONS = {
     return { trusted };
   },
 
-  'POST model': async ({ id, req }) => {
+  'POST model': async ({ id, row, req }) => {
     const body = await readJsonBody(req);
+    if (typeof body.model !== 'string' || !body.model) {
+      throw new RouteError(400, { error: 'model must be a non-empty string' });
+    }
+    if (row.provider === 'grok' && !isSafeGrokArg(body.model)) {
+      throw new RouteError(400, { error: `invalid model: ${body.model}` });
+    }
     await registry.setModel(id, body.model);
     return { model: body.model };
   },
@@ -276,7 +323,7 @@ const ACTIONS = {
     // route passes `row.effort` straight into createSession), so this
     // write only matters for the "new session, same cwd" gap.
     try {
-      await setSessionDefaults(row.cwd, { effort: body.effort });
+      await setSessionDefaults(row.cwd, { effortByProvider: { [provider.id]: body.effort } });
     } catch {
       // ignore - see 'thinking' route's comment below
     }
@@ -489,7 +536,7 @@ const ACTIONS = {
     if (foldersParam) {
       try {
         const parsed = JSON.parse(foldersParam);
-        if (Array.isArray(parsed)) extraFolders = parsed;
+        if (Array.isArray(parsed)) extraFolders = normalizeExtraFolders(parsed);
       } catch {
         // ignore - fileSuggestions treats [] the same as "none configured"
       }
@@ -507,8 +554,20 @@ const ACTIONS = {
   // same-named project file really is the dropped one (drop-target.js).
   'GET file-size': async ({ row, url }) => {
     const target = path.resolve(row.cwd, url.searchParams.get('path') || '');
-    if (path.relative(row.cwd, target).startsWith('..') || path.isAbsolute(path.relative(row.cwd, target))) return { size: null };
-    const stat = await fs.stat(target).catch(() => null);
+    const rel = path.relative(row.cwd, target);
+    if (rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
+      throw new RouteError(403, { error: 'path escapes session cwd' });
+    }
+    const [realCwd, realTarget] = await Promise.all([
+      fs.realpath(row.cwd).catch(() => null),
+      fs.realpath(target).catch(() => null),
+    ]);
+    if (!realCwd || !realTarget) return { size: null };
+    const realRel = path.relative(realCwd, realTarget);
+    if (realRel === '..' || realRel.startsWith(`..${path.sep}`) || path.isAbsolute(realRel)) {
+      throw new RouteError(403, { error: 'path escapes session cwd' });
+    }
+    const stat = await fs.stat(realTarget).catch(() => null);
     return { size: stat?.isFile() ? stat.size : null };
   },
 
@@ -520,10 +579,17 @@ const ACTIONS = {
       data = await readRawBody(req);
     } catch (err) {
       if (err instanceof UploadTooLargeError) throw new RouteError(413, { error: err.message });
+      if (err instanceof TooManyUploadsError) throw new RouteError(429, { error: err.message });
+      if (err instanceof UploadTimeoutError) throw new RouteError(408, { error: err.message });
       throw err;
     }
     if (data.length === 0) throw new RouteError(400, { error: 'empty upload' });
-    return { path: await saveUpload(row.cwd, url.searchParams.get('name'), data) };
+    try {
+      return { path: await saveUpload(row.cwd, url.searchParams.get('name'), data) };
+    } catch (err) {
+      if (err instanceof UploadPathError) throw new RouteError(403, { error: err.message });
+      throw err;
+    }
   },
 
   'GET diff': async ({ row, url }) => workspaceDiff(row.cwd, url.searchParams.get('mode') || undefined),
@@ -549,7 +615,12 @@ const LIVE_ACTIONS = new Set(['approval-decision', 'interrupt']);
 
 // `sessionPolicy(sessionId) => 'live' | 'watch-only' | 'normal'` is supplied
 // by server.js from the superagent host; absent, every session is normal.
-export function registerSessionActionRoutes(router, { sessionPolicy = () => 'normal', companionForSession = async () => null } = {}) {
+export function registerSessionActionRoutes(router, {
+  sessionPolicy = () => 'normal',
+  companionForSession = async () => null,
+  resetSession = registry.resetSession,
+  seedDefaults = seedSessionDefaults,
+} = {}) {
   router.any('/api/sessions/:id/:action', async (req, res, url, { id, action }) => {
     const row = registry.get(id);
     if (!row) return respondJson(res, 404, { error: `unknown session: ${id}` });
@@ -585,10 +656,12 @@ export function registerSessionActionRoutes(router, { sessionPolicy = () => 'nor
     if (!handler) return respondJson(res, 404, { error: 'not found' });
 
     try {
-      const body = await handler({ id, row, req, res, url, policy });
+      const body = await handler({ id, row, req, res, url, policy, resetSession, seedDefaults });
       return respondJson(res, 200, body);
     } catch (err) {
       if (err instanceof RouteError) return respondJson(res, err.status, err.body);
+      if (err instanceof InvalidJsonError) return respondJson(res, 400, { error: err.message });
+      if (err instanceof BodyTooLargeError) throw err;
       // The row's account was removed/renamed in settings after it started.
       if (err.code === 'ERR_INVALID_SUBSCRIPTION') return respondJson(res, 400, { error: err.message });
       return respondJson(res, 500, { error: String(err.message || err) });

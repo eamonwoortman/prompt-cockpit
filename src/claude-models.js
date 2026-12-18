@@ -51,33 +51,56 @@ function primingSentinelIterable() {
   };
 }
 
-async function discoverLiveModels(queryImpl, subscription) {
+const DEFAULT_DISCOVERY_TIMEOUT_MS = 15_000;
+
+async function discoverLiveModels(queryImpl, subscription, timeoutMs = DEFAULT_DISCOVERY_TIMEOUT_MS) {
   const handle = queryImpl({ prompt: primingSentinelIterable(), options: { env: claudeSubscriptionEnv(subscription) } });
-  try {
+  let timer;
+  let timedOut = false;
+  const probe = (async () => {
     for await (const message of handle) {
       if (message.type === 'result' && message.num_turns === 0) {
         return await handle.supportedModels();
       }
     }
     throw new Error('Claude CLI closed before completing its init handshake');
+  })();
+  // Prevent unhandled rejection if the timeout wins and `probe` rejects during teardown.
+  probe.catch(() => {});
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      timedOut = true;
+      reject(new Error(`Claude model discovery timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+    timer.unref?.();
+  });
+  try {
+    return await Promise.race([probe, timeout]);
   } finally {
-    await handle.interrupt?.().catch(() => {});
+    clearTimeout(timer);
+    if (!timedOut) await handle.interrupt?.().catch(() => {});
+    else handle.interrupt?.().catch(() => {});
+    try {
+      await Promise.resolve(handle.close?.()).catch(() => {});
+    } catch {
+      // Best-effort cleanup of the throwaway CLI process.
+    }
   }
 }
 
-export async function listClaudeModels({ queryImpl = query, subscription } = {}) {
+export async function listClaudeModels({ queryImpl = query, subscription, timeoutMs = DEFAULT_DISCOVERY_TIMEOUT_MS } = {}) {
   const key = resolveClaudeSubscription(subscription).configDir;
   if (cachedModels.has(key)) return cachedModels.get(key);
-  const pending = discoverModels(queryImpl, subscription);
+  const pending = discoverModels(queryImpl, subscription, timeoutMs);
   cachedModels.set(key, pending);
   try { return await pending; } catch (error) {
-    cachedModels.delete(key);
+    if (cachedModels.get(key) === pending) cachedModels.delete(key);
     throw error;
   }
 }
 
-async function discoverModels(queryImpl, subscription) {
-  const live = await discoverLiveModels(queryImpl, subscription);
+async function discoverModels(queryImpl, subscription, timeoutMs) {
+  const live = await discoverLiveModels(queryImpl, subscription, timeoutMs);
   const known = new Set(live.map((m) => m.resolvedModel || m.value));
   const legacy = LEGACY_MODELS
     .filter((m) => !known.has(m.value))

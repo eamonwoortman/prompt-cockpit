@@ -8,7 +8,7 @@
 // Generic over an absolute file path. Nothing here knows about a cwd, a
 // project, or a settings schema; settings-file.js keeps that knowledge.
 import { randomBytes } from 'node:crypto';
-import { readFile, writeFile, mkdir, rename, unlink } from 'node:fs/promises';
+import { readFile, writeFile, mkdir, rename, copyFile, unlink } from 'node:fs/promises';
 import path from 'node:path';
 
 // Lenient read: a missing file AND a corrupt file both come back as
@@ -37,33 +37,64 @@ export async function readJsonChecked(filePath, fallback = {}) {
   }
 }
 
-export async function writeJsonAtomic(filePath, value) {
-  await writeTextAtomic(filePath, JSON.stringify(value, null, 2) + '\n');
+export async function writeJsonAtomic(filePath, value, options) {
+  await writeTextAtomic(filePath, JSON.stringify(value, null, 2) + '\n', options);
 }
 
-// Writes exactly `payload` atomically (tmp + rename), replacing any existing file.
-export async function writeTextAtomic(filePath, payload) {
+const WIN32_RETRY_CODES = new Set(['EPERM', 'EACCES', 'EBUSY']);
+const WIN32_RENAME_DELAYS_MS = [15, 40, 100];
+
+// Renames tmp over dest. On Windows a reader, the indexer or antivirus can
+// hold dest for a moment, so a locked rename is retried, and as a last resort
+// dest is overwritten in place: dest is never deleted, so a failed replace or
+// a concurrent read never finds it missing.
+export async function replaceFileAtomic(tmp, dest, {
+  platform = process.platform,
+  renameImpl = rename,
+  copyFileImpl = copyFile,
+  unlinkImpl = unlink,
+  sleepImpl = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+} = {}) {
+  try {
+    await renameImpl(tmp, dest);
+    return;
+  } catch (err) {
+    if (platform !== 'win32' || !WIN32_RETRY_CODES.has(err?.code)) throw err;
+  }
+
+  for (const delayMs of WIN32_RENAME_DELAYS_MS) {
+    await sleepImpl(delayMs);
+    try {
+      await renameImpl(tmp, dest);
+      return;
+    } catch (err) {
+      if (!WIN32_RETRY_CODES.has(err?.code)) throw err;
+    }
+  }
+
+  await copyFileImpl(tmp, dest);
+  try { await unlinkImpl(tmp); } catch { /* dest already holds the new contents */ }
+}
+
+// Writes exactly `payload` atomically (tmp + rename), replacing any existing
+// file. `mode` applies to the tmp file, so the file is never readable wider
+// than that, even for a moment.
+export async function writeTextAtomic(filePath, payload, { mode } = {}) {
   await mkdir(path.dirname(filePath), { recursive: true });
   const tmp = `${filePath}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
   try {
-    await writeFile(tmp, payload, 'utf-8');
-    try {
-      await rename(tmp, filePath);
-    } catch (err) {
-      // Windows cannot rename over an existing file. Replace dest then
-      // retry - a crash in that window leaves dest gone but tmp intact,
-      // which is recoverable, unlike a half-written dest.
-      if (process.platform === 'win32') {
-        await unlink(filePath);
-        await rename(tmp, filePath);
-      } else {
-        throw err;
-      }
-    }
+    await writeFile(tmp, payload, mode == null ? 'utf-8' : { encoding: 'utf-8', mode });
+    await replaceFileAtomic(tmp, filePath);
   } catch (err) {
     try { await unlink(tmp); } catch { /* tmp may not exist */ }
     throw err;
   }
+}
+
+// Paths that differ only in case are one file on Windows, so they share a queue.
+export function writeQueueKey(targetPath, platform = process.platform) {
+  const resolved = path.resolve(targetPath);
+  return platform === 'win32' ? resolved.toLowerCase() : resolved;
 }
 
 // One in-flight read-modify-write chain per resolved path, so two writers
@@ -77,8 +108,8 @@ const writeQueues = new Map();
 // that settles when the job does - so `await` on the return value is a
 // complete flush of everything queued up to that point, and two writers in
 // the same tick land in call order rather than whichever rename won.
-function withPathLock(filePath, job) {
-  const key = path.resolve(filePath);
+export function withPathLock(filePath, job) {
+  const key = writeQueueKey(filePath);
   const prev = writeQueues.get(key) || Promise.resolve();
   const run = prev.catch(() => {}).then(job);
   writeQueues.set(key, run);

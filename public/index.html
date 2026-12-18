@@ -33,12 +33,11 @@
         </svg>
       </a>
     </h1>
-    <button type="button" id="sessionLabel"></button>
+    <button type="button" id="sessionLabel" class="session-chrome"></button>
     <span id="sessionLabelError" class="mcp-error" hidden></span>
     <span id="modelBadge" class="model-badge session-chrome" hidden title="Model / reasoning effort / thinking budget in use"></span>
     <span id="rateLimitBanner" class="rate-limit-banner session-chrome" hidden></span>
     <button type="button" id="chainOfferBtn" class="btn session-chrome" hidden title="Continue this session's work in a new session on your chain target"></button>
-    <span id="chainError" class="mcp-error" hidden></span>
     <div class="spacer"></div>
     <label id="autoContinueLabel" class="session-chrome" hidden title="When the plan usage limit rejects a turn, automatically send Continue once it resets">
       <input type="checkbox" id="autoContinueBtn" /> Auto-continue
@@ -119,7 +118,7 @@
   <div id="streamWrap" class="session-chrome">
     <div id="stream" role="log" aria-live="polite" aria-relevant="additions" aria-label="Conversation"></div>
     <div id="detailPane" class="detail-pane">
-      <div id="detailPaneResizeHandle" class="detail-pane-resize-handle" title="Drag to resize"></div>
+      <div id="detailPaneResizeHandle" class="detail-pane-resize-handle" role="separator" aria-orientation="vertical" aria-label="Resize detail pane" title="Drag to resize"></div>
       <div id="sidePaneView" class="detail-pane-header" hidden>
         <button type="button" id="terminalToggle" class="btn" aria-controls="terminalPanel" aria-pressed="false">Terminal</button>
       </div>
@@ -128,17 +127,17 @@
         <button type="button" id="detailPaneFollowLiveBtn" class="btn" title="Jump to the most recent tool call">● live</button>
         <button type="button" id="detailPaneCollapseBtn" class="btn" title="Collapse detail pane" aria-label="Collapse detail pane">✕</button>
       </div>
-      <div class="detail-pane-tabs" role="tablist">
-        <button type="button" class="detail-tab active" data-tab="summary" role="tab" aria-selected="true" title="Show summary">Summary</button>
-        <button type="button" class="detail-tab" data-tab="payload" role="tab" aria-selected="false" title="Show raw request payload">Payload</button>
-        <button type="button" class="detail-tab" data-tab="result" role="tab" aria-selected="false" title="Show tool result">Result</button>
-        <button type="button" class="detail-tab" data-tab="timing" role="tab" aria-selected="false" title="Show timing breakdown">Timing</button>
-        <button type="button" id="detailTabChanges" class="detail-tab" data-tab="changes" role="tab" aria-selected="false" title="Show files changed this session" hidden>Changes</button>
-        <button type="button" id="detailTabTasks" class="detail-tab" data-tab="tasks" role="tab" aria-selected="false" title="Show the task list" hidden>Tasks</button>
-        <button type="button" id="detailTabAgent" class="detail-tab" data-tab="agent" role="tab" aria-selected="false" title="Show the subagent's transcript" hidden>Agent</button>
-        <button type="button" id="detailTabCompanion" class="detail-tab" data-tab="companion" role="tab" aria-selected="false" title="Show the worker's visual companion" hidden>Companion</button>
+      <div class="detail-pane-tabs" role="tablist" aria-label="Detail view">
+        <button type="button" class="detail-tab active" data-tab="summary" role="tab" aria-selected="true" aria-controls="detailPaneBody" title="Show summary">Summary</button>
+        <button type="button" class="detail-tab" data-tab="payload" role="tab" aria-selected="false" aria-controls="detailPaneBody" title="Show raw request payload">Payload</button>
+        <button type="button" class="detail-tab" data-tab="result" role="tab" aria-selected="false" aria-controls="detailPaneBody" title="Show tool result">Result</button>
+        <button type="button" class="detail-tab" data-tab="timing" role="tab" aria-selected="false" aria-controls="detailPaneBody" title="Show timing breakdown">Timing</button>
+        <button type="button" id="detailTabChanges" class="detail-tab" data-tab="changes" role="tab" aria-selected="false" aria-controls="detailPaneBody" title="Show files changed this session" hidden>Changes</button>
+        <button type="button" id="detailTabTasks" class="detail-tab" data-tab="tasks" role="tab" aria-selected="false" aria-controls="detailPaneBody" title="Show the task list" hidden>Tasks</button>
+        <button type="button" id="detailTabAgent" class="detail-tab" data-tab="agent" role="tab" aria-selected="false" aria-controls="detailPaneBody" title="Show the subagent's transcript" hidden>Agent</button>
+        <button type="button" id="detailTabCompanion" class="detail-tab" data-tab="companion" role="tab" aria-selected="false" aria-controls="detailPaneBody" title="Show the worker's visual companion" hidden>Companion</button>
       </div>
-      <div id="detailPaneBody" class="detail-pane-body"></div>
+      <div id="detailPaneBody" class="detail-pane-body" role="tabpanel" aria-label="Detail view"></div>
       <section id="terminalPanel" aria-label="Terminal" hidden>
         <div class="terminal-toolbar">
           <span id="terminalStatus"></span>
@@ -153,7 +152,7 @@
   </div>
   <!-- Fixed overlay so the launcher's display:none does not hide it. top is set in session-list-pane.js from the header height. -->
   <div id="sessionListPane" class="detail-pane">
-    <div id="sessionListResizeHandle" class="detail-pane-resize-handle" title="Drag to resize"></div>
+    <div id="sessionListResizeHandle" class="detail-pane-resize-handle" role="separator" aria-orientation="vertical" aria-label="Resize session list" title="Drag to resize"></div>
     <div class="detail-pane-header">
       <span class="detail-pane-header-label">All sessions</span>
       <button type="button" id="sessionListCloseBtn" class="btn" title="Close" aria-label="Close session list">✕</button>
@@ -171,16 +170,16 @@
        autopilot-panel.js rather than being a CSS constant, because the header
        height changes when the rate-limit banner wraps it onto two lines. -->
   <div id="autopilotPane" class="detail-pane">
-    <div id="autopilotResizeHandle" class="detail-pane-resize-handle" title="Drag to resize"></div>
+    <div id="autopilotResizeHandle" class="detail-pane-resize-handle" role="separator" aria-orientation="vertical" aria-label="Resize auto-pilot panel" title="Drag to resize"></div>
     <div class="detail-pane-header">
       <span class="detail-pane-header-label">Auto-pilot</span>
       <span id="autopilotSpend" class="autopilot-spend" title="Total spend across every pilot today. The cap is a precondition only - it never kills a run already in flight."></span>
       <button type="button" id="autopilotNewBtn" class="btn btn-primary" title="Create a new pilot">+ New pilot</button>
       <button type="button" id="autopilotCloseBtn" class="btn" title="Close" aria-label="Close auto-pilot panel">✕</button>
     </div>
-    <div class="detail-pane-tabs" role="tablist" id="autopilotTabs">
-      <button type="button" class="detail-tab active" data-autopilot-tab="pilots" role="tab" aria-selected="true" title="Configured pilots">Pilots</button>
-      <button type="button" class="detail-tab" data-autopilot-tab="logs" role="tab" aria-selected="false" title="Run history across every pilot">Logs</button>
+    <div class="detail-pane-tabs" role="tablist" id="autopilotTabs" aria-label="Auto-pilot views">
+      <button type="button" class="detail-tab active" data-autopilot-tab="pilots" role="tab" aria-selected="true" aria-controls="autopilotBody" title="Configured pilots">Pilots</button>
+      <button type="button" class="detail-tab" data-autopilot-tab="logs" role="tab" aria-selected="false" aria-controls="autopilotBody" title="Run history across every pilot">Logs</button>
     </div>
     <div id="autopilotBody" class="detail-pane-body"></div>
   </div>
@@ -252,7 +251,7 @@
     </div>
   </div>
   <div id="activityBar" class="session-chrome">
-    <span id="stateLabel" class="state"><span id="stateIcon"></span></span>
+    <span id="stateLabel" class="state" role="status" aria-live="polite" aria-label="Session status"><span id="stateIcon" aria-hidden="true"></span></span>
     <button type="button" id="pendingTurnsBadge" class="session-chrome" hidden title="Turns cockpit still thinks are in flight. Click if nothing is actually running to force it back to idle."></button>
     <button type="button" id="stopBtn" class="session-chrome" hidden title="Cancel the running turn (Esc)">Stop</button>
     <button type="button" id="toolRevealBtn" class="btn session-chrome" hidden aria-pressed="false" title="Tool calls are hidden by your Settings > Display choice. Click to reveal them so you can open one in the detail pane.">Show tool calls</button>
@@ -265,7 +264,7 @@
     <span id="statsPanel" hidden></span>
   </div>
   <form id="compose" class="session-chrome">
-    <div id="composeResizeHandle" title="Drag to resize"></div>
+    <div id="composeResizeHandle" role="separator" aria-orientation="horizontal" aria-label="Resize message input" title="Drag to resize"></div>
     <div id="fileSuggestions" class="dropdown-panel" role="group">
       <ul id="fileSuggestionsFolders" role="listbox" aria-label="Folders"></ul>
       <ul id="fileSuggestionsFiles" role="listbox" aria-label="Files"></ul>
@@ -453,17 +452,17 @@
             <span id="historyDetailPaneLabel" class="detail-pane-header-label">No tool call selected yet</span>
             <button type="button" id="historyDetailPaneFollowLiveBtn" class="btn" title="Jump to the most recent tool call">● live</button>
           </div>
-          <div class="detail-pane-tabs" role="tablist">
-            <button type="button" class="detail-tab active" data-tab="summary" role="tab" aria-selected="true" title="Show summary">Summary</button>
-            <button type="button" class="detail-tab" data-tab="payload" role="tab" aria-selected="false" title="Show raw request payload">Payload</button>
-            <button type="button" class="detail-tab" data-tab="result" role="tab" aria-selected="false" title="Show tool result">Result</button>
-            <button type="button" class="detail-tab" data-tab="timing" role="tab" aria-selected="false" title="Show timing breakdown">Timing</button>
+          <div class="detail-pane-tabs" role="tablist" aria-label="Detail view">
+            <button type="button" class="detail-tab active" data-tab="summary" role="tab" aria-selected="true" aria-controls="historyDetailPaneBody" title="Show summary">Summary</button>
+            <button type="button" class="detail-tab" data-tab="payload" role="tab" aria-selected="false" aria-controls="historyDetailPaneBody" title="Show raw request payload">Payload</button>
+            <button type="button" class="detail-tab" data-tab="result" role="tab" aria-selected="false" aria-controls="historyDetailPaneBody" title="Show tool result">Result</button>
+            <button type="button" class="detail-tab" data-tab="timing" role="tab" aria-selected="false" aria-controls="historyDetailPaneBody" title="Show timing breakdown">Timing</button>
           </div>
-          <div id="historyDetailPaneBody" class="detail-pane-body"></div>
+          <div id="historyDetailPaneBody" class="detail-pane-body" role="tabpanel" aria-label="Detail view"></div>
         </div>
       </div>
       <footer>
-        <a id="historyExportBtn" class="btn" download title="Download this transcript as markdown">Export .md</a>
+        <button type="button" id="historyExportBtn" class="btn" title="Download this transcript as markdown">Export .md</button>
         <button type="button" id="historyCloseBtn" class="btn" title="Close history view">Close</button>
       </footer>
     </div>
@@ -519,18 +518,18 @@
     <div class="modal-box">
       <header class="modal-header"><strong id="settingsTitle">Settings</strong></header>
       <div class="modal-body settings-body">
-        <div class="settings-tabs" role="tablist">
-          <button type="button" class="settings-tab active" data-settings-tab="project" role="tab" aria-selected="true" title="Project and session settings">Project</button>
-          <button type="button" class="settings-tab" data-settings-tab="server" role="tab" aria-selected="false" title="Cockpit server settings">Server</button>
-          <button type="button" class="settings-tab" data-settings-tab="display" role="tab" aria-selected="false" title="Display and thinking settings">Display</button>
-          <button type="button" class="settings-tab" data-settings-tab="mcp" role="tab" aria-selected="false" title="MCP server settings">MCP</button>
-          <button type="button" class="settings-tab" data-settings-tab="plugins" role="tab" aria-selected="false" title="Plugin settings">Plugins</button>
-          <button type="button" class="settings-tab" data-settings-tab="stats" role="tab" aria-selected="false" title="Local usage stats across Claude, Grok, and Codex sessions">Stats</button>
+        <div class="settings-tabs" role="tablist" aria-label="Settings sections">
+          <button type="button" id="settingsProjectTab" class="settings-tab active" data-settings-tab="project" role="tab" aria-selected="true" aria-controls="settingsProject" title="Project and session settings">Project</button>
+          <button type="button" id="settingsServerTab" class="settings-tab" data-settings-tab="server" role="tab" aria-selected="false" aria-controls="settingsServer" title="Cockpit server settings">Server</button>
+          <button type="button" id="settingsDisplayTab" class="settings-tab" data-settings-tab="display" role="tab" aria-selected="false" aria-controls="settingsDisplay" title="Display and thinking settings">Display</button>
+          <button type="button" id="settingsMcpTab" class="settings-tab" data-settings-tab="mcp" role="tab" aria-selected="false" aria-controls="settingsMcp" title="MCP server settings">MCP</button>
+          <button type="button" id="settingsPluginsTab" class="settings-tab" data-settings-tab="plugins" role="tab" aria-selected="false" aria-controls="settingsPlugins" title="Plugin settings">Plugins</button>
+          <button type="button" id="settingsStatsTab" class="settings-tab" data-settings-tab="stats" role="tab" aria-selected="false" aria-controls="settingsStats" title="Local usage stats across Claude, Grok, Codex, and Antigravity sessions">Stats</button>
           <button type="button" id="settingsPlanUsageTab" class="settings-tab" data-settings-tab="plan-usage" role="tab" aria-selected="false" aria-controls="settingsPlanUsage">Plan usage</button>
         </div>
 
         <div class="settings-tab-content">
-        <div class="settings-tab-panel" data-settings-tab-panel="server" role="tabpanel" hidden>
+        <div id="settingsServer" class="settings-tab-panel" data-settings-tab-panel="server" role="tabpanel" aria-labelledby="settingsServerTab" hidden>
           <div class="settings-section-header"><strong>Accounts</strong><span class="hint" title="Unchecked accounts are left out of the launcher, Plan usage and Stats, in every browser. Sessions already running on them keep working.">?</span></div>
           <div id="accountVisibilityList"></div>
           <div class="settings-section-header"><strong>Git commit guard</strong></div>
@@ -558,7 +557,7 @@
           <div id="commandRulesList"></div>
         </div>
 
-        <div class="settings-tab-panel" data-settings-tab-panel="project" role="tabpanel">
+        <div id="settingsProject" class="settings-tab-panel" data-settings-tab-panel="project" role="tabpanel" aria-labelledby="settingsProjectTab">
           <div class="settings-section">
             <div class="settings-section-header">
               <strong>Extra folders searchable in @</strong>
@@ -626,6 +625,7 @@
               <ul id="chainLogEl" class="settings-list" hidden></ul>
             </div>
           </div>
+          <div id="chainError" class="mcp-error" hidden></div>
           <div class="settings-row">
             <span>Diagnostics</span>
             <button type="button" id="reportStuckBtn" class="btn session-chrome" title="Copy a diagnostic snapshot of the live session state (for reporting a stuck spinner or similar)">🐛 Report state</button>
@@ -646,7 +646,7 @@
           </div>
         </div>
 
-        <div class="settings-tab-panel" data-settings-tab-panel="display" role="tabpanel" hidden>
+        <div id="settingsDisplay" class="settings-tab-panel" data-settings-tab-panel="display" role="tabpanel" aria-labelledby="settingsDisplayTab" hidden>
           <section class="settings-section appearance-settings" aria-labelledby="appearanceTitle">
             <div class="settings-section-header">
               <strong id="appearanceTitle">Appearance</strong>
@@ -767,7 +767,7 @@
           </div>
         </div>
 
-        <div class="settings-tab-panel" data-settings-tab-panel="mcp" role="tabpanel" hidden>
+        <div id="settingsMcp" class="settings-tab-panel" data-settings-tab-panel="mcp" role="tabpanel" aria-labelledby="settingsMcpTab" hidden>
           <div class="settings-section">
             <div class="settings-section-header">
               <strong>MCP Servers</strong>
@@ -778,7 +778,7 @@
           </div>
         </div>
 
-        <div class="settings-tab-panel" data-settings-tab-panel="plugins" role="tabpanel" hidden>
+        <div id="settingsPlugins" class="settings-tab-panel" data-settings-tab-panel="plugins" role="tabpanel" aria-labelledby="settingsPluginsTab" hidden>
           <div class="settings-section">
             <div class="settings-section-header">
               <strong>Plugins</strong>
@@ -790,7 +790,7 @@
           </div>
         </div>
 
-        <div class="settings-tab-panel" data-settings-tab-panel="stats" role="tabpanel" hidden>
+        <div id="settingsStats" class="settings-tab-panel" data-settings-tab-panel="stats" role="tabpanel" aria-labelledby="settingsStatsTab" hidden>
           <div class="settings-section">
             <div class="settings-section-header">
               <strong>Usage history</strong>
@@ -808,7 +808,7 @@
               <button type="button" class="btn" data-stats-view="activity" aria-controls="statsActivity" aria-pressed="true">Activity</button>
               <button type="button" class="btn" data-stats-view="cost" aria-controls="statsCost" aria-pressed="false">Cost by model</button>
             </div>
-            <p class="mcp-note">Based on local Claude, Grok, and Codex session files. Codex can include thread activity when token records are unavailable.</p>
+            <p class="mcp-note">Based on local Claude, Grok, Codex, and Antigravity session files. Codex can include thread activity when token records are unavailable.</p>
             <p id="statsStatus" role="status" hidden></p>
             <section id="statsActivity" aria-label="Activity"></section>
             <section id="statsCost" aria-label="Cost by model" hidden></section>

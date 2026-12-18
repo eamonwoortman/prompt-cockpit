@@ -18,7 +18,7 @@ export async function listCodexModels(manager = getCodexAppServerManager()) {
         resolvedModel: value,
         ...(entry.isDefault === true ? { isDefault: true } : {}),
         supportedEfforts: Array.isArray(entry.supportedReasoningEfforts)
-          ? entry.supportedReasoningEfforts.map((effort) => typeof effort === 'string' ? effort : effort.reasoningEffort).filter(Boolean)
+          ? entry.supportedReasoningEfforts.map((effort) => typeof effort === 'string' ? effort : effort?.reasoningEffort).filter(Boolean)
           : null,
       });
     }

@@ -60,68 +60,78 @@ function parseLinkDestination(raw) {
   return s;
 }
 
+const MAX_INLINE_DEPTH = 32;
+const MAX_LIST_DEPTH = 16;
+
+const INLINE_CANDIDATES = [
+  { re: ESCAPE_RE, tag: 'esc' },
+  { re: INLINE_CODE_RE, tag: 'code' },
+  { re: IMAGE_RE, tag: 'img' },
+  { re: LINK_RE, tag: 'a' },
+  { re: BOLD_EM_RE, tag: 'strongem' },
+  { re: BOLD_RE, tag: 'strong' },
+  { re: ITALIC_RE, tag: 'em' },
+  { re: STRIKE_RE, tag: 's' },
+];
+
 // Finds the earliest-matching inline marker in `text` among the patterns
-// above, applies it, and recurses on both sides - so e.g. "**bold `code`**"
-// nests a <code> inside the <strong> instead of only matching the outermost
-// pattern and giving up on the rest.
-function renderInline(text, out, options = {}) {
-  if (!text) return;
-  const candidates = [
-    { re: ESCAPE_RE, tag: 'esc' },
-    { re: INLINE_CODE_RE, tag: 'code' },
-    { re: IMAGE_RE, tag: 'img' },
-    { re: LINK_RE, tag: 'a' },
-    { re: BOLD_EM_RE, tag: 'strongem' },
-    { re: BOLD_RE, tag: 'strong' },
-    { re: ITALIC_RE, tag: 'em' },
-    { re: STRIKE_RE, tag: 's' },
-  ];
-  if (options.autolink) candidates.push({ re: BARE_URL_RE, tag: 'bare' });
-  let earliest = null;
-  for (const c of candidates) {
-    const m = c.re.exec(text);
-    if (m && (!earliest || m.index < earliest.match.index)) earliest = { ...c, match: m };
-  }
-  if (!earliest) {
-    out.append(document.createTextNode(text));
-    return;
-  }
-  const { match, tag } = earliest;
-  if (match.index > 0) out.append(document.createTextNode(text.slice(0, match.index)));
-  let consumed = match[0].length;
-  if (tag === 'esc') {
-    out.append(document.createTextNode(match[1]));
-  } else if (tag === 'bare') {
-    const url = trimBareUrl(match[0]);
-    consumed = url.length;
-    appendLink(out, isSafeHref(url), url, options);
-  } else if (tag === 'a' || tag === 'img') {
-    const href = isSafeHref(parseLinkDestination(match[2]));
-    const label = match[1];
-    if (href) {
-      appendLink(out, href, label, options);
-    } else {
-      // Unsafe scheme (javascript:, data:, vbscript:, ...) - render the
-      // link/image label as plain text instead of dropping the content.
-      // Images are links-or-text, never <img> (no remote fetch from a reply).
-      renderInline(label, out, options);
+// above, applies it, loops on the remainder, and recurses into nested markers
+// up to MAX_INLINE_DEPTH so e.g. "**bold `code`**" nests safely without
+// risking stack overflow on pathological input.
+function renderInline(text, out, options = {}, depth = 0) {
+  const candidates = options.autolink ? [...INLINE_CANDIDATES, { re: BARE_URL_RE, tag: 'bare' }] : INLINE_CANDIDATES;
+  let rest = text;
+  while (rest) {
+    if (depth >= MAX_INLINE_DEPTH) {
+      out.append(document.createTextNode(rest));
+      return;
     }
-  } else if (tag === 'code') {
-    const code = document.createElement('code');
-    code.textContent = match[1];
-    out.append(code);
-  } else if (tag === 'strongem') {
-    const strong = document.createElement('strong');
-    const em = document.createElement('em');
-    renderInline(match[1], em, options);
-    strong.append(em);
-    out.append(strong);
-  } else {
-    const el = document.createElement(tag);
-    renderInline(match[1] ?? match[2], el, options);
-    out.append(el);
+    let earliest = null;
+    for (const c of candidates) {
+      const m = c.re.exec(rest);
+      if (m && (!earliest || m.index < earliest.match.index)) earliest = { ...c, match: m };
+    }
+    if (!earliest) {
+      out.append(document.createTextNode(rest));
+      return;
+    }
+    const { match, tag } = earliest;
+    if (match.index > 0) out.append(document.createTextNode(rest.slice(0, match.index)));
+    let consumed = match[0].length;
+    if (tag === 'esc') {
+      out.append(document.createTextNode(match[1]));
+    } else if (tag === 'bare') {
+      const url = trimBareUrl(match[0]);
+      consumed = url.length;
+      appendLink(out, isSafeHref(url), url, options, depth);
+    } else if (tag === 'a' || tag === 'img') {
+      const href = isSafeHref(parseLinkDestination(match[2]));
+      const label = match[1];
+      if (href) {
+        appendLink(out, href, label, options, depth);
+      } else {
+        // Unsafe scheme (javascript:, data:, vbscript:, ...) - render the
+        // link/image label as plain text instead of dropping the content.
+        // Images are links-or-text, never <img> (no remote fetch from a reply).
+        renderInline(label, out, options, depth + 1);
+      }
+    } else if (tag === 'code') {
+      const code = document.createElement('code');
+      code.textContent = match[1];
+      out.append(code);
+    } else if (tag === 'strongem') {
+      const strong = document.createElement('strong');
+      const em = document.createElement('em');
+      renderInline(match[1], em, options, depth + 1);
+      strong.append(em);
+      out.append(strong);
+    } else {
+      const el = document.createElement(tag);
+      renderInline(match[1] ?? match[2], el, options, depth + 1);
+      out.append(el);
+    }
+    rest = rest.slice(match.index + consumed);
   }
-  renderInline(text.slice(match.index + consumed), out, options);
 }
 
 export function isWebUrl(href) {
@@ -136,7 +146,7 @@ export function isWebUrl(href) {
 // `href` is already isSafeHref-approved (or null). Only http(s) goes to the
 // caller's renderLink; mailto: keeps the plain anchor; an http(s) URL that
 // new URL() rejects renders as text.
-function appendLink(out, href, label, options) {
+function appendLink(out, href, label, options, depth = 0) {
   if (!href) {
     out.append(document.createTextNode(label));
     return;
@@ -154,7 +164,7 @@ function appendLink(out, href, label, options) {
   a.href = href;
   a.target = '_blank';
   a.rel = 'noopener noreferrer';
-  renderInline(label, a, { ...options, autolink: false });
+  renderInline(label, a, { ...options, autolink: false }, depth + 1);
   out.append(a);
 }
 
@@ -214,17 +224,19 @@ function listItemMatch(line) {
 
 // Consumes a run of same-indent, same-type list-item lines starting at
 // `start` into one <ul>/<ol>. A line indented deeper than the current item
-// recurses into a nested list appended inside that item's <li> - only two
-// levels deep in practice (matches how Claude actually nests sub-bullets),
-// but the recursion itself isn't depth-limited.
-function parseList(lines, start, indent, options) {
+// recurses into a nested list appended inside that item's <li>, capped at
+// MAX_LIST_DEPTH so adversarial indentation flattens safely instead of
+// overflowing the call stack.
+function parseList(lines, start, indent, options, depth = 0) {
   const first = listItemMatch(lines[start]);
   const ordered = first.ordered;
   const list = document.createElement(ordered ? 'ol' : 'ul');
   let i = start;
   while (i < lines.length) {
     const m = listItemMatch(lines[i]);
-    if (!m || m.indent !== indent || m.ordered !== ordered) break;
+    if (!m || m.indent < indent) break;
+    if (m.indent === indent && m.ordered !== ordered) break;
+    if (m.indent > indent && depth < MAX_LIST_DEPTH) break;
     i++;
     const li = document.createElement('li');
     const task = TASK_ITEM_RE.exec(m.content);
@@ -240,8 +252,8 @@ function parseList(lines, start, indent, options) {
     }
     appendInline(li, content, options);
     const next = i < lines.length ? listItemMatch(lines[i]) : null;
-    if (next && next.indent > indent) {
-      const nested = parseList(lines, i, next.indent, options);
+    if (next && next.indent > indent && depth < MAX_LIST_DEPTH) {
+      const nested = parseList(lines, i, next.indent, options, depth + 1);
       li.append(nested.node);
       i = nested.i;
     }

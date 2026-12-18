@@ -6,7 +6,12 @@ const WATCH_ONLY_TYPES = new Set(['input', 'queue-remove', 'queue-reorder', 'que
 // A frame for a socket that closed meanwhile (the delegate reply lands after
 // an await) is dropped, as session-registry.js's own send does.
 function sendJson(ws, payload) {
-  if (ws.readyState === ws.OPEN) ws.send(JSON.stringify(payload));
+  if (ws.readyState !== ws.OPEN) return;
+  try {
+    ws.send(JSON.stringify(payload));
+  } catch {
+    // a socket that broke mid-send; the close handler cleans up
+  }
 }
 
 // `sessionPolicy(id)` is read on every attach and every frame, never cached,

@@ -7,5 +7,5 @@ try {
   const value = await (operation === 'messages' ? getSessionMessages : forkSession)(sessionId, options);
   parentPort.postMessage({ value });
 } catch (error) {
-  parentPort.postMessage({ error: String(error.message || error) });
+  parentPort.postMessage({ error: String(error?.message || error) });
 }

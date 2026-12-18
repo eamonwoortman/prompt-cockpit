@@ -41,6 +41,36 @@ test('asynchronous question messages appear in the transcript', () => {
   assert.equal(messages[0].message.content[0].text, 'Which?\n- One\n- Two');
 });
 
+test('asynchronous question messages replay in thread history and guard null titles or options', () => {
+  const history = codexThreadToMessages({
+    id: 'thread-1',
+    turns: [{
+      status: 'completed',
+      items: [{
+        type: 'agentMessage',
+        delivery: 'async',
+        questions: [
+          null,
+          { title: null, options: [null, {}, { label: null }, { label: 'Alpha' }, 'Beta'] },
+          { title: 'Empty options', options: null },
+        ],
+      }],
+    }],
+  });
+  assert.equal(history.length, 1);
+  assert.equal(history[0].message.content[0].text, '- Alpha\n- Beta\n\nEmpty options');
+
+  const live = codexNotificationToMessages('item/completed', {
+    item: {
+      type: 'agentMessage',
+      delivery: 'async',
+      questions: [null, { title: 'Pick', options: [null, { label: 'Yes' }] }],
+    },
+  }, 'thread-1');
+  assert.equal(live.length, 1);
+  assert.equal(live[0].message.content[0].text, 'Pick\n- Yes');
+});
+
 test('completed command and file-change items become tool use/result pairs', () => {
   const command = codexItemToMessages({
     id: 'cmd-1', type: 'commandExecution', command: 'npm test', cwd: '/repo',

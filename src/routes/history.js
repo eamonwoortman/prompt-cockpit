@@ -4,11 +4,35 @@
 import { messagesToMarkdown } from '../transcript-markdown.js';
 import { setSessionTitle } from '../session-titles.js';
 import { isValidCwd } from '../session-launcher.js';
-import { respondJson, readJsonBody } from '../http-utils.js';
+import { respondJson, readJsonBody, InvalidJsonError } from '../http-utils.js';
 import { findSubagentTranscript, readSubagentTranscript } from '../agent-transcript.js';
 import { parseProvider, resolveProviderSubscription } from '../provider-registry.js';
 import { resolveClaudeSubscription } from '../claude-subscriptions.js';
 import { isSafeSessionId } from '../safe-id.js';
+
+function parseHistoryParams(res, url, id) {
+  if (!isSafeSessionId(id)) {
+    respondJson(res, 400, { error: 'invalid session id' });
+    return null;
+  }
+  const cwd = url.searchParams.get('cwd');
+  if (!cwd || !cwd.trim()) {
+    respondJson(res, 400, { error: 'cwd is required' });
+    return null;
+  }
+  if (!isValidCwd(cwd)) {
+    respondJson(res, 400, { error: `not a directory: ${cwd}` });
+    return null;
+  }
+  try {
+    const provider = parseProvider(url.searchParams.get('provider'));
+    const account = resolveProviderSubscription(provider, url.searchParams.get('subscription'));
+    return { cwd, provider, account };
+  } catch (err) {
+    respondJson(res, 400, { error: err.message });
+    return null;
+  }
+}
 
 export function registerHistoryRoutes(router) {
   router.get('/api/history/:id', async (req, res, url, { id }) => {
@@ -17,16 +41,9 @@ export function registerHistoryRoutes(router) {
     // only, same as /api/resumable and /api/browse. isSafeSessionId is
     // checked once here per provider rather than relying on each
     // provider's own fetchHistory to validate `id`, since not all do.
-    if (!isSafeSessionId(id)) return respondJson(res, 400, { error: 'invalid session id' });
-    const cwd = url.searchParams.get('cwd') || process.cwd();
-    let provider;
-    let account;
-    try {
-      provider = parseProvider(url.searchParams.get('provider'));
-      account = resolveProviderSubscription(provider, url.searchParams.get('subscription'));
-    } catch (err) {
-      return respondJson(res, 400, { error: err.message });
-    }
+    const parsed = parseHistoryParams(res, url, id);
+    if (!parsed) return;
+    const { cwd, provider, account } = parsed;
     try {
       const messages = await provider.fetchHistory(id, cwd, { subscription: account?.id });
       return respondJson(res, 200, { messages });
@@ -39,16 +56,9 @@ export function registerHistoryRoutes(router) {
     // Same auth boundary and cwd/provider handling as the JSON route above -
     // this is that same read, just formatted for the "export .md" button
     // (app.js/history-pane.js) instead of the live stream renderer.
-    if (!isSafeSessionId(id)) return respondJson(res, 400, { error: 'invalid session id' });
-    const cwd = url.searchParams.get('cwd') || process.cwd();
-    let provider;
-    let account;
-    try {
-      provider = parseProvider(url.searchParams.get('provider'));
-      account = resolveProviderSubscription(provider, url.searchParams.get('subscription'));
-    } catch (err) {
-      return respondJson(res, 400, { error: err.message });
-    }
+    const parsed = parseHistoryParams(res, url, id);
+    if (!parsed) return;
+    const { cwd, provider, account } = parsed;
     try {
       const messages = await provider.fetchHistory(id, cwd, { subscription: account?.id });
       const markdown = messagesToMarkdown(messages, {
@@ -93,11 +103,20 @@ export function registerHistoryRoutes(router) {
     // registry row (and so no session token) to gate on - same Origin/Host-
     // only boundary as /api/history above. isValidCwd guards against an
     // arbitrary path being used to probe/write outside a real project.
-    const body = await readJsonBody(req);
+    let body;
+    try {
+      body = await readJsonBody(req);
+    } catch (err) {
+      if (err instanceof InvalidJsonError) return respondJson(res, 400, { error: err.message });
+      throw err;
+    }
     const cwd = typeof body.cwd === 'string' ? body.cwd : '';
     const sessionId = typeof body.sessionId === 'string' ? body.sessionId : '';
     if (!isValidCwd(cwd)) return respondJson(res, 400, { error: `not a directory: ${cwd}` });
-    if (!sessionId) return respondJson(res, 400, { error: 'sessionId is required' });
+    if (!sessionId || sessionId === '__proto__' || sessionId === 'constructor' || sessionId === 'prototype') {
+      return respondJson(res, 400, { error: sessionId ? 'invalid sessionId' : 'sessionId is required' });
+    }
+    if (typeof body.title !== 'string') return respondJson(res, 400, { error: 'title must be a string' });
     try {
       await setSessionTitle(cwd, sessionId, body.title);
       return respondJson(res, 200, { title: (body.title || '').trim().slice(0, 120) || null });

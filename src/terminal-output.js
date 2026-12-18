@@ -39,13 +39,13 @@ export function createTerminalOutput() {
     compressing = true;
     try {
       // Keep the latest chunk of each running command readily available.
-      for (const chunk of chunks) {
-        if (closed) break;
-        if (chunk.tried || active.get(chunk.id)?.latest === chunk.seq) continue;
+      while (!closed) {
+        const chunk = chunks.find((entry) => !entry.tried && active.get(entry.id)?.latest !== entry.seq);
+        if (!chunk) break;
         chunk.tried = true;
         try {
           const packed = await compress(chunk.data, options);
-          if (packed.length >= chunk.data.length || !chunks.includes(chunk)) continue;
+          if (closed || packed.length >= chunk.data.length || !chunks.includes(chunk)) continue;
           // zlib can return a view into a larger output allocation.
           const retained = Buffer.alloc(packed.length);
           packed.copy(retained);
@@ -123,10 +123,17 @@ export function createTerminalOutput() {
         size += chunk.size;
       }
       if (!forward) page.reverse();
+      const older = page.length
+        ? chunks.some((chunk) => chunk.seq < page[0].seq)
+        : forward
+          ? chunks.some((chunk) => chunk.seq <= after)
+          : before !== undefined
+            ? chunks.some((chunk) => chunk.seq < before)
+            : chunks.length > 0;
       return {
         dropped,
         running: [...active.values()].map(({ label }) => label || 'Command'),
-        older: chunks.some((chunk) => chunk.seq < (page[0]?.seq ?? 0)),
+        older,
         more: forward && candidates.length > page.length,
         chunks: await Promise.all(page.map(async ({ seq, packed, data }) => ({
           seq, text: (packed ? await decompress(data) : data).toString(),

@@ -7,26 +7,65 @@
 // other and every other key already in the file (hooks, permissions,
 // whatever the user has in there) always round-trips untouched.
 //
-// The atomic-write, corrupt-file-refusal and per-path serialized
-// read-modify-write machinery this relies on now lives in json-store.js,
-// shared with cockpit's own files under ~/.prompt-cockpit. This module keeps
-// the cwd -> settings-path knowledge and nothing else; its public API is
-// unchanged.
+// The atomic write and the per-path serialized read-modify-write queue live
+// in json-store.js, shared with cockpit's own files under ~/.prompt-cockpit.
+// This module keeps the cwd -> settings-path knowledge and the stricter
+// checked read a project's settings file gets.
+import { readFile } from 'node:fs/promises';
 import path from 'node:path';
-import { readJson, updateJson } from './json-store.js';
+import { writeJsonAtomic, withPathLock, replaceFileAtomic, writeQueueKey } from './json-store.js';
+
+// server-settings.js and chain-log.js import these from here.
+export { replaceFileAtomic, writeQueueKey };
 
 export function settingsPath(cwd) {
   return path.join(cwd, '.claude', 'settings.local.json');
 }
 
+// Lenient about content (a corrupt file reads as {}), not about access: a
+// read error other than ENOENT is thrown, never read as an empty file.
 export async function readSettingsFile(cwd) {
-  return readJson(settingsPath(cwd));
+  const { settings } = await readJsonSettingsChecked(settingsPath(cwd));
+  return settings;
 }
 
-// Serialization is keyed on the resolved settings-file path rather than the
-// resolved cwd, which is the same grouping (one settings file per cwd) - so
-// a plugin toggle and a thinking-budget change for one project still queue
-// up behind each other exactly as before.
+// Like readSettingsFile, but tells "missing" (fine to treat as {}) from
+// "corrupt" (must not be overwritten with {}, destroying content recoverable
+// by hand). A root that is not a plain object counts as corrupt, and a read
+// error other than ENOENT (EISDIR, EACCES) is thrown rather than read as empty.
+export async function readJsonSettingsChecked(filePath) {
+  let raw;
+  try {
+    raw = await readFile(filePath, 'utf-8');
+  } catch (err) {
+    if (err?.code === 'ENOENT') return { settings: {}, corrupt: false };
+    throw err;
+  }
+  try {
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { settings: {}, corrupt: true };
+    }
+    return { settings: parsed, corrupt: false };
+  } catch {
+    return { settings: {}, corrupt: true };
+  }
+}
+
+// `mutator(settings)` may mutate the freshly read settings in place and/or
+// return a value, which is this function's return value. The read, mutate and
+// write all hold the settings file's queue slot (json-store.js), so a plugin
+// toggle and a thinking-budget change for one project queue up behind each
+// other. The file is written owner-only (0o600).
 export async function updateSettingsFile(cwd, mutator) {
-  return updateJson(settingsPath(cwd), mutator);
+  const filePath = settingsPath(cwd);
+  return withPathLock(filePath, async () => {
+    const { settings, corrupt } = await readJsonSettingsChecked(filePath);
+    if (corrupt) {
+      throw new Error(`${filePath} contains invalid JSON - refusing to overwrite it. Fix or remove the file by hand, then retry.`);
+    }
+    const result = await mutator(settings);
+    await writeJsonAtomic(filePath, settings, { mode: 0o600 });
+    return result;
+  });
 }

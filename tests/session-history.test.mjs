@@ -1,6 +1,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { countWithinTokenBudget, countRealUserTurns, isRealUserTurn } from '../src/session-history.js';
+import { randomUUID } from 'node:crypto';
+import { mkdir, writeFile } from 'node:fs/promises';
+import path from 'node:path';
+import { countWithinTokenBudget, countRealUserTurns, isRealUserTurn, fetchSessionHistory } from '../src/session-history.js';
+import { forkConversation, resolveTurnUuid } from '../src/rewind.js';
+import { useTestSubscriptionSettings } from './helpers/subscription-settings.mjs';
+
+useTestSubscriptionSettings();
 
 function fakeMessage(charLength) {
   // countWithinTokenBudget estimates via JSON.stringify(message).length,
@@ -57,4 +64,44 @@ test('countRealUserTurns counts only real user turns across a mixed transcript',
     { type: 'user', message: { role: 'user', content: 'turn two' } },
   ];
   assert.equal(countRealUserTurns(messages), 2);
+});
+
+test('fetchSessionHistory and resolveTurnUuid do not truncate transcripts beyond 5000 messages', async () => {
+  const sessionId = randomUUID();
+  const projectDir = path.join(process.env.CLAUDE_CONFIG_DIR, 'projects', '-fixture-long');
+  await mkdir(projectDir, { recursive: true });
+
+  const totalTurns = 5010;
+  let parentUuid = null;
+  let lastTurnUuid = null;
+  const lines = [];
+  for (let i = 1; i <= totalTurns; i += 1) {
+    const uuid = randomUUID();
+    if (i === totalTurns) lastTurnUuid = uuid;
+    lines.push(JSON.stringify({
+      type: 'user',
+      uuid,
+      parentUuid,
+      sessionId,
+      cwd: '/tmp',
+      message: { role: 'user', content: `turn-${i}` },
+    }));
+    parentUuid = uuid;
+  }
+  await writeFile(path.join(projectDir, `${sessionId}.jsonl`), lines.join('\n') + '\n');
+
+  const history = await fetchSessionHistory(sessionId);
+  assert.equal(history.length, totalTurns);
+  assert.equal(history.at(-1).message.content, `turn-${totalTurns}`);
+
+  const resolvedUuid = await resolveTurnUuid(sessionId, undefined, totalTurns);
+  assert.equal(resolvedUuid, lastTurnUuid);
+});
+
+test('resolveTurnUuid and forkConversation reject unsafe session IDs', async () => {
+  const unsafeIds = ['', '..', '.', '../secret', `nested${path.sep}id`, 'a/b', 'x'.repeat(129), null, 123];
+  for (const unsafeId of unsafeIds) {
+    await assert.rejects(() => resolveTurnUuid(unsafeId, '/tmp', 1), /invalid session id/);
+    await assert.rejects(() => forkConversation(unsafeId, 'msg-1', '/tmp'), /invalid session id/);
+  }
 });

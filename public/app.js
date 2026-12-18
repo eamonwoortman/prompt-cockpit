@@ -1,7 +1,7 @@
 // Launcher (cwd picker + resume list), websocket wiring, and the core five
 // features' client-side glue. Rendering lives in stream-view.js, input in
 // compose.js/file-picker.js and the directory picker in dir-browser.js.
-import { getOperatorToken, appendOperatorQuery, initOperatorGate } from '/operator-auth.js';
+import { getOperatorToken, initOperatorGate } from '/operator-auth.js';
 import { renderMessage, resetStreamView, prependHistory, isScrolledToBottom, setAutoCollapsePreviousGroup, setCommandSource } from '/stream-view.js';
 import { initCompose } from '/compose.js';
 import { initComposePill } from '/command-pill.js';
@@ -165,11 +165,12 @@ const detailPane = initDetailPane({
   initialWidth: persistedTurnChartPrefs.detailPaneWidth,
   onWidthChange: (width) => patchSettings({ detailPaneWidth: width }),
   tasksToggleBtn: taskPanelToggleBtn,
+  offsetTarget: document.documentElement,
   getSubscription: () => currentSubscription,
   onAddDiffToPrompt: (text) => compose.appendText(text),
   loadDiff: async (mode) => {
     if (!sessionId) return { diff: '', error: 'no live session' };
-    const res = await fetch(`/api/sessions/${sessionId}/diff?mode=${encodeURIComponent(mode)}`, { headers: { authorization: `Bearer ${sessionToken}` } });
+    const res = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/diff?mode=${encodeURIComponent(mode)}`, { headers: { authorization: `Bearer ${sessionToken}` } });
     return diffFromResponse(res);
   },
 });
@@ -332,7 +333,8 @@ function openAgentTab(block) {
   // artifact, so waiting never helps
   // for a Grok/Codex session; that's a different condition from Claude just
   // not having reported its session id yet.
-  if (currentProvider !== 'claude') {
+  const supportsSubagentTranscripts = currentCapabilities?.subagentTranscripts ?? (currentProvider === 'claude');
+  if (!supportsSubagentTranscripts) {
     alert('Subagent transcripts are only available for Claude sessions.');
     return;
   }
@@ -375,8 +377,14 @@ if (turnChartAxisPositionSelect) {
   });
 }
 
-if (persistedTurnChartPrefs.turnChartMetric && turnChartMetricSelect.querySelector(`option[value="${persistedTurnChartPrefs.turnChartMetric}"]`)) {
-  turnChartMetricSelect.value = persistedTurnChartPrefs.turnChartMetric;
+const persistedTurnChartMetric = persistedTurnChartPrefs.turnChartMetric;
+const escapedTurnChartMetric = persistedTurnChartMetric
+  ? (typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+    ? CSS.escape(persistedTurnChartMetric)
+    : String(persistedTurnChartMetric).replace(/["\\]/g, '\\$&'))
+  : '';
+if (persistedTurnChartMetric && turnChartMetricSelect.querySelector(`option[value="${escapedTurnChartMetric}"]`)) {
+  turnChartMetricSelect.value = persistedTurnChartMetric;
   turnChartMetricSelect.dispatchEvent(new Event('change'));
 }
 turnChartMetricSelect.addEventListener('change', () => patchSettings({ turnChartMetric: turnChartMetricSelect.value }));
@@ -386,21 +394,21 @@ if (turnChartExcludeCacheMissCheckbox) {
   );
 }
 
+function sendWs(payload) {
+  if (!ws || ws.readyState !== WebSocket.OPEN) {
+    showNotice('Not connected - reconnecting...');
+    return false;
+  }
+  ws.send(JSON.stringify(payload));
+  return true;
+}
+
 const queuePanel = initQueuePanel({
   panel: document.getElementById('queuePanel'),
   listEl: document.getElementById('queueList'),
-  onReorder: (queueIds) => {
-    if (!ws || ws.readyState !== WebSocket.OPEN) return;
-    ws.send(JSON.stringify({ type: 'queue-reorder', queueIds }));
-  },
-  onRemove: (queueId) => {
-    if (!ws || ws.readyState !== WebSocket.OPEN) return;
-    ws.send(JSON.stringify({ type: 'queue-remove', queueId }));
-  },
-  onSendNow: (queueId) => {
-    if (!ws || ws.readyState !== WebSocket.OPEN) return;
-    ws.send(JSON.stringify({ type: 'queue-send-now', queueId }));
-  },
+  onReorder: (queueIds) => sendWs({ type: 'queue-reorder', queueIds }),
+  onRemove: (queueId) => sendWs({ type: 'queue-remove', queueId }),
+  onSendNow: (queueId) => sendWs({ type: 'queue-send-now', queueId }),
 });
 const historyPane = initHistoryPane({
   modal: document.getElementById('historyModal'),
@@ -424,6 +432,7 @@ let availableAgents = []; // Query.supportedAgents(), fetched once on connect - 
 let selectedAgentName = null;
 let currentModel = null; // set from cockpit:hello/state - see applySession
 let currentProvider = 'claude';
+let currentCapabilities = {};
 let currentCwd = null; // set from cockpit:hello/state - see applySession; used by the export-session route
 // The provider-native conversation id, distinct from Cockpit's live-session
 // id. Older servers call it `claudeSessionId`; newer ones expose the neutral
@@ -449,6 +458,10 @@ function composePlaceholder() {
 }
 let cachedModels = null; // Query.supportedModels() result, fetched once per session for /model or Settings
 let settingsEffortModelsPending = false;
+// Declared here above dynamicModelCatalog/fillSettingsEffortSelect so top-level
+// init (and dynamic-provider calls) cannot hit a TDZ ReferenceError before fillStartModels().
+let startModelCatalog = [];
+let startModelCatalogProvider = null;
 // Whether the plugin panel has already paid its one reload cost for this
 // session (B2) - opening Settings repeatedly used to re-run reload-plugins
 // (and its side effect of reloading commands/agents/MCP servers) every
@@ -468,6 +481,9 @@ let turnIndexUnreliable = false; // set from cockpit:hello/state - hides the rew
 let lastSeq = 0;
 let reconnectAttempt = 0;
 let reconnectTimer = null;
+let historyLoadGen = 0;
+let sessionTransitionGen = 0;
+let startingSession = false;
 // Debug capture only (reportStuckBtn below) - epoch ms of the last message
 // this socket actually received, so a report can show "stuck for Ns" rather
 // than just the state label's word.
@@ -503,14 +519,12 @@ const approvalPanel = initApprovalPanel({
   detailPane,
   tabChrome,
   isLiveWorker: () => document.body.classList.contains('live-worker'),
-  postDecision: (payload) => fetch(`/api/sessions/${sessionId}/approval-decision`, {
+  postDecision: (payload) => fetch(`/api/sessions/${encodeURIComponent(sessionId)}/approval-decision`, {
     method: 'POST',
     headers: { 'content-type': 'application/json', ...authHeaders() },
     body: JSON.stringify(payload),
   }),
-  sendFollowUpInput: (text) => {
-    if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'input', text }));
-  },
+  sendFollowUpInput: (text) => sendWs({ type: 'input', text }),
 });
 
 const ACTIVE_SESSION_KEY = 'cockpit:activeSession';
@@ -800,7 +814,7 @@ initAskPicker({
 // isn't already doing its own optimistic-UI-plus-alert() handling (selectModel,
 // setMode, etc.) used to repeat this by hand.
 async function sessionFetch(path, opts = {}) {
-  const res = await fetch(`/api/sessions/${sessionId}${path}`, {
+  const res = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}${path}`, {
     ...opts,
     headers: { ...authHeaders(), ...(opts.headers || {}) },
   });
@@ -821,7 +835,7 @@ async function fetchModels() {
 
 async function selectModel(model) {
   try {
-    const res = await fetch(`/api/sessions/${sessionId}/model`, {
+    const res = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/model`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', ...authHeaders() },
       body: JSON.stringify({ model }),
@@ -911,14 +925,16 @@ function refreshCommandsAndAgents() {
   if (!sessionId) return;
   const gen = ++commandsAndAgentsGen;
   const forSessionId = sessionId;
-  fetch(`/api/sessions/${forSessionId}/commands`, { headers: authHeaders() })
-    .then((r) => r.json()).then((cmds) => {
-      if (gen !== commandsAndAgentsGen) return;
-      availableCommands = cmds;
+  fetch(`/api/sessions/${encodeURIComponent(forSessionId)}/commands`, { headers: authHeaders() })
+    .then((r) => (r.ok ? r.json() : Promise.reject(new Error(`HTTP ${r.status}`))))
+    .then((cmds) => {
+      if (gen !== commandsAndAgentsGen || forSessionId !== sessionId) return;
+      availableCommands = Array.isArray(cmds) ? cmds : [];
     }).catch(() => {});
-  fetch(`/api/sessions/${forSessionId}/agents`, { headers: authHeaders() })
-    .then((r) => r.json()).then((agents) => {
-      if (gen !== commandsAndAgentsGen) return;
+  fetch(`/api/sessions/${encodeURIComponent(forSessionId)}/agents`, { headers: authHeaders() })
+    .then((r) => (r.ok ? r.json() : Promise.reject(new Error(`HTTP ${r.status}`))))
+    .then((agents) => {
+      if (gen !== commandsAndAgentsGen || forSessionId !== sessionId) return;
       availableAgents = Array.isArray(agents) ? agents : [];
       agentsBtn.hidden = availableAgents.length === 0;
       // A previously-armed agent may no longer exist post-reload - drop it
@@ -1054,7 +1070,7 @@ autoContinueBtn.addEventListener('click', () => setAutoContinue(autoContinueBtn.
 // applySession.
 async function setAutoContinue(enabled) {
   try {
-    const res = await fetch(`/api/sessions/${sessionId}/auto-continue`, {
+    const res = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/auto-continue`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', ...authHeaders() },
       body: JSON.stringify({ enabled }),
@@ -1076,8 +1092,28 @@ async function setAutoContinue(enabled) {
 // process for it, same as closing a terminal.
 async function closeSession() {
   if (!sessionId) return;
+  const forSessionId = sessionId;
   intentionalClose = true;
-  await fetch(`/api/sessions/${sessionId}`, { method: 'DELETE', headers: authHeaders() });
+  try {
+    const res = await fetch(`/api/sessions/${encodeURIComponent(forSessionId)}`, { method: 'DELETE', headers: authHeaders() });
+    if (!res.ok && res.status !== 404) {
+      const err = await res.json().catch(() => ({}));
+      if (sessionId === forSessionId) {
+        intentionalClose = false;
+        if (!ws || ws.readyState === WebSocket.CLOSED) connect(forSessionId, sessionToken, { reconnect: true });
+      }
+      alert(`could not close session: ${err.error || res.statusText}`);
+      return;
+    }
+  } catch (err) {
+    if (sessionId === forSessionId) {
+      intentionalClose = false;
+      if (!ws || ws.readyState === WebSocket.CLOSED) connect(forSessionId, sessionToken, { reconnect: true });
+    }
+    alert(`could not close session: ${err.message || err}`);
+    return;
+  }
+  if (sessionId !== forSessionId) return;
   sessionListPane.refreshCount();
   returnToLauncher();
 }
@@ -1088,9 +1124,10 @@ async function closeSession() {
 // stuck or off-topic session, without re-typing the launcher picks.
 async function resetSession() {
   if (!sessionId) return;
+  historyLoadGen += 1;
   intentionalClose = true;
   try {
-    const res = await fetch(`/api/sessions/${sessionId}/reset`, {
+    const res = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/reset`, {
       method: 'POST',
       headers: authHeaders(),
     });
@@ -1135,13 +1172,13 @@ const chainUi = initChainUi({
   awayRow: document.getElementById('chainAwayNowRow'),
   errorEl: document.getElementById('chainError'),
   getCatalog: () => providerCatalog,
-  post: (action, body) => fetch(`/api/sessions/${sessionId}/${action}`, {
+  post: (action, body) => fetch(`/api/sessions/${encodeURIComponent(sessionId)}/${action}`, {
     method: 'POST',
     headers: { 'content-type': 'application/json', ...authHeaders() },
     body: JSON.stringify(body),
   }),
-  get: (action) => fetch(`/api/sessions/${sessionId}/${action}`, { headers: authHeaders() }),
-  sendAway: (value) => { if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'away', value })); },
+  get: (action) => fetch(`/api/sessions/${encodeURIComponent(sessionId)}/${action}`, { headers: authHeaders() }),
+  sendAway: (value) => sendWs({ type: 'away', value }),
   onChained: openChainedSession,
 });
 
@@ -1259,7 +1296,7 @@ const sessionControlsPanel = initSessionControlsPanel({
   getGitGuardMode: async () => {
     try {
       const res = sessionId
-        ? await fetch(`/api/sessions/${sessionId}/git-guard`, { headers: authHeaders() })
+        ? await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/git-guard`, { headers: authHeaders() })
         : await fetch('/api/git-guard');
       return res.ok ? res.json() : null;
     } catch {
@@ -1281,14 +1318,14 @@ const sessionControlsPanel = initSessionControlsPanel({
   getHandshakeStatus: async () => {
     if (!sessionId) return null;
     try {
-      const res = await fetch(`/api/sessions/${sessionId}`, { headers: authHeaders() });
+      const res = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}`, { headers: authHeaders() });
       return res.ok ? res.json() : null;
     } catch {
       return null; // offline/blocked - status just keeps showing its last-known value
     }
   },
   saveHandshakeValue: async (value) => {
-    const res = await fetch(`/api/sessions/${sessionId}/handshake`, {
+    const res = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/handshake`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', ...authHeaders() },
       body: JSON.stringify({ value }),
@@ -1299,11 +1336,11 @@ const sessionControlsPanel = initSessionControlsPanel({
   permissionRulesListEl: document.getElementById('permissionRulesList'),
   getPermissionRules: async () => {
     if (!sessionId) return null;
-    const res = await fetch(`/api/sessions/${sessionId}/permissions`, { headers: authHeaders() });
+    const res = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/permissions`, { headers: authHeaders() });
     return res.ok ? res.json() : null;
   },
   revokePermissionRule: async (rule) => {
-    await fetch(`/api/sessions/${sessionId}/permissions`, {
+    await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/permissions`, {
       method: 'DELETE',
       headers: { 'content-type': 'application/json', ...authHeaders() },
       body: JSON.stringify({ rule }),
@@ -1343,7 +1380,7 @@ sessionRenameForm.addEventListener('submit', () => {
   if (next === (currentSessionName || '')) return;
   tabChrome.rename(next);
   sessionLabelErrorEl.hidden = true;
-  fetch(`/api/sessions/${sessionId}/title`, {
+  fetch(`/api/sessions/${encodeURIComponent(sessionId)}/title`, {
     method: 'POST',
     headers: { 'content-type': 'application/json', ...authHeaders() },
     body: JSON.stringify({ title: next }),
@@ -1378,22 +1415,21 @@ function effortLabel(provider, value) {
 
 function applyModelBadge(session) {
   if (!currentModel) { modelBadge.hidden = true; return; }
+  const caps = session.capabilities || currentCapabilities || {};
   const parts = [currentModel];
-  if (currentProvider === 'grok') {
-    // Always shown, not just when explicitly set - mirrors thinking's own
-    // "thinking default" fallback below rather than silently dropping the
-    // part when session.effort happens to be falsy.
-    parts.push(`${session.effort ? effortLabel('grok', session.effort) : 'default'} effort`);
-  } else if (currentProvider === 'claude') {
+  if (caps.effort) {
+    // Shown whenever effort is supported, not just when explicitly set -
+    // mirrors thinking's own "thinking default" fallback below rather than
+    // silently dropping the part when session.effort happens to be falsy.
+    parts.push(`${session.effort ? effortLabel(currentProvider, session.effort) : 'default'} effort`);
+  } else if (session.effort) {
+    parts.push(`${effortLabel(currentProvider, session.effort)} effort`);
+  }
+  if (caps.thinkingBudget) {
     // Three distinct thinking states, not two - 0 is a real explicit "Off"
     // (falsy, can't share a branch with "unset"); null/undefined is
     // "Default", resolving model-dependently (adaptive on for Opus5/
-    // Sonnet5/Fable5, off on older models). Unset effort means Claude Code
-    // picks a per-model tier the cockpit can't see, so say "default" rather
-    // than guess one.
-    parts.push(`${session.effort ? effortLabel('claude', session.effort) : 'default'} effort`);
-    // Off can be stored yet not honored (e.g. Sonnet 5.5 at xhigh, or a model
-    // that always thinks) - say so instead of claiming it's off.
+    // Sonnet5/Fable5, off on older models).
     const offIgnored = session.maxThinkingTokens === 0 && offBlockedReason(currentModel, session.effort) != null;
     parts.push(
       offIgnored
@@ -1404,10 +1440,6 @@ function applyModelBadge(session) {
           ? `thinking ${formatThinkingTokens(session.maxThinkingTokens)}`
           : 'thinking default',
     );
-  } else if (session.effort) {
-    // Other providers can advertise an effort capability without inheriting
-    // Claude's thinking-budget terminology or defaults.
-    parts.push(`${effortLabel(currentProvider, session.effort)} effort`);
   }
   modelBadge.textContent = parts.join(' · ');
   modelBadge.hidden = false;
@@ -1419,6 +1451,8 @@ function formatThinkingTokens(tokens) {
 
 function returnToLauncher() {
   intentionalClose = true;
+  historyLoadGen += 1;
+  sessionTransitionGen += 1;
   if (reconnectTimer) {
     clearTimeout(reconnectTimer);
     reconnectTimer = null;
@@ -1447,12 +1481,17 @@ function returnToLauncher() {
   document.body.dataset.screen = 'launcher';
   autoContinueLabel.hidden = true;
   rateLimitBanner.hidden = true;
+  loadHistoryBar.hidden = true;
+  loadHistoryBtn.disabled = false;
+  loadHistoryBtn.textContent = 'Load earlier history';
   // Hides the panel even if the setting is persisted on (B9) - it otherwise
   // kept floating above the hidden compose box on the launcher screen.
   // Internal `enabled` flag is restored to match the setting in connect()
   // below, once there's a session for it to chart again.
   turnChart.setEnabled(false);
+  turnChart.reset();
   detailPane.setEnabled(false); // same B9-style force-hide - nothing to show once there's no live session
+  detailPane.reset(streamEl);
   queuePanel.reset();
   agentsList.hidden = true;
   agentsList.innerHTML = '';
@@ -1461,11 +1500,28 @@ function returnToLauncher() {
   selectedAgentName = null;
   applyAgentArmedIndicator();
   compactBtn.classList.remove('compact-urgent');
+  currentCapabilities = {};
   currentCwd = null;
   currentProviderSessionId = null;
   currentSessionName = null;
+  exportBtn.disabled = true;
+  sessionLabelEl.textContent = '';
+  sessionLabelEl.title = '';
   sessionLabelErrorEl.hidden = true;
   modelBadge.hidden = true;
+  const thinkingGroup = document.getElementById('thinkingControlsGroup');
+  if (thinkingGroup) thinkingGroup.hidden = true;
+  const effortGroup = document.getElementById('effortControlsGroup');
+  if (effortGroup) effortGroup.hidden = true;
+  for (const tab of document.querySelectorAll('.settings-tab[data-settings-tab="mcp"], .settings-tab[data-settings-tab="plugins"]')) {
+    tab.hidden = true;
+  }
+  const mcpNote = document.getElementById('mcpProviderNote');
+  const pluginNote = document.getElementById('pluginProviderNote');
+  if (mcpNote) mcpNote.hidden = true;
+  if (pluginNote) pluginNote.hidden = true;
+  const chainSettingsRows = document.getElementById('chainSettingsRows');
+  if (chainSettingsRows) chainSettingsRows.hidden = true;
   stopBtn.hidden = true;
   disarmStop();
   pendingTurnsBadge.hidden = true;
@@ -1680,7 +1736,7 @@ async function refreshSettingsEffortCatalog() {
   applyThinkingRules();
 }
 
-fillSettingsEffortSelect('grok'); // placeholder population before any session summary arrives
+fillSettingsEffortSelect(typeof currentProvider === 'string' ? currentProvider : 'claude'); // placeholder population before any session summary arrives
 effortBtn.addEventListener('change', () => selectEffort());
 
 async function selectEffort() {
@@ -1692,7 +1748,7 @@ async function selectEffort() {
   if (!effortBtn.value) return;
   if (effortErrorEl) effortErrorEl.hidden = true;
   try {
-    const res = await fetch(`/api/sessions/${sessionId}/effort`, {
+    const res = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/effort`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', ...authHeaders() },
       body: JSON.stringify({ effort: effortBtn.value }),
@@ -1721,7 +1777,7 @@ async function selectThinking() {
   // trigger repeatedly (the budget/display selects fire on every change).
   thinkingErrorEl.hidden = true;
   try {
-    const res = await fetch(`/api/sessions/${sessionId}/thinking`, {
+    const res = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/thinking`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', ...authHeaders() },
       body: JSON.stringify({ maxThinkingTokens, thinkingDisplay }),
@@ -1743,14 +1799,37 @@ function showThinkingError(message) {
 document.addEventListener('keydown', (event) => {
   if (document.body.classList.contains('watch-only')) return; // both shortcuts POST to the session
   if (event.key === 'Tab' && event.shiftKey && sessionId && !isSupervisedWorker()) {
+    if (event.target?.closest?.('dialog') || document.querySelector('dialog[open]')) return;
+    const interactive = event.target?.closest?.('input, select, button, a, textarea')
+      || (/^(INPUT|SELECT|BUTTON|A|TEXTAREA)$/i.test(event.target?.tagName || '') ? event.target : null);
+    if (interactive && interactive.id !== 'composeInput') return;
     event.preventDefault();
     cycleMode();
   }
   // Esc-stops-the-turn. Pickers stopPropagation on their own Escape, and
-  // an open dialog is dismissed natively instead of interrupting the turn.
+  // an open dialog or non-dialog overlay is dismissed instead of interrupting
+  // the turn.
   if (event.key === 'Escape') {
-    if (event.target.closest('dialog') || document.querySelector('dialog[open]')) return;
+    if (event.target?.closest?.('dialog') || document.querySelector('dialog[open]')) return;
     if (isSuggestionPickerOpen()) return;
+    if (sessionListPane?.isOpen?.()) {
+      event.preventDefault();
+      sessionListPane.closePane();
+      return;
+    }
+    if (agentsList && !agentsList.hidden) {
+      event.preventDefault();
+      agentsList.hidden = true;
+      agentsBtn?.classList?.remove('open');
+      agentsBtn?.setAttribute?.('aria-expanded', 'false');
+      return;
+    }
+    const chainMenuEl = document.getElementById?.('chainMenu');
+    if (chainMenuEl && !chainMenuEl.hidden) {
+      event.preventDefault();
+      chainMenuEl.hidden = true;
+      return;
+    }
     if (!stopBtn.hidden) {
       event.preventDefault();
       interruptTurn();
@@ -1934,15 +2013,36 @@ copyLastBtn.addEventListener('click', () => {
   }).catch(() => {});
 });
 
-// Export the whole transcript as markdown - a plain navigation, not a
-// fetch+Blob dance, since the /markdown route sets content-disposition:
-// attachment itself (src/server.js), so the browser just downloads it.
-exportBtn.addEventListener('click', () => {
+// Export the whole transcript as markdown via fetch + Blob download so
+// patchFetch attaches the operator token in headers without putting `?op=`
+// into browser history.
+exportBtn.addEventListener('click', async () => {
   if (!sessionId || !currentProviderSessionId) return;
   const params = new URLSearchParams({ cwd: currentCwd || '', provider: currentProvider });
   if (currentSubscription) params.set('subscription', currentSubscription);
-  appendOperatorQuery(params);
-  window.location.href = `/api/history/${currentProviderSessionId}/markdown?${params}`;
+  const url = `/api/history/${encodeURIComponent(currentProviderSessionId)}/markdown?${params}`;
+  try {
+    const res = await fetch(url);
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      showNotice(`Could not export transcript: ${err.error || res.statusText}`);
+      return;
+    }
+    const blob = await res.blob();
+    const disposition = res.headers?.get?.('content-disposition') || '';
+    const match = /filename="([^"]+)"/.exec(disposition);
+    const filename = match ? match[1] : `session-${currentProviderSessionId}.md`;
+    const objectUrl = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = objectUrl;
+    link.download = filename;
+    document.body.append(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+  } catch (err) {
+    showNotice(`Could not export transcript: ${err.message || err}`);
+  }
 });
 
 // Cancel the in-flight turn - Grok CLI's Esc/Ctrl+C equivalent.
@@ -1966,7 +2066,7 @@ async function interruptTurn() {
   interruptInFlight = true;
   const forSessionId = sessionId;
   try {
-    const res = await fetch(`/api/sessions/${sessionId}/interrupt`, {
+    const res = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/interrupt`, {
       method: 'POST',
       headers: authHeaders(),
     });
@@ -1995,7 +2095,7 @@ async function forceIdleSession() {
   forceIdleInFlight = true;
   const forSessionId = sessionId;
   try {
-    const res = await fetch(`/api/sessions/${sessionId}/force-idle`, {
+    const res = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/force-idle`, {
       method: 'POST',
       headers: authHeaders(),
     });
@@ -2075,11 +2175,14 @@ stopBtn.addEventListener('click', () => {
 // for the note rather than a persistent field: stats-panel.js's innerHTML
 // rebuilds on every usage push, which would wipe a live input mid-type.
 function runCompact() {
-  if (!ws || ws.readyState !== WebSocket.OPEN) return;
-  const note = prompt('Optional - what should Claude keep in mind after compacting? (blank to skip)');
+  if (!ws || ws.readyState !== WebSocket.OPEN) {
+    showNotice('Not connected - reconnecting...');
+    return;
+  }
+  const note = prompt(`Optional - what should ${sessionProviderLabel()} keep in mind after compacting? (blank to skip)`);
   if (note === null) return; // cancelled, not just left blank
   const text = note.trim() ? `/compact ${note.trim()}` : '/compact';
-  ws.send(JSON.stringify({ type: 'input', text }));
+  sendWs({ type: 'input', text });
 }
 
 compactBtn.addEventListener('click', runCompact);
@@ -2104,7 +2207,7 @@ async function reportStuckState() {
   let serverError = null;
   if (sessionId) {
     try {
-      const res = await fetch(`/api/sessions/${sessionId}/debug`, { headers: authHeaders() });
+      const res = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/debug`, { headers: authHeaders() });
       serverState = res.ok ? await res.json() : null;
       if (!res.ok) serverError = `HTTP ${res.status}`;
     } catch (err) {
@@ -2145,7 +2248,7 @@ async function setMode(next) {
   }
   modeChangeInFlight = true;
   try {
-    const res = await fetch(`/api/sessions/${sessionId}/mode`, {
+    const res = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/mode`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', ...authHeaders() },
       body: JSON.stringify({ mode: next }),
@@ -2161,6 +2264,9 @@ async function setMode(next) {
       modeBtn.value = currentMode; applyModeColor(currentMode);
     }
     // On success, the server pushes the confirmed mode back via cockpit:state.
+  } catch (err) {
+    modeBtn.value = currentMode; applyModeColor(currentMode);
+    showNotice(`Could not change mode to ${next}: ${err.message || err}`);
   } finally {
     modeChangeInFlight = false;
   }
@@ -2173,10 +2279,14 @@ loadHistoryBtn.addEventListener('click', loadEarlierHistory);
 // demand rather than cached (see loadEarlierHistory on the server), same
 // as claude-realtime-usage's "load full history" button.
 async function loadEarlierHistory() {
+  if (!sessionId) return;
+  const gen = ++historyLoadGen;
+  const forSessionId = sessionId;
   loadHistoryBtn.disabled = true;
   loadHistoryBtn.textContent = 'Loading...';
   try {
     const { messages } = await sessionFetch('/earlier-history');
+    if (gen !== historyLoadGen || forSessionId !== sessionId) return;
     // Deliberately no onToolCallStarted/onToolResultArrived here (unlike the
     // live renderMessage call site above) - wiring those would hijack the
     // live "follow most recent tool call" view to whatever the oldest
@@ -2185,14 +2295,16 @@ async function loadEarlierHistory() {
     // Chunked across animation frames for a long transcript (stream-view.js)
     // - awaited so "Loading..." stays up, and the bar only hides, until the
     // whole batch has actually landed in the DOM.
-    await prependHistory(streamEl, messages, {
+    const inserted = await prependHistory(streamEl, messages, {
       onRewindClick: canForkConversation ? onRewindClick : null,
       hasFileCheckpointing, turnIndexUnreliable, rewindLabel: rewindButtonLabel(),
       onSelectToolCall: selectLiveToolCall,
       onOpenAgentTab: openAgentTab,
     });
+    if (!inserted || gen !== historyLoadGen || forSessionId !== sessionId) return;
     loadHistoryBar.hidden = true;
   } catch (err) {
+    if (gen !== historyLoadGen || forSessionId !== sessionId) return;
     loadHistoryBtn.disabled = false;
     loadHistoryBtn.textContent = 'Load earlier history (failed, click to retry)';
   }
@@ -2204,6 +2316,8 @@ function rewindButtonLabel() {
 }
 
 async function onRewindClick(turnIndex) {
+  const forSessionId = sessionId;
+  if (!forSessionId) return;
   // The conversation fork is non-destructive (opens as a brand new session,
   // this one is untouched) - but there is only one folder on disk, shared
   // by both, so a file revert has nowhere else to happen. It reverts files
@@ -2215,19 +2329,27 @@ async function onRewindClick(turnIndex) {
     ? 'Rewind here? Opens a new session forked at this point.'
     : `Fork back to here? Opens a new ${sessionProviderLabel()} session at this turn.${rewindIncludesSelectedTurn ? ' Includes this turn and its response.' : ''}`;
   if (!confirm(`${lead} ${fileNote}`)) return;
-  const res = await fetch(`/api/sessions/${sessionId}/rewind`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json', ...authHeaders() },
-    body: JSON.stringify({ turnIndex }),
-  });
-  if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    const verb = hasFileCheckpointing ? 'rewind' : 'fork';
-    alert(`${verb} failed: ${err.error || res.statusText}`);
-    return;
+  if (sessionId !== forSessionId) return;
+  const verb = hasFileCheckpointing ? 'rewind' : 'fork';
+  try {
+    const res = await fetch(`/api/sessions/${encodeURIComponent(forSessionId)}/rewind`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', ...authHeaders() },
+      body: JSON.stringify({ turnIndex }),
+    });
+    if (sessionId !== forSessionId) return;
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      alert(`${verb} failed: ${err.error || res.statusText}`);
+      return;
+    }
+    const { newSession } = await res.json();
+    if (sessionId !== forSessionId) return;
+    if (newSession) connect(newSession.id, newSession.token);
+  } catch (err) {
+    if (sessionId !== forSessionId) return;
+    alert(`${verb} failed: ${err.message || err}`);
   }
-  const { newSession } = await res.json();
-  if (newSession) connect(newSession.id, newSession.token);
 }
 
 function targetValue(providerId, accountId) {
@@ -2368,6 +2490,9 @@ async function loadRunningNow(sessions, gen) {
   }
 }
 
+// The history and session-title routes refuse a session with no recorded cwd.
+const hasCwd = (s) => typeof s.cwd === 'string' && s.cwd.trim().length > 0;
+
 async function loadResumable() {
   const provider = selectedProvider();
   const subscription = selectedSubscription();
@@ -2385,13 +2510,20 @@ async function loadResumable() {
   }
   const params = new URLSearchParams({ provider });
   if (subscription) params.set('subscription', subscription);
-  const res = await fetch(`/api/resumable?${params}`);
-  if (gen !== resumableGen) return;
-  if (!res.ok) {
-    console.error('loadResumable failed:', (await res.json().catch(() => ({}))).error || res.statusText);
+  let sessions;
+  try {
+    const res = await fetch(`/api/resumable?${params}`);
+    if (gen !== resumableGen) return;
+    if (!res.ok) {
+      console.error('loadResumable failed:', (await res.json().catch(() => ({}))).error || res.statusText);
+      return;
+    }
+    sessions = await res.json();
+  } catch (err) {
+    if (gen !== resumableGen) return;
+    console.error('loadResumable failed:', err);
     return;
   }
-  const sessions = await res.json();
   if (gen !== resumableGen) return;
   const jobIds = [...new Set(sessions.map((s) => s.job?.jobId).filter((id) => typeof id === 'string'))].slice(0, 50);
   let jobsById = {};
@@ -2413,6 +2545,7 @@ async function loadResumable() {
   const handlers = {
     onResume: (s) => startSession({ cwd: s.cwd, resume: s.sessionId, provider, subscription: s.subscription || subscription }),
     onRename: async (s) => {
+      if (!hasCwd(s)) return;
       const next = prompt('Rename this session:', s.title || '');
       if (next === null) return;
       try {
@@ -2426,7 +2559,7 @@ async function loadResumable() {
         // offline/blocked - list just keeps showing the old title, not fatal
       }
     },
-    onView: (s) => historyPane.open({
+    onView: (s) => hasCwd(s) && historyPane.open({
       sessionId: s.sessionId,
       cwd: s.cwd,
       label: s.title || s.label,
@@ -2466,8 +2599,6 @@ function updateStartNameSummary() {
 startNameInput.addEventListener('input', updateStartNameSummary);
 
 let startModelsRequest = 0;
-let startModelCatalog = [];
-let startModelCatalogProvider = null;
 async function fillStartModels() {
   const request = ++startModelsRequest;
   const provider = selectedProvider();
@@ -2790,37 +2921,46 @@ document.getElementById('launcherForm').addEventListener('submit', (event) => {
 });
 
 async function startSession({ cwd, resume, model, provider, name, effort, thinkingBudget, subscription = selectedSubscription() }) {
-  if (provider === 'codex' && !(await ensureCodexGitGuardConfigured(cwd))) return;
-  const res = await fetch('/api/sessions', {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    // `effort` is a Grok spawn-time flag (grok-acp.js), so it's part of
-    // creation itself - see routes/sessions.js. Claude's thinking budget has
-    // no such creation-time param (it's always a live Query call), so it
-    // rides in separately below once we have a token to call with.
-    body: JSON.stringify({ cwd, resume, model, provider, name, effort, subscription, hideBuiltinPeerTools: loadSettings().hideBuiltinPeerTools }),
-  });
-  if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    alert(`could not start session: ${err.error || res.statusText}`);
-    return;
-  }
-  const { id, token } = await res.json();
-  if (cwd) rememberRecentFolder(cwd);
-  if (thinkingBudget) {
-    // Best-effort: if this fails the session still starts fine at the SDK's
-    // own model-dependent default, not worth blocking connect() over.
-    // thinkingBudget is always a non-empty string when truthy - '0' (Off)
-    // included, since JS string '0' is truthy even though numeric 0 isn't;
-    // only the real "Default" value ('') is falsy and skips this block.
-    await fetch(`/api/sessions/${id}/thinking`, {
+  if (startingSession) return;
+  startingSession = true;
+  sessionTransitionGen += 1;
+  try {
+    if (provider === 'codex' && !(await ensureCodexGitGuardConfigured(cwd))) return;
+    const res = await fetch('/api/sessions', {
       method: 'POST',
-      headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
-      body: JSON.stringify({ maxThinkingTokens: Number(thinkingBudget) }),
-    }).catch(() => {});
+      headers: { 'content-type': 'application/json' },
+      // `effort` is a Grok spawn-time flag (grok-acp.js), so it's part of
+      // creation itself - see routes/sessions.js. Claude's thinking budget has
+      // no such creation-time param (it's always a live Query call), so it
+      // rides in separately below once we have a token to call with.
+      body: JSON.stringify({ cwd, resume, model, provider, name, effort, subscription, hideBuiltinPeerTools: loadSettings().hideBuiltinPeerTools }),
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      alert(`could not start session: ${err.error || res.statusText}`);
+      return;
+    }
+    const { id, token } = await res.json();
+    if (cwd) rememberRecentFolder(cwd);
+    if (thinkingBudget) {
+      // Best-effort: if this fails the session still starts fine at the SDK's
+      // own model-dependent default, not worth blocking connect() over.
+      // thinkingBudget is always a non-empty string when truthy - '0' (Off)
+      // included, since JS string '0' is truthy even though numeric 0 isn't;
+      // only the real "Default" value ('') is falsy and skips this block.
+      await fetch(`/api/sessions/${encodeURIComponent(id)}/thinking`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
+        body: JSON.stringify({ maxThinkingTokens: Number(thinkingBudget) }),
+      }).catch(() => {});
+    }
+    connect(id, token);
+    void checkForToolUpdate(provider);
+  } catch (err) {
+    alert(`could not start session: ${err.message || err}`);
+  } finally {
+    startingSession = false;
   }
-  connect(id, token);
-  void checkForToolUpdate(provider);
 }
 
 // Async, best-effort "newer version available" popup after a session starts.
@@ -2873,6 +3013,12 @@ document.getElementById('updateAvailableCopyBtn').addEventListener('click', asyn
 // was down. Everything else is a new session as far as the client's view
 // goes - full reset, full replay.
 function connect(id, token, { reconnect = false } = {}) {
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
+  historyLoadGen += 1;
+  sessionTransitionGen += 1;
   if (ws) {
     // Plain assignment (not addEventListener), so this fully detaches the
     // old socket's handlers before closing it - otherwise its 'close'
@@ -2922,6 +3068,7 @@ function connect(id, token, { reconnect = false } = {}) {
     agentsList.innerHTML = '';
     agentsBtn.classList.remove('open');
     cachedModels = null;
+    currentCapabilities = {};
     settingsEffortModelsPending = false;
     hasFileCheckpointing = true; // corrected by cockpit:hello before any message can reach renderMessage
     canForkConversation = true;
@@ -2953,7 +3100,7 @@ function connect(id, token, { reconnect = false } = {}) {
   const protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
   const op = getOperatorToken();
   const opQ = op ? `&op=${encodeURIComponent(op)}` : '';
-  ws = new WebSocket(`${protocol}//${location.host}/ws?id=${id}&token=${token}&since=${lastSeq}${opQ}`);
+  ws = new WebSocket(`${protocol}//${location.host}/ws?id=${encodeURIComponent(id)}&token=${encodeURIComponent(token)}&since=${lastSeq}${opQ}`);
 
   ws.onopen = () => {
     compose.setEnabled(true);
@@ -2973,6 +3120,7 @@ function connect(id, token, { reconnect = false } = {}) {
     const delay = Math.min(1000 * 2 ** reconnectAttempt, 10000);
     reconnectAttempt += 1;
     reconnectTimer = setTimeout(() => {
+      reconnectTimer = null;
       if (!intentionalClose && sessionId === id) connect(id, token, { reconnect: true });
     }, delay);
   };
@@ -2980,9 +3128,16 @@ function connect(id, token, { reconnect = false } = {}) {
 
   ws.onmessage = (event) => {
     lastMessageAt = Date.now(); // debug capture only (reportStuckBtn below) - "how long since anything arrived on this socket"
-    const payload = JSON.parse(event.data);
+    let payload;
+    try {
+      payload = JSON.parse(event.data);
+    } catch {
+      return;
+    }
+    if (!payload || typeof payload !== 'object') return;
     if (payload.type === 'sdk:message') {
       if (typeof payload.seq === 'number') lastSeq = Math.max(lastSeq, payload.seq);
+      if (!payload.message || typeof payload.message !== 'object') return;
       if (payload.message.type === 'system' && payload.message.subtype === 'commands_changed') {
         // Fire-and-forget push after a mid-session change (e.g. skills
         // discovered in a subdirectory) - replace, don't merge.
@@ -3032,6 +3187,9 @@ function connect(id, token, { reconnect = false } = {}) {
       // The event log evicted past what we last saw (event-log.js) - the
       // full resend that follows this marker needs a clean view to land
       // in, or it renders as duplicates appended after what's already there.
+      historyLoadGen += 1;
+      loadHistoryBtn.disabled = false;
+      loadHistoryBtn.textContent = 'Load earlier history';
       streamEl.innerHTML = '';
       resetStreamView(streamEl);
       turnChart.reset(); // same full-resend replay, so the chart would otherwise double up its bars
@@ -3170,7 +3328,8 @@ function applySession(session) {
   currentMode = session.mode;
   currentModel = session.model;
   hasFileCheckpointing = session.hasFileCheckpointing;
-  const caps = session.capabilities || {};
+  currentCapabilities = session.capabilities || {};
+  const caps = currentCapabilities;
   canForkConversation = caps.conversationFork !== false;
   rewindIncludesSelectedTurn = caps.rewindIncludesSelectedTurn === true;
   // Grok's and Codex's own approval responses have no project-level scope
@@ -3193,11 +3352,11 @@ function applySession(session) {
   for (const tab of document.querySelectorAll('.settings-tab[data-settings-tab="mcp"], .settings-tab[data-settings-tab="plugins"]')) {
     tab.hidden = caps.mcpToggle !== true;
   }
-  const grokPanel = currentProvider === 'grok';
+  const showRestartNotes = Boolean(caps.mcpToggle && caps.pluginToggleViaHandle);
   const mcpNote = document.getElementById('mcpProviderNote');
   const pluginNote = document.getElementById('pluginProviderNote');
-  if (mcpNote) mcpNote.hidden = !grokPanel;
-  if (pluginNote) pluginNote.hidden = !grokPanel;
+  if (mcpNote) mcpNote.hidden = !showRestartNotes;
+  if (pluginNote) pluginNote.hidden = !showRestartNotes;
   turnIndexUnreliable = session.turnIndexUnreliable;
   modeBtn.value = session.mode; applyModeColor(session.mode);
   // != null, not a truthiness check - maxThinkingTokens: 0 is the real
@@ -3290,7 +3449,9 @@ function renderStateIcon() {
   // can't be mistaken for an ordinary running turn at a glance).
   const agentIdle = currentState === 'idle' && agentLiveCount > 0;
   stateLabelEl.classList.toggle('agent-idle', agentIdle);
-  stateLabelEl.title = agentIdle ? `${currentState} (subagent still running)` : currentState;
+  const stateText = agentIdle ? `${currentState} (subagent still running)` : currentState;
+  stateLabelEl.title = stateText;
+  stateLabelEl.setAttribute('aria-label', `Session status: ${stateText}`);
   if (currentState === 'running' || currentState === 'reconnecting' || agentIdle) startSpinner();
   else stopSpinner();
 }
@@ -3433,8 +3594,10 @@ function isSupervisedWorker() {
 async function rejoinActiveSession() {
   const saved = loadActiveSession();
   if (!saved) return false;
+  const gen = sessionTransitionGen;
   try {
-    const res = await fetch(`/api/sessions/${saved.id}`, { headers: { authorization: `Bearer ${saved.token}` } });
+    const res = await fetch(`/api/sessions/${encodeURIComponent(saved.id)}`, { headers: { authorization: `Bearer ${saved.token}` } });
+    if (gen !== sessionTransitionGen || sessionId) return true;
     if (!res.ok) {
       clearActiveSession();
       return false;

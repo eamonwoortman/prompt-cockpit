@@ -5,8 +5,9 @@ import * as registry from '../session-registry.js';
 import { isValidCwd } from '../session-launcher.js';
 import { getSessionTitle, attachTitles, readSessionTitles } from '../session-titles.js';
 import { isSafeGrokArg } from '../grok-acp.js';
-import { readSessionDefaults } from '../session-defaults.js';
-import { respondJson, readJsonBody, extractToken } from '../http-utils.js';
+import { readSessionDefaults, getEffortDefault } from '../session-defaults.js';
+import { isSafeSessionId } from '../safe-id.js';
+import { respondJson, readJsonBody, extractToken, InvalidJsonError } from '../http-utils.js';
 import { parseProvider, resolveProviderSubscription } from '../provider-registry.js';
 
 // Applies this cwd's persisted thinking-budget/auto-continue defaults to
@@ -34,12 +35,19 @@ export async function seedSessionDefaults(row, defaults) {
 // session-actions.js's gate.
 export const WATCH_ONLY_REFUSAL = Object.freeze({ error: 'superagent worker sessions are watch only', code: 'ERR_WATCH_ONLY' });
 
+function parseTerminalCursor(raw) {
+  if (raw === null) return undefined;
+  if (!/^\d+$/.test(raw)) return Number.NaN;
+  const value = Number(raw);
+  return Number.isSafeInteger(value) ? value : Number.NaN;
+}
+
 // `sessionPolicy(sessionId) => 'live' | 'watch-only' | 'normal'` (a superagent
 // worker is one of the first two) is supplied by server.js. Optional so the
 // route module stays importable (and testable) without a supervisor; absent,
 // every session is normal. `isSupervisorOwned` is accepted but no longer used
 // by attach-token.
-export function registerSessionRoutes(router, { isSupervisorOwned, sessionPolicy = () => 'normal' } = {}) {
+export function registerSessionRoutes(router, { isSupervisorOwned, sessionPolicy = () => 'normal', createSession = registry.createSession } = {}) {
   const capabilities = (id) => {
     const policy = sessionPolicy(id);
     return { watchOnly: policy === 'watch-only', live: policy === 'live' };
@@ -78,7 +86,19 @@ export function registerSessionRoutes(router, { isSupervisorOwned, sessionPolicy
   });
 
   router.post('/api/sessions', async (req, res) => {
-    const body = await readJsonBody(req);
+    let body;
+    try {
+      body = await readJsonBody(req);
+    } catch (err) {
+      if (err instanceof InvalidJsonError) return respondJson(res, 400, { error: err.message });
+      throw err;
+    }
+    if (body.name !== undefined && typeof body.name !== 'string') {
+      return respondJson(res, 400, { error: 'name must be a string' });
+    }
+    if (body.resume !== undefined && (typeof body.resume !== 'string' || !isSafeSessionId(body.resume))) {
+      return respondJson(res, 400, { error: 'invalid resume session id' });
+    }
     const cwd = typeof body.cwd === 'string' ? body.cwd : process.cwd();
     if (!isValidCwd(cwd)) {
       return respondJson(res, 400, { error: `not a directory: ${cwd}` });
@@ -133,15 +153,14 @@ export function registerSessionRoutes(router, { isSupervisorOwned, sessionPolicy
       // (session-actions.js's rewind route), bypassing this branch.
       const persisted = await readSessionDefaults(cwd).catch(() => null);
       // `provider` is the resolved provider object here (parseProvider's
-      // return, see the branch above), not a string - matches line 115's
-      // own `provider.efforts` access. A stray `provider === 'grok'` string
-      // check merged in from the pre-refactor branch would always be false
-      // here and silently fall back to CLAUDE_EFFORTS for a Grok session.
-      if (persisted?.effort && provider.efforts.includes(persisted.effort)) effort = persisted.effort;
+      // return, see the branch above), so look up effort by `provider.id`
+      // (falling back to any legacy flat `effort` key on disk).
+      const defaultEffort = getEffortDefault(persisted, provider.id);
+      if (defaultEffort && provider.efforts.includes(defaultEffort)) effort = defaultEffort;
     }
     let row;
     try {
-      row = registry.createSession({ cwd, resume: body.resume, name, model, provider: provider.id, subscription: account?.id, effort, history, hideBuiltinPeerTools: body.hideBuiltinPeerTools !== false });
+      row = createSession({ cwd, resume: body.resume, name, model, provider: provider.id, subscription: account?.id, effort, history, hideBuiltinPeerTools: body.hideBuiltinPeerTools !== false });
     } catch (err) {
       if (err.code === 'ERR_NAME_TAKEN') return respondJson(res, 409, { error: err.message });
       if (err.code === 'ERR_INVALID_SUBSCRIPTION') return respondJson(res, 400, { error: err.message });
@@ -177,10 +196,9 @@ export function registerSessionRoutes(router, { isSupervisorOwned, sessionPolicy
       return respondJson(res, 401, { error: 'invalid or missing session token' });
     }
     if (!row.terminalOutput) return respondJson(res, 404, { error: 'Terminal output is unavailable' });
-    const after = url.searchParams.has('after') ? Number(url.searchParams.get('after')) : undefined;
-    const before = url.searchParams.has('before') ? Number(url.searchParams.get('before')) : undefined;
-    const valid = (value) => value === undefined || (Number.isSafeInteger(value) && value >= 0);
-    if (!valid(after) || !valid(before) || (after !== undefined && before !== undefined)) {
+    const after = parseTerminalCursor(url.searchParams.get('after'));
+    const before = parseTerminalCursor(url.searchParams.get('before'));
+    if (Number.isNaN(after) || Number.isNaN(before) || (after !== undefined && before !== undefined)) {
       return respondJson(res, 400, { error: 'Invalid terminal cursor' });
     }
     const page = await row.terminalOutput.read({ after, before });

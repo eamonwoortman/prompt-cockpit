@@ -34,6 +34,8 @@ export function parseAntigravityModels(stdout) {
           supportedEfforts: [],
         };
         byBase.set(baseId, entry);
+      } else if (!Array.isArray(entry.supportedEfforts)) {
+        entry.supportedEfforts = [];
       }
       if (!entry.supportedEfforts.includes(effort)) entry.supportedEfforts.push(effort);
     } else if (!byBase.has(rawId)) {

@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { fileSuggestions, workspaceDiff } from '../src/sdk-adapter.js';
+import { fileSuggestions, isValidExtraFolder, normalizeExtraFolders, workspaceDiff } from '../src/sdk-adapter.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -304,5 +304,76 @@ test('workspaceDiff stubs an untracked file that overflows the buffer without co
     assert.match(diff, /^\+tiny$/m);
   } finally {
     await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('workspaceDiff bounds untracked file count and total untracked diff bytes', async () => {
+  const root = await makeFixtureProject();
+  try {
+    const git = (...args) => execFileAsync('git', args, { cwd: root });
+    await git('init', '-q');
+    await git('config', 'user.email', 'test@example.com');
+    await git('config', 'user.name', 'Test');
+    await git('add', '-A');
+    await git('commit', '-q', '-m', 'init');
+
+    for (let i = 1; i <= 5; i += 1) {
+      await writeFile(path.join(root, `u${i}.txt`), `${'a'.repeat(120)}\n`);
+    }
+
+    const cappedFiles = await workspaceDiff(root, 'unstaged', { maxUntrackedFiles: 2 });
+    assert.equal(cappedFiles.error, undefined);
+    const diffHeaders = cappedFiles.diff.match(/^diff --git /gm) || [];
+    assert.equal(diffHeaders.length, 2);
+
+    const cappedBytes = await workspaceDiff(root, 'unstaged', { maxUntrackedBytes: 400 });
+    assert.equal(cappedBytes.error, undefined);
+    assert.ok(Buffer.byteLength(cappedBytes.diff) <= 400);
+    assert.match(cappedBytes.diff, /u1\.txt/);
+    assert.doesNotMatch(cappedBytes.diff, /u5\.txt/);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('fileSuggestions skips malformed, relative, and non-directory extraFolders without crashing', async () => {
+  const root = await makeFixtureProject();
+  const validExtra = await mkdtemp(path.join(tmpdir(), 'cockpit-extra-valid-'));
+  const filePath = path.join(validExtra, 'not-a-dir.txt');
+  try {
+    await writeFile(filePath, 'x');
+    const badEntries = [
+      null,
+      undefined,
+      'not-an-object',
+      ['screens', validExtra],
+      { id: '', path: validExtra },
+      { id: '   ', path: validExtra },
+      { id: 123, path: validExtra },
+      { id: 'no-path' },
+      { id: 'num-path', path: 42 },
+      { id: 'arr-path', path: [validExtra] },
+      { id: 'nul-path', path: `${validExtra}\0` },
+      { id: 'rel-dot', path: '.' },
+      { id: 'rel-parent', path: '../' },
+      { id: 'file-path', path: filePath },
+      { id: 'missing-dir', path: path.join(validExtra, 'does-not-exist') },
+    ];
+
+    for (const entry of badEntries) {
+      assert.equal(isValidExtraFolder(entry), false);
+    }
+    assert.equal(isValidExtraFolder({ id: 'valid', path: validExtra }), true);
+    assert.deepEqual(normalizeExtraFolders([...badEntries, { id: 'valid', path: validExtra }]), [
+      { id: 'valid', path: validExtra },
+    ]);
+
+    const results = await fileSuggestions(root, '', [...badEntries, { id: 'valid', path: validExtra }]);
+    assert.ok(results.some((r) => r.source === 'cwd' && r.path === 'README.md'));
+    assert.ok(results.some((r) => r.source === 'valid' && r.path.endsWith('not-a-dir.txt')));
+    assert.ok(results.every((r) => r.source === 'cwd' || r.source === 'valid'));
+  } finally {
+    await rm(root, { recursive: true, force: true });
+    await rm(validExtra, { recursive: true, force: true });
   }
 });

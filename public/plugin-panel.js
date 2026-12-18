@@ -4,45 +4,79 @@
 import { initListPanel } from '/list-panel.js';
 
 export function initPluginPanel({ listEl, reloadButton, warningEl, fetchPlugins, reloadPlugins, setPluginEnabled }) {
+  let activeGen = 0;
+  let pendingCount = 0;
+  const errorCounts = new Map();
+
   const panel = initListPanel({
     listEl,
-    fetchItems: fetchPlugins,
+    fetchItems: async () => {
+      const g = activeGen;
+      const res = await fetchPlugins();
+      if (Array.isArray(res)) {
+        errorCounts.set(g, 0);
+        return res;
+      }
+      errorCounts.set(g, res?.error_count || 0);
+      return res?.plugins || [];
+    },
     renderItem: renderPlugin,
     emptyMessage: 'No plugins loaded.',
     loadingMessage: 'Loading plugins…',
     errorPrefix: 'Could not load plugins',
   });
 
+  function applyErrorWarning(errorCount) {
+    if (!warningEl) return;
+    if (errorCount) {
+      warningEl.textContent = `${errorCount} plugin(s) failed to load - see terminal/logs for details.`;
+      warningEl.hidden = false;
+    } else {
+      warningEl.hidden = true;
+    }
+  }
+
   if (reloadButton) {
     reloadButton.addEventListener('click', async () => {
+      const myGen = ++activeGen;
+      pendingCount++;
       reloadButton.disabled = true;
       reloadButton.textContent = 'Reloading…';
       try {
         const result = await reloadPlugins();
+        if (myGen !== activeGen) return;
         panel.render(result.plugins || []);
-        if (warningEl) {
-          if (result.error_count) {
-            warningEl.textContent = `${result.error_count} plugin(s) failed to load - see terminal/logs for details.`;
-            warningEl.hidden = false;
-          } else {
-            warningEl.hidden = true;
-          }
-        }
+        applyErrorWarning(result.error_count);
       } catch (err) {
+        if (myGen !== activeGen) return;
         if (warningEl) {
           warningEl.textContent = `Could not reload plugins: ${err.message || err}`;
           warningEl.hidden = false;
         }
       } finally {
-        reloadButton.disabled = false;
-        reloadButton.textContent = 'Reload plugins';
+        if (--pendingCount === 0) {
+          reloadButton.disabled = false;
+          reloadButton.textContent = 'Reload plugins';
+        }
       }
     });
   }
 
   async function refresh() {
+    const myGen = ++activeGen;
+    pendingCount++;
+    if (reloadButton) reloadButton.disabled = true;
     if (warningEl) warningEl.hidden = true;
-    await panel.refresh();
+    try {
+      await panel.refresh();
+      if (myGen === activeGen) applyErrorWarning(errorCounts.get(myGen) || 0);
+    } finally {
+      errorCounts.delete(myGen);
+      if (--pendingCount === 0 && reloadButton) {
+        reloadButton.disabled = false;
+        reloadButton.textContent = 'Reload plugins';
+      }
+    }
   }
 
   function renderPlugin(plugin) {

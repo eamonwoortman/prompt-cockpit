@@ -1,8 +1,8 @@
 // Browser half of the process-level operator token. Captures `?op=` from
 // the console URL (server.js prints it on listen), stores it in
-// localStorage, and attaches `X-Cockpit-Operator` to every /api/ fetch.
-// Navigation downloads (export .md) and the websocket still need `op=`
-// in the query string - browsers cannot set that header on those.
+// localStorage, and attaches `X-Cockpit-Operator` to every /api/ fetch
+// (including markdown exports). Only the websocket still needs `op=` in
+// the query string - browsers cannot set custom headers on WS upgrades.
 const STORAGE_KEY = 'cockpit:operatorToken';
 
 function captureFromUrl() {
@@ -29,7 +29,7 @@ export function getOperatorToken() {
 }
 
 // Not exported - only initOperatorGate's submit handler (below, in this
-// file) calls it; every other module goes through appendOperatorQuery/the
+// file) calls it; every other module goes through getOperatorToken()/the
 // patched fetch instead of setting the token directly.
 function setOperatorToken(value) {
   const trimmed = (value || '').trim();
@@ -41,17 +41,25 @@ function setOperatorToken(value) {
   }
 }
 
-export function appendOperatorQuery(searchParams) {
-  const token = getOperatorToken();
-  if (token) searchParams.set('op', token);
-  return searchParams;
-}
-
 const origFetch = window.fetch.bind(window);
 window.fetch = function patchFetch(input, init = {}) {
-  const url = typeof input === 'string' ? input : input && input.url;
-  if (url && url.includes('/api/')) {
-    const headers = new Headers(init.headers || {});
+  const url = typeof input === 'string'
+    ? input
+    : (typeof URL !== 'undefined' && input instanceof URL ? input.href : input && input.url);
+  let isSameOriginApi = false;
+  if (url) {
+    try {
+      const origin = typeof location !== 'undefined' && location?.origin ? location.origin : 'http://localhost';
+      const parsed = new URL(url, origin);
+      isSameOriginApi = parsed.origin === origin && parsed.pathname.startsWith('/api/');
+    } catch {
+      isSameOriginApi = false;
+    }
+  }
+  if (isSameOriginApi) {
+    const headers = new Headers(
+      init?.headers || (typeof Request !== 'undefined' && input instanceof Request ? input.headers : undefined),
+    );
     const token = getOperatorToken();
     if (token && !headers.has('X-Cockpit-Operator')) headers.set('X-Cockpit-Operator', token);
     init = { ...init, headers };

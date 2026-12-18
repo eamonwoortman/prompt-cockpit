@@ -109,6 +109,7 @@ const PROVIDERS = Object.freeze({
       conversationFork: true,
       rewindIncludesSelectedTurn: false,
       projectPersistentApprovals: true,
+      rateLimitEvents: true,
     }),
   }),
   grok: Object.freeze({
@@ -155,6 +156,7 @@ const PROVIDERS = Object.freeze({
       // ignores decision.alwaysAllow entirely) - "always in this project"
       // can't be honored any more than Codex's session-only grant below.
       projectPersistentApprovals: false,
+      rateLimitEvents: false,
     }),
   }),
   codex: Object.freeze({
@@ -206,6 +208,7 @@ const PROVIDERS = Object.freeze({
       // only ever produces 'acceptForSession'; this capability stops the UI
       // from offering "always in this project" as if it would be honored.
       projectPersistentApprovals: false,
+      rateLimitEvents: false,
     }),
   }),
   antigravity: Object.freeze({
@@ -241,6 +244,7 @@ const PROVIDERS = Object.freeze({
       conversationFork: false,
       rewindIncludesSelectedTurn: false,
       projectPersistentApprovals: false,
+      rateLimitEvents: false,
     }),
   }),
 });
