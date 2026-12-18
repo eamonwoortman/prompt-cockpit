@@ -1218,3 +1218,48 @@ test('app.js applyModelBadge and MCP/Plugin notes are driven by capabilities rat
   assert.equal(mcpNote.hidden, true);
   assert.equal(pluginNote.hidden, true);
 });
+
+// 15. app.js: startModelCatalog / startModelCatalogProvider declared before fillSettingsEffortSelect runs (no TDZ)
+test('app.js declares startModelCatalog and startModelCatalogProvider before fillSettingsEffortSelect executes', async () => {
+  const catalogDecl = 'let startModelCatalog = [];';
+  const providerDecl = 'let startModelCatalogProvider = null;';
+  const catalogDeclIdx = appSource.indexOf(catalogDecl);
+  const providerDeclIdx = appSource.indexOf(providerDecl);
+  const dynamicFnIdx = appSource.indexOf('function dynamicModelCatalog(');
+  const effortDefIdx = appSource.indexOf('function fillSettingsEffortSelect(');
+  const effortInitIdx = appSource.indexOf('fillSettingsEffortSelect(', effortDefIdx + 'function fillSettingsEffortSelect('.length);
+
+  assert.ok(catalogDeclIdx !== -1, 'Expected startModelCatalog declaration');
+  assert.ok(providerDeclIdx !== -1, 'Expected startModelCatalogProvider declaration');
+  assert.ok(dynamicFnIdx !== -1 && effortDefIdx !== -1 && effortInitIdx !== -1);
+  assert.ok(catalogDeclIdx < dynamicFnIdx, 'startModelCatalog must be declared before dynamicModelCatalog');
+  assert.ok(providerDeclIdx < dynamicFnIdx, 'startModelCatalogProvider must be declared before dynamicModelCatalog');
+  assert.ok(catalogDeclIdx < effortInitIdx, 'startModelCatalog must be declared before fillSettingsEffortSelect top-level call');
+  assert.ok(providerDeclIdx < effortInitIdx, 'startModelCatalogProvider must be declared before fillSettingsEffortSelect top-level call');
+  assert.equal(appSource.indexOf('let startModelCatalog =', catalogDeclIdx + catalogDecl.length), -1);
+  assert.equal(appSource.indexOf('let startModelCatalogProvider =', providerDeclIdx + providerDecl.length), -1);
+
+  const { supportedEffortsForModel } = await import('../public/provider-catalog.js');
+  const stateDecls = sliceApp('let cachedModels = null;', '// Whether the plugin panel');
+  const effortBlock = sliceApp('function dynamicModelCatalog(provider)', 'effortBtn.addEventListener');
+  const options = [];
+  const effortBtn = {
+    title: '',
+    disabled: false,
+    set innerHTML(_v) { options.length = 0; },
+    append(opt) { options.push(opt); },
+  };
+  const ctx = vm.createContext({
+    currentProvider: 'codex',
+    currentModel: 'gpt-5',
+    providerCatalog: { get: () => ({ capabilities: { thinkingBudget: false } }), label: (id) => id },
+    launchConfig: () => ({ dynamicModels: true, efforts: ['low', 'high'] }),
+    supportedEffortsForModel,
+    effortBtn,
+    document: { createElement: () => ({ value: '', textContent: '' }) },
+  });
+  assert.doesNotThrow(() => {
+    vm.runInContext(`${stateDecls}\n${effortBlock}`, ctx);
+  });
+  assert.deepEqual(options.map((o) => o.value), ['', 'low', 'high']);
+});

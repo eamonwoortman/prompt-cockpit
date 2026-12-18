@@ -352,6 +352,10 @@ function composePlaceholder() {
 }
 let cachedModels = null; // Query.supportedModels() result, fetched once per session for /model or Settings
 let settingsEffortModelsPending = false;
+// Declared here above dynamicModelCatalog/fillSettingsEffortSelect so top-level
+// init (and dynamic-provider calls) cannot hit a TDZ ReferenceError before fillStartModels().
+let startModelCatalog = [];
+let startModelCatalogProvider = null;
 // Whether the plugin panel has already paid its one reload cost for this
 // session (B2) - opening Settings repeatedly used to re-run reload-plugins
 // (and its side effect of reloading commands/agents/MCP servers) every
@@ -2391,8 +2395,6 @@ function launchModels(provider) {
 }
 
 let startModelsRequest = 0;
-let startModelCatalog = [];
-let startModelCatalogProvider = null;
 async function fillStartModels() {
   const request = ++startModelsRequest;
   const provider = selectedProvider();
