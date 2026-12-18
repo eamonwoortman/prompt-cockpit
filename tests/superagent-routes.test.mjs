@@ -606,6 +606,27 @@ test('GET transcript goes through the host gate', async (t) => {
   assert.equal(res.body.code, 'ERR_SUPERAGENT_UNAVAILABLE');
 });
 
+test('the read routes look the job up and read in one host.read, so a stop in between cannot split them', async (t) => {
+  const supervisor = {
+    getJob: () => job(),
+    jobDir: () => '/jobs/job-1',
+    transcriptFor: async () => ({ status: 'found', claudeSessionId: 'c1', cwd: '/w' }),
+    resolutionFor: async () => ({ branch: 'x', repos: [] }),
+  };
+  const routes = ['/api/superagent/jobs/job-1/attempts/a1/transcript', '/api/superagent/jobs/job-1/resolution', '/api/superagent/jobs/job-1/artifacts/spec'];
+  for (const route of routes) {
+    let reads = 0;
+    const host = {
+      ...fakeHost({ supervisor, refusal: { status: 503, state: 'stopped' } }),
+      read: (fn) => (reads++ === 0 ? fn(supervisor) : null),
+    };
+    const api = await serve(t, { host, readArtifactImpl: async () => ({ text: 'x' }) });
+    const res = await api(route);
+    assert.equal(reads, 1, `${route} reads once`);
+    assert.equal(res.status, 200, route);
+  }
+});
+
 test('notifications merge both sources', async (t) => {
   const pilotEntry = { kind: 'needs-input', pilotId: 'p1', message: 'waiting' };
   const superagentEntry = { kind: 'superagent', type: 'question', key: 'superagent:job-1:4', jobId: 'job-1', title: 'Login page', message: 'Which?' };

@@ -7,7 +7,7 @@ import { access, readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
-import { getChildTracker } from './child-tracker.js';
+import { getChildTracker, signalCliGroup, spawnCliOptions } from './child-tracker.js';
 
 const REQUEST_TIMEOUT_MS = 20 * 60 * 1000;
 const PACKAGE_VERSION = JSON.parse(
@@ -282,7 +282,9 @@ function spawnCodexAppServer({ spawnImpl = spawn, resolveSpawn = resolveCodexSpa
     stdio: ['pipe', 'pipe', 'pipe'],
     windowsHide: true,
     shell: false,
+    ...spawnCliOptions(),
   });
+  proc.cliGroup = Boolean(spawnCliOptions().detached);
   proc.on('error', () => {});
   proc.stdin?.on('error', () => {});
   proc.stdout?.on('error', () => {});
@@ -369,7 +371,7 @@ export function createCodexAppServerManager({ connectImpl = spawnCodexAppServer,
     // explicit close() path, so failed handshakes cannot accumulate orphan
     // app-server processes. The closed guard makes a later exit/error event
     // harmless and keeps this teardown one-shot.
-    try { connection.proc?.kill?.(); } catch { /* already stopped */ }
+    try { if (!signalCliGroup(connection.proc)) connection.proc?.kill?.(); } catch { /* already stopped */ }
     for (const handler of closeHandlers) handler(err);
   }
 

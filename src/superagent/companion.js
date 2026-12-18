@@ -60,6 +60,7 @@ function parseInfo(text) {
     return null;
   }
   if (Number(url.port) !== port) return null;
+  if (url.protocol !== 'http:' || (url.hostname !== '127.0.0.1' && url.hostname !== 'localhost')) return null;
   const key = url.searchParams.get('key');
   if (key === null || !KEY_PATTERN.test(key)) return null;
   return { port, key, url: info.url };
@@ -148,6 +149,7 @@ export function createCompanionProxies({
 } = {}) {
   const proxies = new Map();
   const pending = new Map();
+  const starting = new Map();
   const frameAncestors = `frame-ancestors http://127.0.0.1:${cockpitPort} http://localhost:${cockpitPort}`;
 
   const log = (msg) => {
@@ -270,12 +272,19 @@ export function createCompanionProxies({
 
   async function open(attemptId, port, isAllowed) {
     const entry = build(attemptId, port, isAllowed);
+    starting.set(attemptId, entry);
     try {
       entry.proxyPort = await listenImpl(entry.server);
     } catch (err) {
       destroy(entry);
       log(`companion proxy for ${attemptId} failed to listen: ${err?.message ?? err}`);
       throw err;
+    } finally {
+      if (starting.get(attemptId) === entry) starting.delete(attemptId);
+    }
+    if (entry.closed) {
+      destroy(entry);
+      throw new Error(`companion proxy for ${attemptId} was closed while it opened`);
     }
     proxies.set(attemptId, entry);
     return entry;
@@ -305,6 +314,8 @@ export function createCompanionProxies({
   }
 
   function close(attemptId) {
+    const opening = starting.get(attemptId);
+    if (opening) opening.closed = true;
     const entry = proxies.get(attemptId);
     if (!entry) return;
     proxies.delete(attemptId);
@@ -312,7 +323,7 @@ export function createCompanionProxies({
   }
 
   function closeAll() {
-    for (const id of [...proxies.keys()]) close(id);
+    for (const id of new Set([...proxies.keys(), ...starting.keys()])) close(id);
   }
 
   return { ensure, close, closeAll, attempts: () => [...proxies.keys()] };

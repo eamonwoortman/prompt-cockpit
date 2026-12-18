@@ -437,6 +437,24 @@ test('the daily spend cap also counts what runs still in flight have spent', asy
   }
 });
 
+test('fire() re-checks the daily cap, so spend that lands while the preconditions run still stops the launch', async () => {
+  const h = await harness();
+  try {
+    await h.store.updateSettings({ dailyCostCapUsd: 1 });
+    await h.store.createPilot(pilotInput());
+    const reads = [0, 1.5];
+    const original = h.log.dailyCostUsd.bind(h.log);
+    h.log.dailyCostUsd = async (at) => ({ ...(await original(at)), costUsd: reads.length > 1 ? reads.shift() : reads[0] });
+
+    await h.supervisor.tick();
+    assert.equal(h.registry.created.length, 0, 'the second read is past the cap, so nothing starts');
+    const skips = (await h.log.tail({})).filter((e) => e.event === 'skipped');
+    assert.match(skips[0].reason, /global daily spend cap reached \(\$1\.50 \/ \$1\.00\)/);
+  } finally {
+    await h.cleanup();
+  }
+});
+
 test('the per-run spend cap closes a run in flight once its live cost reaches it, as timed-out', async () => {
   const h = await harness();
   try {
@@ -1098,6 +1116,32 @@ test('Critical-1: a session that dies during the attachPilot await does not resu
     await h.supervisor.tick();
     assert.equal(attachCalls, 2, 'the pilot fires again on the very next heartbeat rather than being wedged forever');
     assert.deepEqual(h.supervisor.status().map((r) => r.sessionId), ['s-2'], 'the second attempt is tracked as a real run');
+  } finally {
+    await h.supervisor.drain();
+    await h.cleanup();
+  }
+});
+
+test('a session that dies during the attachPilot await still has its pilot detached from the tracker', async () => {
+  const h = await harness();
+  try {
+    await h.store.createPilot(pilotInput());
+    const originalCreateSession = h.registry.createSession;
+    h.registry.createSession = (opts) => {
+      const row = originalCreateSession(opts);
+      row.handle.trackedPid = 4242;
+      return row;
+    };
+    const detached = [];
+    h.tracker.attachPilot = async () => {
+      const [sessionId] = [...h.registry.rows.keys()].slice(-1);
+      h.registry.emitRemoved(sessionId, 'error');
+    };
+    h.tracker.detachPilot = async (pid, pilotId) => { detached.push([pid, pilotId]); };
+
+    await h.supervisor.tick();
+    const [pilot] = await h.store.listPilots();
+    assert.deepEqual(detached, [[4242, pilot.id]]);
   } finally {
     await h.supervisor.drain();
     await h.cleanup();

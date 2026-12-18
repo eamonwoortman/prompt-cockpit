@@ -4,6 +4,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
+import { signalCliGroup, spawnCliOptions } from './child-tracker.js';
 
 const DEFAULT_REQUEST_TIMEOUT_MS = 20 * 60 * 1000;
 
@@ -53,6 +54,7 @@ export function killProcessTree(proc, { platform = process.platform, spawnSyncIm
     });
     return;
   }
+  if (signalCliGroup(proc, 'SIGTERM', { platform })) return;
   try { proc.kill(); } catch { /* already gone */ }
 }
 
@@ -160,7 +162,9 @@ export function spawnAcpProcess({ command, args, cwd, env = process.env, spawnIm
     stdio: ['pipe', 'pipe', 'pipe'],
     windowsHide: true,
     shell: false,
+    ...spawnCliOptions(),
   });
+  proc.cliGroup = Boolean(spawnCliOptions().detached);
 
   // Without these, Node's default 'error' handling kills the whole cockpit
   // (ENOENT, EPIPE) instead of just this session.

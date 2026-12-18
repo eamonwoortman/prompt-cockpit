@@ -67,7 +67,27 @@ async function exists(file, fsImpl) {
   }
 }
 
-// A declared workflow prompt that is missing resolves to null, never to the built-in.
+const isInsideFolder = (folder, file) => {
+  const rel = path.relative(folder, file);
+  return rel !== '' && rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
+};
+
+// The text check above cannot see a symlink (or junction) inside the folder
+// that points out of it; the real paths can. An fsImpl without realpath (a
+// test double) is trusted with the text check alone.
+async function realInsideFolder(folder, file, fsImpl) {
+  if (typeof fsImpl.realpath !== 'function') return true;
+  const [realFolder, realFile] = await Promise.all([fsImpl.realpath(folder), fsImpl.realpath(file)]);
+  return isInsideFolder(realFolder, realFile);
+}
+
+const promptPathError = (prompt) => {
+  if (path.posix.isAbsolute(prompt) || path.win32.isAbsolute(prompt) || /^[a-zA-Z]:/.test(prompt)) return 'prompt must be relative to the workflow file';
+  if (prompt.split(/[\\/]/).includes('..')) return 'prompt must not contain ".."';
+  return null;
+};
+
+// A declared workflow prompt that is missing, or outside the workflow's folder, resolves to null, never to the built-in.
 export async function resolvePromptPath(role, { projectDir = null, workflowFile = null, promptField = null, userPromptsDirs = [], builtinDir = templatesDir(), fsImpl = fs } = {}) {
   if (typeof role !== 'string' || !ROLE_NAME.test(role) || role === CONTRACT_ROLE) return null;
   const file = `${role}.md`;
@@ -77,7 +97,9 @@ export async function resolvePromptPath(role, { projectDir = null, workflowFile 
   }
   if (workflowFile && isNonEmptyString(promptField)) {
     const declared = path.resolve(path.dirname(workflowFile), promptField);
-    return (await exists(declared, fsImpl)) ? { source: 'workflow', path: declared } : null;
+    if (!isInsideFolder(path.dirname(workflowFile), declared)) return null;
+    if (!(await exists(declared, fsImpl))) return null;
+    return (await realInsideFolder(path.dirname(workflowFile), declared, fsImpl)) ? { source: 'workflow', path: declared } : null;
   }
   for (const dir of userPromptsDirs) {
     const user = path.join(dir, file);
@@ -108,7 +130,7 @@ export function resolveWorkflowModels(workflow, fileConfig, projectPath) {
 
 const normaliseArtifactPath = (p, platform) => {
   const n = path.posix.normalize(p.replaceAll('\\', '/'));
-  return platform === 'win32' ? n.toLowerCase() : n;
+  return platform === 'win32' || platform === 'darwin' ? n.toLowerCase() : n;
 };
 
 function checkArtifacts(artifacts, errors, platform) {
@@ -211,6 +233,7 @@ function checkRoles(roles, errors) {
     if (ENGINE_ROLES.includes(role)) errors.push({ path: at, message: `"${role}" is an engine role; set its model in config.json` });
     if (!isPlainObject(entry)) errors.push({ path: at, message: 'role entry must be an object' });
     else if (entry.prompt !== undefined && !isNonEmptyString(entry.prompt)) errors.push({ path: `${at}.prompt`, message: 'prompt must be a non-empty string' });
+    else if (entry.prompt !== undefined && promptPathError(entry.prompt)) errors.push({ path: `${at}.prompt`, message: promptPathError(entry.prompt) });
   }
 }
 

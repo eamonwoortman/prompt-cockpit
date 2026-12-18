@@ -236,6 +236,18 @@ test('prepareResolve leaves the conflict in a detached checkout of the parent, t
   assert.ok(!gitIn(j.origin, 'worktree', 'list').includes('x-resolve'));
 });
 
+test('removeResolve removes only its own worktree, never pruning the user\'s missing ones', async () => {
+  const j = await conflictJob();
+  const userTree = path.join(j.root, 'user-tree');
+  gitIn(j.origin, 'worktree', 'add', '--detach', userTree);
+  await fs.rm(userTree, { recursive: true, force: true });
+  await prepareResolve({ git: defaultGit, repo: j.repo, branch: 'superagent/x', dir: j.dir });
+  await removeResolve({ git: defaultGit, repo: j.repo, dir: j.dir });
+  const list = gitIn(j.origin, 'worktree', 'list');
+  assert.ok(list.includes('user-tree'), list);
+  assert.ok(!list.includes('x-resolve'), list);
+});
+
 test('prepareResolve throws a merge that now goes through away', async () => {
   const j = await worktreeJob();
   await commitFile(j.origin, 'other.txt', 'other\n');

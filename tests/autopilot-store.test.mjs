@@ -188,6 +188,21 @@ test('a new or changed gate needs gateConfirmed, which is never stored; an uncha
   }
 });
 
+test('moving a gated pilot to another folder needs gateConfirmed again; a gateless one does not', async () => {
+  const { dir, store } = await makeStore();
+  try {
+    const gate = { command: 'git diff --quiet', timeoutMs: 5000 };
+    const pilot = await store.createPilot(validInput({ gate, gateConfirmed: true }));
+    const elsewhere = path.join(dir, 'elsewhere');
+    await assert.rejects(() => store.updatePilot(pilot.id, { cwd: elsewhere }), (err) => err.code === 'ERR_INVALID_PILOT' && /gateConfirmed: true/.test(err.message));
+    assert.equal((await store.updatePilot(pilot.id, { cwd: elsewhere, gateConfirmed: true })).cwd, elsewhere);
+    const plain = await store.createPilot(validInput({ name: 'Plain' }));
+    assert.equal((await store.updatePilot(plain.id, { cwd: elsewhere })).cwd, elsewhere);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test('updateSettings validates and merges', async () => {
   const { dir, store } = await makeStore();
   try {

@@ -167,13 +167,18 @@ export function registerAutopilotRoutes(router, { store, log, supervisor, regist
     if (!existing) return respondJson(res, 404, { error: `unknown pilot: ${id}` });
     const body = await readJsonBody(req);
     const enabled = body.enabled === undefined ? !existing.enabled : Boolean(body.enabled);
-    const pilot = await store.setEnabled(id, enabled);
-    // Re-enabling by hand is the documented recovery from an auto-disable, so
-    // clear the back-off that got it there.
-    if (enabled && (pilot.consecutiveFailures || 0) > 0) {
-      return respondJson(res, 200, await store.recordRun(id, { consecutiveFailures: 0 }));
+    try {
+      const pilot = await store.setEnabled(id, enabled);
+      // Re-enabling by hand is the documented recovery from an auto-disable, so
+      // clear the back-off that got it there.
+      if (enabled && (pilot.consecutiveFailures || 0) > 0) {
+        return respondJson(res, 200, await store.recordRun(id, { consecutiveFailures: 0 }));
+      }
+      return respondJson(res, 200, pilot);
+    } catch (err) {
+      // A DELETE that lands after the lookup above.
+      return respondJson(res, statusFor(err), { error: String(err.message || err) });
     }
-    return respondJson(res, 200, pilot);
   });
 
   router.post('/api/autopilots/:id/run-now', async (req, res, url, { id }) => {

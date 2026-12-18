@@ -113,7 +113,8 @@ export function probeProcessStartTime(pid, {
     }, timeoutMs);
     proc.stdout?.on('data', (chunk) => { out += String(chunk); });
     proc.on('error', () => finish(null));
-    proc.on('exit', () => {
+    // 'close', not 'exit': stdout may still hold unread output when 'exit' fires.
+    proc.on('close', () => {
       const ms = Date.parse(out.trim());
       finish(Number.isFinite(ms) ? ms : null);
     });
@@ -146,6 +147,11 @@ export const START_TIME_TOLERANCE_MS = 3000;
 // ChildProcess handle and calls proc.kill() on POSIX (the in-session
 // teardown path, covered by tests/grok-acp.test.mjs:197). This one only ever
 // has a bare pid read back out of runtime.json.
+// On POSIX the Grok and Codex CLIs are spawned detached (see spawnCliOptions),
+// so each leads its own process group and a group signal also reaches the
+// shells and tools the CLI started. A pid that leads no group (recorded before
+// that, or never detached) makes the group signal fail with ESRCH, and then
+// only the pid itself is signalled.
 export function killProcessTree(pid, {
   platform = process.platform,
   spawnSyncImpl = spawnSync,
@@ -161,7 +167,28 @@ export function killProcessTree(pid, {
     return Boolean(res) && res.status === 0;
   }
   try {
+    killImpl(-n, signal);
+    return true;
+  } catch { /* not a group leader */ }
+  try {
     killImpl(n, signal);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// Spawn options for a tracked CLI: detached on POSIX so it leads a process
+// group (killProcessTree above). Teardown then relies on shutdown.js rather
+// than the terminal's Ctrl-C reaching the child, which every exit route
+// already goes through.
+export const spawnCliOptions = (platform = process.platform) => (platform === 'win32' ? {} : { detached: true });
+
+// The live-handle counterpart for a CLI spawned with spawnCliOptions.
+export function signalCliGroup(proc, signal = 'SIGTERM', { platform = process.platform, killImpl = (p, s) => process.kill(p, s) } = {}) {
+  if (platform === 'win32' || !proc?.cliGroup || !(proc.pid > 0)) return false;
+  try {
+    killImpl(-proc.pid, signal);
     return true;
   } catch {
     return false;
@@ -216,10 +243,13 @@ export function createChildTracker({
   // Persisted alongside `owned` so another restart still sees them, but never
   // in list() - shutdown must not kill a process it could not verify.
   let carried = [];
-  // Child pids reapOrphans() has already ruled on this run (killed, dropped,
-  // or carried). persist() must not re-adopt them as "some other instance's"
-  // just because a recycled owner pid happens to be alive.
+  // Rows reapOrphans() has already ruled on this run (killed, dropped, or
+  // carried). persist() must not re-adopt them as "some other instance's"
+  // just because a recycled owner pid happens to be alive. Keyed by child and
+  // owner pid, so a recycled child pid another live cockpit records later is
+  // still that cockpit's row.
   const adjudicated = new Set();
+  const rowKey = (entry) => `${Number(entry?.pid)}:${Number(entry?.ownerPid)}`;
   // This cockpit's own OS-reported start time, filled in by a lazy probe.
   // Null until then, which another instance reads as "owner may still be
   // alive" - the safe direction.
@@ -249,7 +279,7 @@ export function createChildTracker({
   function belongsToAnotherInstance(entry) {
     const child = Number(entry?.pid);
     if (!Number.isInteger(child) || child <= 0) return false;
-    if (adjudicated.has(child) || owned.has(child)) return false;
+    if (adjudicated.has(rowKey(entry)) || owned.has(child)) return false;
     const owner = Number(entry?.ownerPid);
     // No ownerPid at all means a runtime.json written by an older cockpit
     // build: it must read as reapable, not as somebody's live process.
@@ -324,7 +354,6 @@ export function createChildTracker({
         refs: 0,
       };
       owned.set(n, slot);
-      adjudicated.add(n);
       const probe = probeProcessStartTime(n, probeDeps).then(async (osStartedAt) => {
         if (owned.get(n) !== slot) return; // released before the probe landed
         slot.entry.osStartedAt = osStartedAt;
@@ -431,7 +460,7 @@ export function createChildTracker({
         foreign.push(entry);
         continue;
       }
-      adjudicated.add(Number(entry?.pid));
+      adjudicated.add(rowKey(entry));
       const verdict = await verifyEntry(entry, probeDeps);
       if (verdict === 'gone' || verdict === 'mismatch') {
         vanished.push(entry);

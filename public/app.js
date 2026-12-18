@@ -290,6 +290,7 @@ const operatorGate = initOperatorGate({
   onSaved: () => {
     applyAvailableProviders();
     sessionListPane.refreshCount();
+    retryAttach();
   },
 });
 
@@ -577,10 +578,22 @@ const attachSessionId = (() => {
   return id;
 })();
 
+// Set when the attach was refused for want of the operator token: the ?attach=
+// is already gone from the URL, so saving the token is what retries it. Once
+// only, so a later token save does not pull the tab back to that session.
+let attachAwaitsToken = false;
+
+function retryAttach() {
+  if (!attachAwaitsToken) return;
+  attachAwaitsToken = false;
+  adoptAttachedSession().then((ok) => ok && rejoinActiveSession());
+}
+
 async function adoptAttachedSession() {
   if (!attachSessionId) return false;
   try {
     const res = await fetch(`/api/sessions/${encodeURIComponent(attachSessionId)}/attach-token`);
+    if (res.status === 401) attachAwaitsToken = true;
     if (!res.ok) {
       const { error } = await res.json().catch(() => ({}));
       console.warn(`could not attach to ${attachSessionId}: ${error || res.status}`);
@@ -3394,9 +3407,12 @@ async function pollCompanion() {
   } catch { /* the next poll retries */ }
 }
 
+// Polls at once even when the timer already runs: a timer started before
+// connect() set the session id polled nothing, and the capabilities frame
+// that calls this again is the first moment a poll can work.
 function startCompanionPoll() {
-  if (companionTimer != null) return;
   pollCompanion();
+  if (companionTimer != null) return;
   companionTimer = setInterval(pollCompanion, COMPANION_POLL_MS);
 }
 

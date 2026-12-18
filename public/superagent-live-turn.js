@@ -6,7 +6,7 @@
 // Built with createElement/textContent only: titles, questions, plans and
 // tool input are worker text. Relative imports, like superagent-job-pane.js,
 // so tests/superagent-live-turn.test.mjs resolves them under Node.
-import { renderMarkdown } from './markdown.js';
+import { isWebUrl, renderMarkdown } from './markdown.js';
 import { createStepperState, renderQuestionStepper } from './question-stepper.js';
 import { linkChip } from './superagent-format.js';
 
@@ -50,15 +50,33 @@ function handOverButton(row, turn, { jobId, handOverState, onHandOver }) {
   });
 }
 
+// One decision per request: once one is on its way the buttons stay locked,
+// and they come back only when onDecide reports it failed. A settled request
+// changes the turn's waitId, so the next refresh rebuilds the card.
+function oneDecision(onDecide, buttons = []) {
+  let busy = false;
+  return async (body) => {
+    if (busy) return;
+    busy = true;
+    for (const b of buttons) b.disabled = true;
+    let ok = false;
+    try { ok = await onDecide(body); } catch { ok = false; }
+    if (ok) return;
+    busy = false;
+    for (const b of buttons) b.disabled = false;
+  };
+}
+
 function questionBody(request, { drafts, onDecide, onDraft }) {
   const host = el('div', 'sa-turn-question');
   const questions = request.questions || [];
+  const decide = oneDecision(onDecide);
   renderQuestionStepper(host, {
     questions,
     state: createStepperState(questions, drafts.get(request.requestId) ?? null),
     onChange: (state) => onDraft(request.requestId, state),
-    onSubmit: (answers) => onDecide({ requestId: request.requestId, decision: 'allow', answers }),
-    onSkip: () => onDecide({ requestId: request.requestId, decision: 'deny' }),
+    onSubmit: (answers) => decide({ requestId: request.requestId, decision: 'allow', answers }),
+    onSkip: () => decide({ requestId: request.requestId, decision: 'deny' }),
   });
   return host;
 }
@@ -72,12 +90,13 @@ function planBody(request, onDecide) {
   const row = box.appendChild(el('div', 'sa-actions'));
   const approve = row.appendChild(el('button', 'btn btn-primary', 'Approve'));
   approve.type = 'button';
-  approve.addEventListener('click', () => onDecide({ requestId: request.requestId, decision: 'allow' }));
   const changes = row.appendChild(el('button', 'btn', 'Request changes'));
   changes.type = 'button';
+  const decide = oneDecision(onDecide, [approve, changes]);
+  approve.addEventListener('click', () => decide({ requestId: request.requestId, decision: 'allow' }));
   changes.addEventListener('click', () => {
     const message = String(feedback.value || '').trim();
-    onDecide(message
+    decide(message
       ? { requestId: request.requestId, decision: 'deny', message }
       : { requestId: request.requestId, decision: 'deny' });
   });
@@ -92,10 +111,11 @@ function approvalBody(request, onDecide) {
   const row = box.appendChild(el('div', 'sa-actions'));
   const allow = row.appendChild(el('button', 'btn btn-primary', 'Allow once'));
   allow.type = 'button';
-  allow.addEventListener('click', () => onDecide({ requestId: request.requestId, decision: 'allow' }));
   const deny = row.appendChild(el('button', 'btn', 'Deny'));
   deny.type = 'button';
-  deny.addEventListener('click', () => onDecide({ requestId: request.requestId, decision: 'deny' }));
+  const decide = oneDecision(onDecide, [allow, deny]);
+  allow.addEventListener('click', () => decide({ requestId: request.requestId, decision: 'allow' }));
+  deny.addEventListener('click', () => decide({ requestId: request.requestId, decision: 'deny' }));
   return box;
 }
 
@@ -165,6 +185,9 @@ export function buildLiveTurnCard(turn, { jobId, drafts = new Map(), handOverSta
 
 export function buildCompanionBlock(companion, { hostname = globalThis.location?.hostname } = {}) {
   if (!companion) return null;
+  // The server only passes an http url on a loopback host; checked here too,
+  // since anything else in href (javascript:, data:) would run on a click.
+  const hasLink = isWebUrl(companion.url);
   const box = el('section', 'sa-card sa-companion');
   const head = box.appendChild(el('header', 'sa-card-head'));
   head.append(el('h3', 'sa-card-title', 'Visual companion'));
@@ -180,10 +203,10 @@ export function buildCompanionBlock(companion, { hostname = globalThis.location?
     frame.setAttribute('src', `http://${hostname}:${companion.proxyPort}/?key=${encodeURIComponent(companion.key)}`);
     frame.setAttribute('sandbox', 'allow-scripts allow-same-origin allow-forms');
     frame.title = 'Visual companion';
-    if (companion.url) box.append(link());
+    if (hasLink) box.append(link());
   } else {
     box.append(el('div', 'sa-note', 'Companion stopped'));
-    if (companion.url) box.append(link());
+    if (hasLink) box.append(link());
   }
   return box;
 }

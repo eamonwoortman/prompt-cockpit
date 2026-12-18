@@ -178,15 +178,23 @@ export function createAutopilotLog({
     }
     // One generation only. The live file starts with the day's running total
     // so the spend cap does not reset just because the log got long.
-    await writeFileImpl(filePath, `${JSON.stringify({
-      ts: at,
-      event: 'carry-forward',
-      pilotId: null,
-      pilotName: null,
-      costUsd: carried.costUsd,
-      costUnpriced: carried.unpricedRuns > 0,
-      reason: `carried forward from ${path.basename(filePath)}.1`,
-    })}\n`, 'utf-8');
+    try {
+      await writeFileImpl(filePath, `${JSON.stringify({
+        ts: at,
+        event: 'carry-forward',
+        pilotId: null,
+        pilotName: null,
+        costUsd: carried.costUsd,
+        costUnpriced: carried.unpricedRuns > 0,
+        reason: `carried forward from ${path.basename(filePath)}.1`,
+      })}\n`, 'utf-8');
+    } catch (err) {
+      // Put the live file back, or append() would start a fresh one with no
+      // carry-forward and the day's spend would read as $0.
+      await unlink(filePath).catch(() => {});
+      await renameImpl(previous, filePath).catch(() => {});
+      throw err;
+    }
     return true;
   }
 

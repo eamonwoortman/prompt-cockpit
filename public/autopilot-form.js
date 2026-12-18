@@ -65,6 +65,11 @@ export function initAutopilotForm({
   let editingId = null;
   let editingPilot = null;
   let draft = null;
+  // The provider and effort the form was opened with, kept until the catalog
+  // can show them: a form opened before /api/providers resolves would
+  // otherwise fall back to the first provider and a blank effort, and save that.
+  let wantedProvider = null;
+  let wantedEffort = null;
   let savedOk = false;
   let previewTimer = null;
 
@@ -133,7 +138,7 @@ export function initAutopilotForm({
   // (public/provider-catalog.js:89) - list() yields descriptors, not ids.
   function fillProviders() {
     const catalog = getProviderCatalog();
-    const previous = providerValue();
+    const previous = wantedProvider ?? providerValue();
     fields.provider.textContent = '';
     for (const descriptor of catalog.list()) {
       const label = document.createElement('label');
@@ -147,6 +152,7 @@ export function initAutopilotForm({
       fields.provider.append(label);
     }
     setProvider(previous && catalog.has(previous) ? previous : '');
+    if (wantedProvider && catalog.has(wantedProvider)) wantedProvider = null;
   }
 
   function fillEfforts() {
@@ -157,7 +163,7 @@ export function initAutopilotForm({
     // /api/providers resolves, which is why app.js calls refreshProviders()
     // afterwards.
     const efforts = catalog.get(providerValue())?.launch?.efforts || [];
-    const previous = fields.effort.value;
+    const previous = fields.effort.value || wantedEffort || '';
     fields.effort.textContent = '';
     const blank = document.createElement('option');
     blank.value = '';
@@ -172,6 +178,7 @@ export function initAutopilotForm({
     // An effort the new provider does not support must not silently survive a
     // provider switch - the server would 400 on save.
     fields.effort.value = efforts.includes(previous) ? previous : '';
+    if (wantedEffort && efforts.includes(wantedEffort)) wantedEffort = null;
   }
 
   function renderWarnings() {
@@ -295,11 +302,13 @@ export function initAutopilotForm({
   function writeForm(pilot) {
     fields.name.value = pilot?.name ?? '';
     fields.cwd.value = pilot?.cwd ?? '';
+    wantedProvider = pilot?.provider ?? null;
+    wantedEffort = pilot?.effort || null;
+    fields.effort.value = '';
     fillProviders();
     setProvider(pilot?.provider ?? 'claude');
     fillEfforts();
     fields.model.value = pilot?.model ?? '';
-    fields.effort.value = pilot?.effort ?? '';
     setMode(pilot?.mode ?? 'default');
     fields.prompt.value = pilot?.prompt ?? '';
     fields.everyMinutes.value = pilot?.schedule?.everyMinutes ?? 60;
@@ -352,10 +361,12 @@ export function initAutopilotForm({
   function restoreForm(snap) {
     fields.name.value = snap.name;
     fields.cwd.value = snap.cwd;
+    wantedProvider = snap.provider || null;
+    wantedEffort = snap.effort || null;
+    fields.effort.value = '';
     fillProviders();
     setProvider(snap.provider);
     fillEfforts();
-    fields.effort.value = snap.effort;
     fields.model.value = snap.model;
     setMode(snap.mode);
     fields.prompt.value = snap.prompt;
@@ -404,7 +415,7 @@ export function initAutopilotForm({
     // it produces is advisory and must not block a save.
     if (!renderWarnings()) return;
     const body = readForm();
-    if (gateNeedsConfirm(editingPilot?.gate ?? null, body.gate)) {
+    if (gateNeedsConfirm(editingPilot?.gate ?? null, body.gate, editingPilot?.cwd ?? null, body.cwd)) {
       if (!window.confirm(gateConfirmText(body.gate.command, body.cwd))) return;
       body.gateConfirmed = true;
     }
@@ -438,7 +449,13 @@ export function initAutopilotForm({
   }));
 
   // `change` bubbles from the radios, so one listener per group is enough.
-  fields.provider.addEventListener('change', () => { fillEfforts(); renderWarnings(); });
+  fields.provider.addEventListener('change', () => {
+    wantedProvider = null;
+    wantedEffort = null;
+    fillEfforts();
+    renderWarnings();
+  });
+  fields.effort.addEventListener('change', () => { wantedEffort = null; });
   // `input` fires while typing; `change` covers radios, checkboxes and selects.
   form.addEventListener('input', renderPreview);
   form.addEventListener('change', renderPreview);

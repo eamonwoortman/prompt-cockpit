@@ -1217,6 +1217,7 @@ function handleMessage(id, message) {
       row.chainOffer = false;
       clearAutoContinueTimer(row);
       clearChainWatch(row);
+      notifyRateLimit(id, row);
       broadcastSummary(id);
     }
   }

@@ -305,3 +305,21 @@ test('GET /api/sessions/:id/attach-token is not shadowed by the :action catch-al
   // the route and the registration order in server.js has been changed.
   assert.match((await res.json()).error, /\(attach-token\)/);
 });
+
+test('toggle answers 400, not 500, when the pilot is deleted between its lookup and the write', async (t) => {
+  const { createServer } = await import('node:http');
+  const { createRouter } = await import('../src/router.js');
+  const { registerAutopilotRoutes } = await import('../src/routes/autopilot.js');
+  const router = createRouter();
+  const store = {
+    getPilot: async () => ({ id: 'p1', enabled: true }),
+    setEnabled: async () => { throw Object.assign(new Error('unknown pilot: p1'), { code: 'ERR_INVALID_PILOT' }); },
+  };
+  registerAutopilotRoutes(router, { store, log: {}, supervisor: {}, registry: {} });
+  const bare = createServer((req, res) => { router.handle(req, res, new URL(req.url, 'http://127.0.0.1')); });
+  await new Promise((resolve) => bare.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise((resolve) => bare.close(resolve)));
+  const res = await fetch(`http://127.0.0.1:${bare.address().port}/api/autopilots/p1/toggle`, { method: 'POST', body: '{}' });
+  assert.equal(res.status, 400);
+  assert.match((await res.json()).error, /unknown pilot/);
+});

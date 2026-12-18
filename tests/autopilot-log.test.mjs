@@ -148,6 +148,33 @@ test('the default rotate threshold is 2 MB', () => {
   assert.equal(ROTATE_BYTES, 2 * 1024 * 1024);
 });
 
+test('a carry-forward write that fails puts the live file back, so the day\'s spend survives', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'cockpit-autopilot-log-'));
+  const filePath = path.join(dir, 'autopilot-log.jsonl');
+  const at = localTime(2026, 9, 1, 12, 0);
+  let failWrite = false;
+  const testLog = createAutopilotLog({
+    filePath,
+    now: () => at,
+    rotateBytes: 100,
+    logger: () => {},
+    writeFileImpl: async (file, text, enc) => {
+      if (failWrite) throw new Error('disk full');
+      return writeFile(file, text, enc);
+    },
+  });
+  try {
+    await testLog.append({ event: 'finished', pilotId: 'p1', pilotName: 'A', costUsd: 0.5 });
+    await testLog.append({ event: 'finished', pilotId: 'p1', pilotName: 'A', costUsd: 0.25 });
+    failWrite = true;
+    await testLog.append({ event: 'finished', pilotId: 'p1', pilotName: 'A', costUsd: 0.1 });
+    assert.equal((await stat(filePath)).size > 100, true, 'the append went to the restored live file');
+    assert.equal((await testLog.dailyCostUsd(at)).costUsd, 0.85);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test('rotation failure is logged but does not fail append', async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'cockpit-autopilot-log-'));
   const filePath = path.join(dir, 'autopilot-log.jsonl');

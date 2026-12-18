@@ -209,6 +209,8 @@ export function renderQuestionStepper(root, { questions, state, onChange, onSubm
     const targetTag = event.target?.tag ?? event.target?.tagName?.toLowerCase();
     if (targetTag === 'input' || targetTag === 'textarea') return;
     const step = current.step;
+    // A focused button (Back, Skip, Edit, an option) does its own click on Enter.
+    if (event.key === 'Enter' && targetTag === 'button') return;
     if (event.key === 'Enter') {
       if (step < n) {
         update(goto(current, step + 1, n));

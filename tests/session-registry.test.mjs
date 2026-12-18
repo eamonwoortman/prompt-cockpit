@@ -1839,6 +1839,20 @@ test('addRateLimitListener fires on a rejected rate_limit_event and on its clear
   } finally { registry._reset(); }
 });
 
+test('addRateLimitListener fires when a later successful non-Claude turn clears a provider error limit', async () => {
+  registry._reset();
+  try {
+    const seen = [];
+    registry.addRateLimitListener((e) => seen.push(e.rateLimitHit?.rateLimitType ?? null));
+    const impl = fakeStartSession({ codexRateLimits: async () => ({}) });
+    registry.createSession({ cwd: '/tmp', provider: 'codex', startSessionImpl: impl });
+    impl.emitMessage({ type: 'result', is_error: true, codex_error_info: 'usageLimitExceeded', error: 'limit' });
+    impl.emitMessage({ type: 'result', is_error: false });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.deepEqual(seen, ['provider_error_text', null]);
+  } finally { registry._reset(); }
+});
+
 test('addRateLimitListener fires on the session-limit text path', () => {
   registry._reset();
   try {

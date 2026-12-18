@@ -30,8 +30,8 @@ export function slugify(title, jobId, maxBase = 40) {
 // Resolves { code, stdout, stderr }, never rejects. With `signal`, an abort
 // kills git's whole process tree (git worktree add runs git-lfs under a
 // shell) and the result also carries `aborted: true` with a non-zero code; an
-// already-aborted signal starts no process at all. On POSIX killProcessTree
-// signals only git's own pid.
+// already-aborted signal starts no process at all. On POSIX git leads no
+// process group, so killProcessTree signals only git's own pid.
 //
 // The abort stops listening at 'exit', not at the callback (which waits for
 // 'close'): Node releases the pid at exit, and a kill after that could hit a

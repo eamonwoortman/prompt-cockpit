@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { installDomStub } from './helpers/dom-stub.mjs';
 
 installDomStub();
-const { buildLiveTurnCard, replyDraftKey } = await import('../public/superagent-live-turn.js');
+const { buildCompanionBlock, buildLiveTurnCard, replyDraftKey } = await import('../public/superagent-live-turn.js');
 
 const tick = () => new Promise((r) => setTimeout(r, 0));
 const replyTurn = (overrides = {}) => ({ attemptId: 'a1', phase: 'brainstorm', sessionId: 's1', status: 'reply', waitId: 't:7', requests: [], handedOver: false, companion: null, ...overrides });
@@ -93,4 +93,54 @@ test('a working turn has no reply box', () => {
   const card = buildLiveTurnCard(replyTurn({ status: 'working', waitId: null }), { jobId: 'j1' });
   assert.equal(card.querySelector('textarea'), null);
   assert.ok(card.classList.contains('sa-working'));
+});
+
+const approvalTurn = (request) => ({ attemptId: 'a1', phase: 'brainstorm', sessionId: 's1', status: 'approval', waitId: `r:${request.requestId}`, requests: [request], handedOver: false, companion: null });
+
+test('an approval decision locks both buttons while it is sent, and unlocks them only after a failure', async () => {
+  const decided = [];
+  let answer = false;
+  const card = buildLiveTurnCard(approvalTurn({ requestId: 'q1', toolName: 'Bash', inputPreview: 'ls' }), {
+    jobId: 'j1',
+    onDecide: async (body) => { decided.push(body.decision); return answer; },
+  });
+  const [allow, deny] = card.querySelector('.sa-turn-approval').querySelectorAll('button');
+  assert.equal(allow.textContent, 'Allow once');
+  allow.click();
+  deny.click();
+  assert.equal(allow.disabled, true);
+  assert.equal(deny.disabled, true);
+  await tick();
+  assert.deepEqual(decided, ['allow'], 'the second click while sending is dropped');
+  assert.equal(allow.disabled, false, 'a failed decision can be retried');
+
+  answer = true;
+  deny.click();
+  await tick();
+  deny.click();
+  await tick();
+  assert.deepEqual(decided, ['allow', 'deny'], 'a settled decision stays locked until the card is rebuilt');
+  assert.equal(deny.disabled, true);
+});
+
+test('a plan review sends one decision at a time too', async () => {
+  const decided = [];
+  const card = buildLiveTurnCard(approvalTurn({ requestId: 'p1', toolName: 'ExitPlanMode', plan: '# Plan' }), {
+    jobId: 'j1',
+    onDecide: async (body) => { decided.push(body.decision); return true; },
+  });
+  const [approve, changes] = card.querySelector('.sa-turn-approval').querySelectorAll('.sa-actions')[0].querySelectorAll('button');
+  approve.click();
+  changes.click();
+  await tick();
+  assert.deepEqual(decided, ['allow']);
+  assert.equal(changes.disabled, true);
+});
+
+test('the companion block links only an http(s) url', () => {
+  const links = (url) => buildCompanionBlock({ state: 'stopped', url }).querySelectorAll('a');
+  assert.equal(links('http://127.0.0.1:5555/?key=abc')[0].href, 'http://127.0.0.1:5555/?key=abc');
+  assert.equal(links('javascript:alert(1)').length, 0);
+  assert.equal(links('data:text/html,x').length, 0);
+  assert.equal(links(undefined).length, 0);
 });

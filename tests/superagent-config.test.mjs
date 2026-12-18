@@ -77,6 +77,10 @@ test('contract validation rejects broken compositions', () => {
     ['router model off the allowlist', (d) => { d.models.router.model = 'claude-opus-5-5'; }, 'models.router.model'],
     ['negative job spend cap', (d) => { d.budget.perJobUsd = -1; }, 'budget.perJobUsd'],
     ['job spend cap as text', (d) => { d.budget.perJobUsd = '10'; }, 'budget.perJobUsd'],
+    ['a token cap as text', (d) => { d.budget.perJobTokens = '5000'; }, 'budget.perJobTokens'],
+    ['a fractional token cap', (d) => { d.budget.perJobTokens = 1.5; }, 'budget.perJobTokens'],
+    ['a negative token cap', (d) => { d.budget.perJobTokens = -1; }, 'budget.perJobTokens'],
+    ['an infinite back-off from a hand-edited 1e999', (d) => { d.limits.backoffMinutes = JSON.parse('[1, 1e999]'); }, 'limits.backoffMinutes'],
     ['budget not an object', (d) => { d.budget = null; }, 'budget'],
   ];
   for (const [name, mutate, expectedPath] of cases) {
@@ -91,6 +95,14 @@ test('a job spend cap of a non-negative number or null validates', () => {
     const d = defaultConfig();
     d.budget.perJobUsd = perJobUsd;
     assert.equal(hasError(validateDefaults(d), 'budget.perJobUsd'), false, String(perJobUsd));
+  }
+});
+
+test('a token cap of a non-negative integer, null or unset validates', () => {
+  for (const perJobTokens of [null, undefined, 0, 200000]) {
+    const d = defaultConfig();
+    d.budget.perJobTokens = perJobTokens;
+    assert.equal(hasError(validateDefaults(d), 'budget.perJobTokens'), false, String(perJobTokens));
   }
 });
 

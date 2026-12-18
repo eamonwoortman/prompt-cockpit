@@ -11,6 +11,8 @@ import {
   defaultRuntimePath,
   getChildTracker,
   killProcessTree,
+  signalCliGroup,
+  spawnCliOptions,
   verifyEntry,
   _resetChildTracker,
   START_TIME_TOLERANCE_MS,
@@ -25,7 +27,7 @@ async function makeTmpDir() {
 // to the OS-reported start time `ps`/Get-Process would print for it.
 //
 // The start-time probe is ASYNC (it must not block session start), so its
-// fake is a minimal ChildProcess: stdout emits once, then 'exit'. Tests that
+// fake is a minimal ChildProcess: stdout emits once, then 'close'. Tests that
 // depend on a recorded start time must `await tracker.settled()` first.
 function fakeDeps({ startTimes = new Map(), alive = new Set() } = {}) {
   const killed = [];
@@ -44,7 +46,7 @@ function fakeDeps({ startTimes = new Map(), alive = new Set() } = {}) {
         kill: () => {},
       };
       // Exit on a later turn of the microtask queue, like a real child.
-      queueMicrotask(() => listeners.exit?.(0));
+      queueMicrotask(() => listeners.close?.(0));
       return proc;
     },
     spawnSyncImpl: (cmd, args) => {
@@ -55,6 +57,9 @@ function fakeDeps({ startTimes = new Map(), alive = new Set() } = {}) {
       throw new Error(`unexpected spawnSync: ${cmd}`);
     },
     killImpl: (pid, signal) => {
+      // No fake pid leads a process group, as for a runtime.json row written
+      // before the CLIs were spawned detached.
+      if (pid < 0) throw Object.assign(new Error('ESRCH'), { code: 'ESRCH' });
       if (signal === 0) {
         if (!alive.has(pid)) {
           const err = new Error('ESRCH');
@@ -279,7 +284,28 @@ test('killProcessTree uses taskkill /T /F on Windows and a signal elsewhere', ()
     killImpl: (pid, signal) => { signalled.push([pid, signal]); },
     spawnSyncImpl: () => { throw new Error('should not spawn'); },
   }), true);
-  assert.deepEqual(signalled, [[9, 'SIGKILL']]);
+  assert.deepEqual(signalled, [[-9, 'SIGKILL']], 'a detached CLI leads its group, so the group gets the signal');
+
+  const fallback = [];
+  assert.equal(killProcessTree(10, {
+    platform: 'linux',
+    killImpl: (pid, signal) => {
+      if (pid < 0) throw Object.assign(new Error('ESRCH'), { code: 'ESRCH' });
+      fallback.push([pid, signal]);
+    },
+  }), true);
+  assert.deepEqual(fallback, [[10, 'SIGKILL']], 'a pid that leads no group is signalled on its own');
+});
+
+test('spawnCliOptions detaches only on POSIX, and signalCliGroup only signals a CLI spawned that way', () => {
+  assert.deepEqual(spawnCliOptions('win32'), {});
+  assert.deepEqual(spawnCliOptions('linux'), { detached: true });
+  const signalled = [];
+  const killImpl = (pid, signal) => { signalled.push([pid, signal]); };
+  assert.equal(signalCliGroup({ pid: 42, cliGroup: true }, 'SIGTERM', { platform: 'linux', killImpl }), true);
+  assert.equal(signalCliGroup({ pid: 43 }, 'SIGTERM', { platform: 'linux', killImpl }), false);
+  assert.equal(signalCliGroup({ pid: 44, cliGroup: true }, 'SIGTERM', { platform: 'win32', killImpl }), false);
+  assert.deepEqual(signalled, [[-42, 'SIGTERM']]);
 });
 
 test('killProcessTree refuses a non-positive-integer pid', () => {
@@ -510,6 +536,37 @@ test('reapOrphans still reaps when the owning cockpit pid has been recycled by s
     assert.deepEqual(result.reaped.map((e) => e.pid), [320]);
     assert.deepEqual(deps.killed, [320], 'the recorded cockpit is dead, so this really is an orphan');
     assert.deepEqual(await readJson(runtimePath, []), []);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('a reaped child pid recycled later by another live cockpit keeps that cockpit\'s row', async () => {
+  const dir = await makeTmpDir();
+  try {
+    const runtimePath = path.join(dir, 'runtime.json');
+    const childStart = Date.parse('2026-09-01T10:00:00Z');
+    await writeJsonAtomic(runtimePath, [
+      {
+        pid: 320, provider: 'grok', osStartedAt: childStart, command: 'grok', pilotIds: [],
+        ownerPid: 9100, ownerStartedAt: Date.parse('2026-09-01T09:00:00Z'),
+      },
+    ]);
+    const deps = fakeDeps({
+      startTimes: new Map([[320, childStart], [9100, Date.parse('2026-09-01T10:30:00Z')], [321, 3_000]]),
+      alive: new Set([320, 9100, 321]),
+    });
+    const tracker = createChildTracker({ runtimePath, ...deps, ownerPid: 9101 });
+    await tracker.reapOrphans();
+    assert.deepEqual(deps.killed, [320]);
+
+    // Another cockpit, still running, records a new CLI that got pid 320.
+    await writeJsonAtomic(runtimePath, [
+      { pid: 320, provider: 'codex', osStartedAt: 4_000, command: 'codex', pilotIds: [], ownerPid: 9200, ownerStartedAt: 3_500 },
+    ]);
+    await tracker.retain({ pid: 321, provider: 'grok', command: 'grok' });
+    await tracker.settled();
+    assert.deepEqual((await readJson(runtimePath, [])).map((e) => `${e.pid}:${e.ownerPid}`).sort(), ['320:9200', '321:9101']);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

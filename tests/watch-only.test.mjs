@@ -198,9 +198,9 @@ function fakeWsRegistry() {
   };
 }
 
-function fakeWs() {
+function fakeWs({ readyState = 1 } = {}) {
   const sent = [];
-  return { sent, send: (frame) => sent.push(JSON.parse(frame)) };
+  return { sent, readyState, OPEN: 1, send: (frame) => sent.push(JSON.parse(frame)) };
 }
 
 const REFUSED_PAYLOADS = [
@@ -210,6 +210,14 @@ const REFUSED_PAYLOADS = [
   { type: 'queue-send-now', queueId: 'q1' },
   { type: 'delegate', targetName: 'Other', text: 'hi' },
 ];
+
+test('a refusal for a socket that already closed is dropped, not sent', () => {
+  const reg = fakeWsRegistry();
+  const ws = fakeWs({ readyState: 3 });
+  ws.send = () => { throw new Error('sent on a closed socket'); };
+  handleClientMessage({ id: 'worker', payload: { type: 'input', text: 'hello' }, ws, registry: reg, sessionPolicy: policyOf({ worker: 'watch-only' }) });
+  assert.deepEqual(reg.calls, []);
+});
 
 test('ws input is refused for a watch-only session', () => {
   const sessionPolicy = policyOf({ worker: 'watch-only' });

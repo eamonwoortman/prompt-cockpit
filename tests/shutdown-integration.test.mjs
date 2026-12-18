@@ -85,7 +85,7 @@ function probeSpawnImpl(startTimes) {
     const match = joined.match(/-Id (\d+)/) || joined.match(/(\d+)\s*$/);
     const at = startTimes.get(Number(match?.[1]));
     const listeners = {};
-    queueMicrotask(() => listeners.exit?.(0));
+    queueMicrotask(() => listeners.close?.(0));
     return {
       pid: 1,
       stdout: {

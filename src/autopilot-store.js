@@ -136,11 +136,13 @@ function normalizePilot(input, base = {}) {
   const inputPolicy = str(merged.inputPolicy) || 'ask';
   if (!INPUT_POLICIES.includes(inputPolicy)) throw invalid(`invalid inputPolicy: ${inputPolicy}`);
   // A gate is a shell command run on every check, outside permission modes
-  // and command checks, so a new or changed one must be confirmed. The flag
-  // is never stored. It stops a client that skipped the form's confirm step,
-  // not one that holds the operator token.
+  // and command checks, so a new or changed one must be confirmed, and so
+  // must an existing one moved to another folder, since it runs there. The
+  // flag is never stored. It stops a client that skipped the form's confirm
+  // step, not one that holds the operator token.
   const gate = normalizeGate(merged.gate ?? null);
-  if (gate && gate.command !== base.gate?.command && input.gateConfirmed !== true) {
+  const gateMoved = Boolean(base.gate) && cwd !== base.cwd;
+  if (gate && (gate.command !== base.gate?.command || gateMoved) && input.gateConfirmed !== true) {
     throw invalid('a run gate runs its command in a shell on every check, outside permission modes and command checks: confirm it with gateConfirmed: true');
   }
   const maxTurnStallMs = merged.maxTurnStallMs ?? DEFAULT_MAX_TURN_STALL_MS;

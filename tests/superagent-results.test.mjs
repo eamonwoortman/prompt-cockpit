@@ -1129,6 +1129,18 @@ test('ledger author output still must exist and be non-empty', async () => {
   assert.deepEqual(empty, { ok: false, errors: [`empty output: ${rel}`] });
 });
 
+test('a ledger output reached through a link out of the worktree is refused, not read', async () => {
+  const f = await fixture({ commitSpec: false, created: LEDGER });
+  const rel = artifactPaths(f.job).spec;
+  const outside = await tempDir('sa-outside-');
+  await writeAt(outside, path.posix.basename(rel), '# Secret\n');
+  const linkDir = path.join(f.worktree, ...path.posix.dirname(rel).split('/'));
+  await fs.mkdir(path.dirname(linkDir), { recursive: true });
+  await fs.symlink(outside, linkDir, 'junction');
+  const v = await f.check(f.goodResult({ evidence: {} }), { attempt: { purpose: 'author' } });
+  assert.deepEqual(v, { ok: false, errors: [`output resolves outside the worktree: ${rel}`] });
+});
+
 test('a legacy job records output hashes too; a result without outputs records none', async () => {
   const f = await fixture();
   const ok = await f.check(f.goodResult());

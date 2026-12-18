@@ -211,9 +211,10 @@ export const resolveDir = (worktreesRoot, slug, repoId) => path.join(worktreesRo
 
 export async function removeResolve({ git = defaultGit, repo, dir }) {
   const cwd = repo.worktree ?? repo.toplevel ?? repo.origin;
-  await git(['worktree', 'remove', '--force', dir], { cwd });
+  await git(['worktree', 'remove', '--force', '--force', dir], { cwd });
   await rm(dir, { recursive: true, force: true });
-  await git(['worktree', 'prune'], { cwd });
+  // Not `worktree prune`: it would drop every missing worktree of the user's repo.
+  await git(['worktree', 'remove', '--force', '--force', dir], { cwd });
   await rmdir(path.dirname(dir)).catch(() => {});
 }
 

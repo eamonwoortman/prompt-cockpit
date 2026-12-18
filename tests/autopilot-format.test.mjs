@@ -292,6 +292,9 @@ test('a gate is confirmed when it is new or its command changed, not when only t
   assert.equal(gateNeedsConfirm(gate, { ...gate, command: 'make check' }), true);
   assert.equal(gateNeedsConfirm(gate, null), false);
   assert.equal(gateNeedsConfirm(null, null), false);
+  assert.equal(gateNeedsConfirm(gate, gate, '/repo', '/other'), true, 'an existing gate moved to another folder');
+  assert.equal(gateNeedsConfirm(gate, gate, '/repo', ' /repo '), false);
+  assert.equal(gateNeedsConfirm(null, null, '/repo', '/other'), false);
   const text = gateConfirmText('make check', '/repo');
   assert.match(text, /\n\nmake check\n\n/);
   assert.match(text, /It runs in \/repo, unattended and on a schedule, outside permission modes and command checks/);

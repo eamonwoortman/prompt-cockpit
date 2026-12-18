@@ -311,10 +311,13 @@ export function describeUpcoming(times, atMs) {
 }
 
 // A gate runs its command in a shell before every firing, outside permission
-// modes and command checks, so a new or changed command is confirmed before
-// it is saved (the server refuses one without gateConfirmed: true).
-export function gateNeedsConfirm(previousGate, nextGate) {
-  return Boolean(nextGate?.command) && nextGate.command !== (previousGate?.command ?? null);
+// modes and command checks, so a new or changed command, or an existing one
+// moved to another folder, is confirmed before it is saved (the server
+// refuses one without gateConfirmed: true).
+export function gateNeedsConfirm(previousGate, nextGate, previousCwd = null, nextCwd = null) {
+  if (!nextGate?.command) return false;
+  if (nextGate.command !== (previousGate?.command ?? null)) return true;
+  return Boolean(previousGate) && (nextCwd ?? '').trim() !== (previousCwd ?? '').trim();
 }
 
 export function gateConfirmText(command, cwd) {

@@ -124,7 +124,7 @@ function renderInline(text, out, options = {}) {
   renderInline(text.slice(match.index + consumed), out, options);
 }
 
-function isWebUrl(href) {
+export function isWebUrl(href) {
   try {
     const { protocol } = new URL(href);
     return protocol === 'http:' || protocol === 'https:';

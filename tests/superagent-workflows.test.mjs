@@ -145,6 +145,9 @@ test('validation refuses', async (t) => {
     ['an artifact path inside the job\'s feedback/', (d) => { d.artifacts.x = 'feedback/x.md'; }, /reserved feedback\//],
     ['an unknown placeholder', (d) => { d.artifacts.spec = 'docs/{user}/spec.md'; }, /only \{slug\} and \{date\}/],
     ['tasks mapped to a non-.json path', (d) => { d.artifacts.tasks = 'docs/custom/tasks.md'; }, /"tasks" must be a \.json path/],
+    ['an absolute role prompt', (d) => { d.roles = { tester: { prompt: '/etc/passwd' } }; }, /roles\.tester\.prompt: prompt must be relative to the workflow file/],
+    ['a drive-letter role prompt', (d) => { d.roles = { tester: { prompt: 'C:\\secrets.md' } }; }, /prompt must be relative to the workflow file/],
+    ['a role prompt containing ..', (d) => { d.roles = { tester: { prompt: '../../.ssh/id_rsa' } }; }, /roles\.tester\.prompt: prompt must not contain "\.\."/],
   ];
   for (const [name, mutate, message] of cases) {
     await t.test(name, () => {
@@ -165,6 +168,15 @@ test('validation refuses', async (t) => {
     const doc = baseDoc();
     doc.artifacts.spec = '.GIT\\spec.md';
     assert.ok(check(doc, { platform: 'win32' }).some((e) => /reserved \.git\//.test(e.message)));
+  });
+  await t.test('darwin folds case like win32 for reserved paths and collisions', () => {
+    const doc = baseDoc();
+    doc.artifacts.spec = 'Reviews/spec.md';
+    assert.ok(check(doc, { platform: 'darwin' }).some((e) => /reserved reviews\//.test(e.message)));
+    const twins = baseDoc();
+    twins.artifacts.spec = 'docs/A.md';
+    twins.artifacts.testReport = 'docs/a.md';
+    assert.ok(check(twins, { platform: 'darwin' }).some((e) => /collides/.test(e.message)));
   });
   await t.test('paths beside the reserved namespaces, and the old repo job folders, are accepted', () => {
     const doc = baseDoc();
@@ -211,6 +223,29 @@ test('resolvePromptPath: project override > workflow prompt > built-in', async (
   assert.equal(await resolvePromptPath('nobody', { ...opts, promptField: undefined }), null);
   assert.equal(await resolvePromptPath('../fixer', opts), null);
   assert.equal(await resolvePromptPath('contract', { builtinDir }), null);
+});
+
+test('resolvePromptPath refuses a workflow prompt outside the workflow file\'s folder', async () => {
+  const root = await tempDir('sa-wf-prompts-');
+  const builtinDir = path.join(root, 'builtin');
+  await writeJson(path.join(builtinDir, 'fixer.md'), 'built-in');
+  await writeJson(path.join(root, 'secret.md'), 'secret');
+  const workflowFile = path.join(root, 'wf', 'x.json');
+  assert.equal(await resolvePromptPath('fixer', { workflowFile, promptField: '../secret.md', builtinDir }), null);
+  assert.equal(await resolvePromptPath('fixer', { workflowFile, promptField: path.join(root, 'secret.md'), builtinDir }), null);
+  const recorded = path.join(root, 'wf', 'fixer.md');
+  await writeJson(recorded, 'workflow');
+  assert.deepEqual(await resolvePromptPath('fixer', { workflowFile: recorded, promptField: recorded, builtinDir }), { source: 'workflow', path: recorded });
+});
+
+test('resolvePromptPath refuses a workflow prompt reached through a link out of the folder', async () => {
+  const root = await tempDir('sa-wf-prompts-');
+  const outside = path.join(root, 'outside');
+  await writeJson(path.join(outside, 'fixer.md'), 'secret');
+  await fs.mkdir(path.join(root, 'wf'), { recursive: true });
+  await fs.symlink(outside, path.join(root, 'wf', 'prompts'), 'junction');
+  const opts = { workflowFile: path.join(root, 'wf', 'x.json'), promptField: 'prompts/fixer.md', builtinDir: path.join(root, 'builtin') };
+  assert.equal(await resolvePromptPath('fixer', opts), null);
 });
 
 test('resolvePromptPath does not fall back to the built-in for a missing workflow prompt', async () => {

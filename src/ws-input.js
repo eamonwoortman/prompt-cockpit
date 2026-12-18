@@ -3,12 +3,18 @@
 // gate and the capability frame are testable without a socket.
 const WATCH_ONLY_TYPES = new Set(['input', 'queue-remove', 'queue-reorder', 'queue-send-now', 'delegate']);
 
+// A frame for a socket that closed meanwhile (the delegate reply lands after
+// an await) is dropped, as session-registry.js's own send does.
+function sendJson(ws, payload) {
+  if (ws.readyState === ws.OPEN) ws.send(JSON.stringify(payload));
+}
+
 // `sessionPolicy(id)` is read on every attach and every frame, never cached,
 // so one socket follows a worker from watch-only to live and back.
 export function attachSocket({ id, ws, since, registry, sessionPolicy }) {
   if (registry.attachClient(id, ws, since)) {
     const policy = sessionPolicy(id);
-    ws.send(JSON.stringify({ type: 'cockpit:capabilities', live: policy === 'live', watchOnly: policy === 'watch-only' }));
+    sendJson(ws, { type: 'cockpit:capabilities', live: policy === 'live', watchOnly: policy === 'watch-only' });
   }
 
   // ws's Receiver emits 'error' when a frame exceeds maxPayload; an
@@ -48,11 +54,11 @@ export function handleClientMessage({ id, payload, ws, registry, sessionPolicy, 
   // the user's input but still cannot reach another session.
   const policy = sessionPolicy(id);
   if (policy === 'watch-only' && WATCH_ONLY_TYPES.has(payload.type)) {
-    ws.send(JSON.stringify({ type: 'cockpit:watch-only', error: 'superagent worker sessions are watch only' }));
+    sendJson(ws, { type: 'cockpit:watch-only', error: 'superagent worker sessions are watch only' });
     return;
   }
   if (policy === 'live' && payload.type === 'delegate') {
-    ws.send(JSON.stringify({ type: 'cockpit:live-refused', error: 'live superagent sessions cannot delegate' }));
+    sendJson(ws, { type: 'cockpit:live-refused', error: 'live superagent sessions cannot delegate' });
     return;
   }
   if (payload.type === 'input' && typeof payload.text === 'string' && payload.text.length > 0) {
@@ -89,7 +95,7 @@ export function handleClientMessage({ id, payload, ws, registry, sessionPolicy, 
     try {
       registry.delegateTask(id, payload.targetName, payload.text);
     } catch (err) {
-      ws.send(JSON.stringify({ type: 'cockpit:delegate-error', targetName: payload.targetName, error: String(err.message || err) }));
+      sendJson(ws, { type: 'cockpit:delegate-error', targetName: payload.targetName, error: String(err.message || err) });
     }
   }
 }

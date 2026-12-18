@@ -422,10 +422,12 @@ export function initAutopilotPanel({
       if (!res.ok) throw new Error(`${res.status}`);
       lastLogEntries = (await res.json()).entries || [];
     } catch {
-      if (lastLogEntries) return; // keep what's already rendered
-      if (tab !== 'logs' || !open) return;
-      placeholder('Could not load the run log.');
-      return;
+      if (!lastLogEntries) {
+        if (tab === 'logs' && open) placeholder('Could not load the run log.');
+        return;
+      }
+      // Fall through to the cached entries: the body may hold a "Loading…"
+      // placeholder or the Pilots tab, not the log.
     }
     const entries = lastLogEntries;
     if (tab !== 'logs' || !open) return;
@@ -474,6 +476,7 @@ export function initAutopilotPanel({
     const snapshot = await fetchSnapshot();
     if (!snapshot) {
       if (open && tab === 'pilots') placeholder('Could not reach the server.');
+      else if (open) await renderLogs();
       return;
     }
     applyBadge(snapshot.pilots, snapshot.running);

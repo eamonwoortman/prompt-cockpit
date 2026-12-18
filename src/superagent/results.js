@@ -18,7 +18,7 @@
 // before they reach git (no option injection), and every commit must be on
 // the job branch but not reachable from the repo's base commit.
 import { createHash } from 'node:crypto';
-import { readFile, stat } from 'node:fs/promises';
+import { readFile, realpath, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { isSafeSessionId } from '../safe-id.js';
 import { failureSignature } from './sequencer.js';
@@ -688,6 +688,27 @@ export function isTestFileError(error) {
   return error.startsWith('commit includes test files: ');
 }
 
+const fold = (p) => (process.platform === 'win32' ? p.toLowerCase() : p);
+
+// A worker can leave a symlink where an output belongs: a path whose real path
+// leaves the worktree is null; a missing one is returned so the caller reports it.
+async function worktreeFile(job, rel) {
+  const worktree = primaryRepo(job).worktree;
+  const abs = path.join(worktree, ...rel.split('/'));
+  let root;
+  let real;
+  try {
+    root = await realpath(worktree);
+    real = await realpath(abs);
+  } catch {
+    return abs;
+  }
+  const inside = path.relative(fold(root), fold(real));
+  return inside !== '' && !inside.startsWith('..') && !path.isAbsolute(inside) ? abs : null;
+}
+
+const outsideError = (rel) => `output resolves outside the worktree: ${rel}`;
+
 // Decision 16: the author may decline every finding, so the revised artifacts
 // need only exist, be non-empty and (in a legacy job) be clean; no commit has
 // to touch them.
@@ -695,9 +716,14 @@ async function reviseErrors({ phase, job, git, feedbackRound = 0 }) {
   const errors = [];
   const primary = primaryRepo(job);
   for (const rel of reviseOutputs(job, phase, { feedbackRound })) {
+    const abs = await worktreeFile(job, rel);
+    if (!abs) {
+      errors.push(outsideError(rel));
+      continue;
+    }
     let info;
     try {
-      info = await stat(path.join(primary.worktree, ...rel.split('/')));
+      info = await stat(abs);
     } catch {
       errors.push(`missing revised output: ${rel}`);
       continue;
@@ -740,12 +766,15 @@ async function outputErrors({ phase, job, commits, git, attempt }) {
       errors.push(`unknown output ${JSON.stringify(key)}`);
       continue;
     }
-    const abs = path.join(primary.worktree, ...rel.split('/'));
+    const abs = await worktreeFile(job, rel);
     let info;
-    try {
-      info = await stat(abs);
-    } catch {
-      errors.push(`missing output: ${rel}`);
+    if (!abs) errors.push(outsideError(rel));
+    else {
+      try {
+        info = await stat(abs);
+      } catch {
+        errors.push(`missing output: ${rel}`);
+      }
     }
     if (info && !info.isFile()) errors.push(`output is not a file: ${rel}`);
     else if (info && info.size === 0) errors.push(`empty output: ${rel}`);
@@ -778,9 +807,11 @@ async function outputErrors({ phase, job, commits, git, attempt }) {
 // Decision 5: a tasks.json that would deadlock the implement phase is refused
 // whenever it is published, by the planner or by a planner fix.
 async function tasksFileErrors(job, rel, existing) {
+  const abs = await worktreeFile(job, rel);
+  if (!abs) return [outsideError(rel)];
   let text;
   try {
-    text = await readFile(path.join(primaryRepo(job).worktree, ...rel.split('/')), 'utf8');
+    text = await readFile(abs, 'utf8');
   } catch (err) {
     return [`could not read ${rel}: ${err.message}`];
   }
@@ -796,13 +827,17 @@ const BASELINE_HINT = " (the user's Retry restores the original)";
 export async function baselineErrors(job, round) {
   const baseline = (job.feedbackRounds ?? []).find((r) => r.round === round)?.baseline ?? {};
   const root = ledgerArtifactRoot(job.jobId);
-  const primary = primaryRepo(job);
   const errors = [];
   for (const [key, hash] of Object.entries(baseline)) {
     const rel = `${root}/${key}`;
+    const abs = await worktreeFile(job, rel);
+    if (!abs) {
+      errors.push(outsideError(rel));
+      continue;
+    }
     let data;
     try {
-      data = await readFile(path.join(primary.worktree, ...rel.split('/')));
+      data = await readFile(abs);
     } catch {
       errors.push(`missing since feedback was given: ${rel}${BASELINE_HINT}`);
       continue;
@@ -850,9 +885,11 @@ function sameAsBaseline(job, phase, attempt, outputs) {
 
 async function artifactHeadingErrors(job, key) {
   const rel = artifactPaths(job)[key];
+  const abs = await worktreeFile(job, rel);
+  if (!abs) return [outsideError(rel)];
   let text;
   try {
-    text = await readFile(path.join(primaryRepo(job).worktree, ...rel.split('/')), 'utf8');
+    text = await readFile(abs, 'utf8');
   } catch (err) {
     return [`could not read ${rel}: ${err.message}`];
   }

@@ -993,23 +993,29 @@ export function initSuperagentView() {
       await postJson(`/api/superagent/jobs/${encodeURIComponent(jobId)}/attempts/${encodeURIComponent(turn.attemptId)}/hand-over`);
       return true;
     } catch (err) {
-      showError(rightError, err);
+      showErrorFor(jobId, rightError, err);
       return false;
     } finally {
       refresh();
     }
   }
 
+  // True once the request is settled (answered here or already elsewhere), so
+  // the card keeps its buttons locked until the next refresh rebuilds it.
   async function decideLive(jobId, turn, body) {
     showError(rightError, null);
     try {
       await postJson(`/api/superagent/jobs/${encodeURIComponent(jobId)}/attempts/${encodeURIComponent(turn.attemptId)}/approval-decision`, body);
       liveDrafts.delete(body.requestId);
+      return true;
     } catch (err) {
       if (err?.code === 'ERR_REQUEST_GONE') {
         liveDrafts.delete(body.requestId);
-        showError(rightError, { message: 'Already answered in the session' });
-      } else showError(rightError, err);
+        showErrorFor(jobId, rightError, { message: 'Already answered in the session' });
+        return true;
+      }
+      showErrorFor(jobId, rightError, err);
+      return false;
     } finally {
       refresh();
     }
@@ -1023,8 +1029,8 @@ export function initSuperagentView() {
       liveDrafts.delete(draftKey);
       return true;
     } catch (err) {
-      if (err?.code === 'ERR_REQUEST_GONE') showError(rightError, { message: 'Already answered in the session' });
-      else showError(rightError, err);
+      if (err?.code === 'ERR_REQUEST_GONE') showErrorFor(jobId, rightError, { message: 'Already answered in the session' });
+      else showErrorFor(jobId, rightError, err);
       return false;
     } finally {
       refresh();
@@ -1326,6 +1332,11 @@ export function initSuperagentView() {
     target.hidden = !err;
   }
 
+  // An answer that lands after the user picked another job is not shown on it.
+  function showErrorFor(jobId, target, err) {
+    if (selectedId === jobId) showError(target, err);
+  }
+
   // onSettled runs before the refresh, so a re-render already sees its effect.
   async function act(name, target, payload = {}, { onSettled } = {}) {
     const jobId = selectedId;
@@ -1334,7 +1345,7 @@ export function initSuperagentView() {
       await postJson(`/api/superagent/jobs/${encodeURIComponent(jobId)}/${name}`, payload);
       return true;
     } catch (err) {
-      showError(target, err);
+      showErrorFor(jobId, target, err);
       return false;
     } finally {
       onSettled?.();
@@ -1465,13 +1476,14 @@ export function initSuperagentView() {
       window.open(`/?attach=${encodeURIComponent(attempt.sessionId)}`, '_blank');
       return;
     }
+    const { jobId, title } = detail;
     showError(middleError, null);
     try {
-      const { claudeSessionId, cwd } = await getJson(`/api/superagent/jobs/${encodeURIComponent(detail.jobId)}/attempts/${encodeURIComponent(attempt.attemptId)}/transcript`);
+      const { claudeSessionId, cwd } = await getJson(`/api/superagent/jobs/${encodeURIComponent(jobId)}/attempts/${encodeURIComponent(attempt.attemptId)}/transcript`);
       const scope = [attempt.phase, attempt.task].filter(Boolean).join(' / ');
-      historyPane.open({ sessionId: claudeSessionId, cwd, label: `${detail.title} · ${scope} · ${attempt.role ?? 'worker'} #${attempt.n}`, provider: 'claude', assistantLabel: 'Claude' });
+      historyPane.open({ sessionId: claudeSessionId, cwd, label: `${title} · ${scope} · ${attempt.role ?? 'worker'} #${attempt.n}`, provider: 'claude', assistantLabel: 'Claude' });
     } catch (err) {
-      showError(middleError, err);
+      showErrorFor(jobId, middleError, err);
     }
   }
 
@@ -1595,7 +1607,7 @@ export function initSuperagentView() {
         show.remove();
       } catch (err) {
         show.disabled = false;
-        showError(rightError, err);
+        showErrorFor(detail.jobId, rightError, err);
       }
     });
     show.title = view.view.title;

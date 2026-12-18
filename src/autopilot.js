@@ -229,9 +229,9 @@ export function createAutopilot({
   }
 
   // On Windows, defers to killProcessTree's own taskkill /t walk (it already
-  // handles the wrapper-process case there). On POSIX, killProcessTree only
-  // ever signals the single pid it's given (src/child-tracker.js:154) - fine
-  // for a directly-spawned CLI, wrong here, because the gate is spawned with
+  // handles the wrapper-process case there). On POSIX, killProcessTree falls
+  // back to signalling the single pid it's given when that pid leads no
+  // process group - fine for a CLI, wrong here, because the gate is spawned with
   // shell:true, so its pid is the SHELL, not the command. Killing just the
   // shell leaves the command running as an orphan, and because a gate
   // timeout does not stamp lastRunAt, the pilot stays due and spawns a fresh
@@ -377,10 +377,9 @@ export function createAutopilot({
     // runs still in flight have spent so far (spentTodayUsd), computed once
     // per heartbeat in evaluate(), so concurrent runs no longer read as $0.00;
     // the cap can still be overshot by what those runs spend after it starts
-    // a new one.
-    if (settings.dailyCostCapUsd != null && dailySpend >= settings.dailyCostCapUsd) {
-      return `global daily spend cap reached ($${dailySpend.toFixed(2)} / $${settings.dailyCostCapUsd.toFixed(2)})`;
-    }
+    // a new one. fire() checks it once more right before it claims the run.
+    const capped = dailyCapReason(settings, dailySpend);
+    if (capped) return capped;
     // 5 - provider available and effort valid for it. Without this a Grok
     // pilot on a machine with no Grok CLI fires straight into an error. Last
     // of the free checks to run, since it is the actually-expensive one.
@@ -396,6 +395,11 @@ export function createAutopilot({
       if (!gate.ok) return gate.reason;
     }
     return null;
+  }
+
+  function dailyCapReason(settings, dailySpend) {
+    if (settings?.dailyCostCapUsd == null || dailySpend < settings.dailyCostCapUsd) return null;
+    return `global daily spend cap reached ($${dailySpend.toFixed(2)} / $${settings.dailyCostCapUsd.toFixed(2)})`;
   }
 
   async function fire(pilot, reason, settings) {
@@ -415,6 +419,16 @@ export function createAutopilot({
     // whole of blockingReason(). reviewRuns() below is the second half of
     // this fix, for whatever sliver of that gap remains.
     if (!(await store.getPilot(pilot.id))) return 'deleted';
+    // The daily cap again: blockingReason read the spend before the gate,
+    // which can run for minutes while other runs spend or start. Before the
+    // stopping re-check below, so the check->claim span stays await-free.
+    if (settings?.dailyCostCapUsd != null) {
+      const capped = dailyCapReason(settings, await spentTodayUsd());
+      if (capped) {
+        await skip(pilot, capped);
+        return { capped };
+      }
+    }
     // Fix round 2 (Important-1): that store.getPilot() await is itself a
     // stopping-bypass window - a Ctrl-C landing while it is in flight sets
     // `stopping` after the check above already passed, and this call would
@@ -518,9 +532,13 @@ export function createAutopilot({
     // assigned synchronously in the spawn (codex-app-server.js:304,
     // codex-session.js:56), so this instant's `trackedPid` is a real pid for
     // that provider and the gap below is live.
-    runs.get(pilot.id).sessionId = row.id;
-
+    // trackedPid too, for the same span: a session removed during the attach
+    // await below must find the pid, or onSessionRemoved skips detachPilot and
+    // the tracker keeps this pilot on a process it no longer runs on.
     const pid = row.handle?.trackedPid ?? null;
+    const reservation = runs.get(pilot.id);
+    reservation.sessionId = row.id;
+    reservation.trackedPid = pid;
     if (pid != null) {
       try {
         await tracker.attachPilot(pid, pilot.id);
@@ -1066,6 +1084,7 @@ export function createAutopilot({
     }
     const row = await fire(pilot, 'run-now', settings);
     if (row === 'locked') return { fired: false, reason: 'already running' };
+    if (row?.capped) return { fired: false, reason: row.capped };
     // Fold-in item 7: distinguish shutdown from an actual createSession
     // failure, rather than misreporting both as "the session could not be
     // created".

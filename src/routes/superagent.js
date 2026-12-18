@@ -76,13 +76,18 @@ function validateAttachments(list) {
 
 const coded = (code, message) => Object.assign(new Error(message), { code });
 
-// read() is null exactly where admit() refuses, so admit's refusal answers an
+// read() is null only where admit() refuses too, so admit's refusal answers an
 // unreadable host with the same status and body an action would get.
-async function readJob(host, id) {
-  const found = host.read((supervisor) => ({ job: supervisor.getJob(id) }));
+// `more` runs in the same read as the lookup, so a host that stops in between
+// cannot turn a 503 into a missing or null answer.
+async function readJob(host, id, more = () => ({})) {
+  const found = host.read((supervisor) => {
+    const job = supervisor.getJob(id);
+    return { job, ...(job ? more(supervisor) : {}) };
+  });
   if (!found) await host.admit(() => null);
   if (!found?.job) throw coded('ERR_UNKNOWN_JOB', `unknown job: ${id}`);
-  return found.job;
+  return found;
 }
 
 function validateCreate(body) {
@@ -294,7 +299,7 @@ export function registerSuperagentRoutes(router, { host, registry, readArtifactI
 
   router.get('/api/superagent/jobs/:id', async (req, res, url, { id }) => {
     try {
-      const job = await readJob(host, id);
+      const { job } = await readJob(host, id);
       const usage = await settled(() => host.read((sv) => sv.usageForJob(id)));
       const states = await settled(() => host.read((sv) => sv.artifactStates(id)));
       const liveTurn = await settled(() => host.read((sv) => sv.liveTurn(id)));
@@ -521,8 +526,7 @@ export function registerSuperagentRoutes(router, { host, registry, readArtifactI
 
   router.get('/api/superagent/jobs/:id/artifacts/:key', async (req, res, url, { id, key }) => {
     try {
-      const job = await readJob(host, id);
-      const snapshotDir = host.read((supervisor) => snapshotDirFor(supervisor.jobDir(id)));
+      const { job, snapshotDir } = await readJob(host, id, (supervisor) => ({ snapshotDir: snapshotDirFor(supervisor.jobDir(id)) }));
       return respondJson(res, 200, await readArtifactImpl(job, key, { snapshotDir, ended: artifactWriterEnded(job, key) }));
     } catch (err) {
       return respondError(res, err);
@@ -532,8 +536,7 @@ export function registerSuperagentRoutes(router, { host, registry, readArtifactI
   // file; it can differ from the attempt's worktree.
   router.get('/api/superagent/jobs/:id/attempts/:attemptId/transcript', async (req, res, url, { id, attemptId }) => {
     try {
-      await readJob(host, id);
-      const found = await host.read((supervisor) => supervisor.transcriptFor(id, attemptId));
+      const found = await (await readJob(host, id, (supervisor) => ({ transcript: supervisor.transcriptFor(id, attemptId) }))).transcript;
       if (found?.status === 'found') return respondJson(res, 200, { claudeSessionId: found.claudeSessionId, cwd: found.cwd });
       if (found?.status === 'ambiguous') throw coded('ERR_TRANSCRIPT_AMBIGUOUS', 'more than one transcript matches this attempt');
       throw coded('ERR_TRANSCRIPT_MISSING', 'no transcript was found for this attempt');
@@ -544,8 +547,8 @@ export function registerSuperagentRoutes(router, { host, registry, readArtifactI
 
   router.get('/api/superagent/jobs/:id/resolution', async (req, res, url, { id }) => {
     try {
-      await readJob(host, id);
-      return respondJson(res, 200, await host.read((supervisor) => supervisor.resolutionFor(id)));
+      const { resolution } = await readJob(host, id, (supervisor) => ({ resolution: supervisor.resolutionFor(id) }));
+      return respondJson(res, 200, await resolution);
     } catch (err) {
       return respondError(res, err);
     }

@@ -380,8 +380,15 @@ function checkScalars(d, errors) {
   if (!isPositiveInt(d.maxConcurrentSessions)) errors.push({ path: 'maxConcurrentSessions', message: 'must be a positive integer' });
   if (!isPlainObject(d.budget)) {
     errors.push({ path: 'budget', message: 'budget must be an object' });
-  } else if (d.budget.perJobUsd !== null && !(typeof d.budget.perJobUsd === 'number' && Number.isFinite(d.budget.perJobUsd) && d.budget.perJobUsd >= 0)) {
-    errors.push({ path: 'budget.perJobUsd', message: 'budget.perJobUsd must be a non-negative number, or null for no cap' });
+  } else {
+    if (d.budget.perJobUsd !== null && !(typeof d.budget.perJobUsd === 'number' && Number.isFinite(d.budget.perJobUsd) && d.budget.perJobUsd >= 0)) {
+      errors.push({ path: 'budget.perJobUsd', message: 'budget.perJobUsd must be a non-negative number, or null for no cap' });
+    }
+    // Not enforced yet (backlog.md); checked so a typo shows now, not when it is.
+    const tokens = d.budget.perJobTokens;
+    if (tokens != null && !(Number.isInteger(tokens) && tokens >= 0)) {
+      errors.push({ path: 'budget.perJobTokens', message: 'budget.perJobTokens must be a non-negative integer, or null for no cap' });
+    }
   }
   if (typeof d.commitTests !== 'boolean') errors.push({ path: 'commitTests', message: 'commitTests must be a boolean' });
   if (!Array.isArray(d.testPaths) || d.testPaths.length === 0 || !d.testPaths.every(isNonEmptyString)) {
@@ -408,7 +415,7 @@ function checkScalars(d, errors) {
   for (const [key, value] of Object.entries(d.limits)) {
     const p = `limits.${key}`;
     if (key === 'backoffMinutes') {
-      if (!Array.isArray(value) || value.length === 0 || !value.every((n) => typeof n === 'number' && n > 0)) {
+      if (!Array.isArray(value) || value.length === 0 || !value.every((n) => Number.isFinite(n) && n > 0)) {
         errors.push({ path: p, message: 'backoffMinutes must be a non-empty array of positive numbers' });
       }
     } else if (key === 'brainstormTokens' && value === null) {
