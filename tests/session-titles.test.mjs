@@ -117,6 +117,7 @@ test('concurrent setSessionTitle and setSessionDefaults/setPluginEnabled on the 
       thinkingDisplay: 'summarized',
       autoContinue: false,
       effort: null,
+      effortByProvider: {},
       rateLimitAction: 'none',
       chainList: [],
       chainOptions: null,

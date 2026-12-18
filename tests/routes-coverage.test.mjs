@@ -609,3 +609,90 @@ test('GET /api/sessions/:id/file-suggestions and file-size return suggestions an
   assert.equal(symlinkEscape.status, 403);
   assert.match(symlinkEscape.json().error, /escapes session cwd/);
 });
+
+test('POST /api/sessions/:id/effort and POST /api/sessions scope default effort per provider with legacy fallback', async () => {
+  registry._reset();
+  const effortProj = path.join(rootDir, 'effort-proj');
+  await mkdir(effortProj, { recursive: true });
+
+  const localRouter = createRouter();
+  registerSessionRoutes(localRouter, {
+    createSession: (opts) => registry.createSession({ ...opts, startSessionImpl: fakeStartSession() }),
+  });
+  registerSessionActionRoutes(localRouter);
+
+  const localDispatch = async (method, pathWithQuery, { body, token } = {}) => {
+    const headers = token ? { authorization: `Bearer ${token}` } : {};
+    const req = createMockReq({ method, pathWithQuery, headers, body });
+    const res = createMockRes();
+    const url = new URL(pathWithQuery, 'http://localhost');
+    const matched = await localRouter.handle(req, res, url);
+    assert.equal(matched, true);
+    return res;
+  };
+
+  const { row: claudeRow } = makeLiveSession({ cwd: effortProj, provider: 'claude' });
+  const { row: codexRow } = makeLiveSession({ cwd: effortProj, provider: 'codex' });
+
+  const setClaude = await localDispatch('POST', `/api/sessions/${claudeRow.id}/effort`, {
+    token: claudeRow.token,
+    body: { effort: 'high' },
+  });
+  assert.equal(setClaude.status, 200);
+  assert.deepEqual(setClaude.json(), { effort: 'high' });
+
+  const setCodex = await localDispatch('POST', `/api/sessions/${codexRow.id}/effort`, {
+    token: codexRow.token,
+    body: { effort: 'xhigh' },
+  });
+  assert.equal(setCodex.status, 200);
+  assert.deepEqual(setCodex.json(), { effort: 'xhigh' });
+
+  // Creating new sessions in the same cwd inherits each provider's own effort
+  // without clobbering sibling providers or leaking onto unset providers.
+  const newClaude = await localDispatch('POST', '/api/sessions', {
+    body: { cwd: effortProj, provider: 'claude' },
+  });
+  assert.equal(newClaude.status, 201);
+  assert.equal(registry.get(newClaude.json().id).effort, 'high');
+
+  const newCodex = await localDispatch('POST', '/api/sessions', {
+    body: { cwd: effortProj, provider: 'codex' },
+  });
+  assert.equal(newCodex.status, 201);
+  assert.equal(registry.get(newCodex.json().id).effort, 'xhigh');
+
+  const newGrok = await localDispatch('POST', '/api/sessions', {
+    body: { cwd: effortProj, provider: 'grok' },
+  });
+  assert.equal(newGrok.status, 201);
+  assert.equal(registry.get(newGrok.json().id).effort, null);
+
+  // Legacy flat `effort` on disk still works for providers without an explicit
+  // per-provider entry, while ignoring values unsupported by that provider.
+  const legacyProj = path.join(rootDir, 'effort-legacy-proj');
+  await mkdir(path.join(legacyProj, '.claude'), { recursive: true });
+  await writeFile(
+    path.join(legacyProj, '.claude', 'settings.local.json'),
+    JSON.stringify({ sessionDefaults: { effort: 'max', effortByProvider: { codex: 'low' } } }),
+    'utf-8',
+  );
+
+  const legacyClaude = await localDispatch('POST', '/api/sessions', {
+    body: { cwd: legacyProj, provider: 'claude' },
+  });
+  assert.equal(legacyClaude.status, 201);
+  assert.equal(registry.get(legacyClaude.json().id).effort, 'max');
+
+  const legacyCodex = await localDispatch('POST', '/api/sessions', {
+    body: { cwd: legacyProj, provider: 'codex' },
+  });
+  assert.equal(legacyCodex.status, 201);
+  assert.equal(registry.get(legacyCodex.json().id).effort, 'low');
+
+  const legacyGrok = await localDispatch('POST', '/api/sessions', {
+    body: { cwd: legacyProj, provider: 'grok' },
+  });
+  assert.equal(legacyGrok.status, 201);
+  assert.equal(registry.get(legacyGrok.json().id).effort, null);
+});

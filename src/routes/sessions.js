@@ -5,7 +5,7 @@ import * as registry from '../session-registry.js';
 import { isValidCwd } from '../session-launcher.js';
 import { getSessionTitle, attachTitles, readSessionTitles } from '../session-titles.js';
 import { isSafeGrokArg } from '../grok-acp.js';
-import { readSessionDefaults } from '../session-defaults.js';
+import { readSessionDefaults, getEffortDefault } from '../session-defaults.js';
 import { isSafeSessionId } from '../safe-id.js';
 import { respondJson, readJsonBody, extractToken, InvalidJsonError } from '../http-utils.js';
 import { parseProvider, resolveProviderSubscription } from '../provider-registry.js';
@@ -31,7 +31,7 @@ export async function seedSessionDefaults(row, defaults) {
   }
 }
 
-export function registerSessionRoutes(router) {
+export function registerSessionRoutes(router, { createSession = registry.createSession } = {}) {
   router.get('/api/resumable', async (req, res, url) => {
     let provider;
     let account;
@@ -132,15 +132,14 @@ export function registerSessionRoutes(router) {
       // (session-actions.js's rewind route), bypassing this branch.
       const persisted = await readSessionDefaults(cwd).catch(() => null);
       // `provider` is the resolved provider object here (parseProvider's
-      // return, see the branch above), not a string - matches line 115's
-      // own `provider.efforts` access. A stray `provider === 'grok'` string
-      // check merged in from the pre-refactor branch would always be false
-      // here and silently fall back to CLAUDE_EFFORTS for a Grok session.
-      if (persisted?.effort && provider.efforts.includes(persisted.effort)) effort = persisted.effort;
+      // return, see the branch above), so look up effort by `provider.id`
+      // (falling back to any legacy flat `effort` key on disk).
+      const defaultEffort = getEffortDefault(persisted, provider.id);
+      if (defaultEffort && provider.efforts.includes(defaultEffort)) effort = defaultEffort;
     }
     let row;
     try {
-      row = registry.createSession({ cwd, resume: body.resume, name, model, provider: provider.id, subscription: account?.id, effort, history, hideBuiltinPeerTools: body.hideBuiltinPeerTools !== false });
+      row = createSession({ cwd, resume: body.resume, name, model, provider: provider.id, subscription: account?.id, effort, history, hideBuiltinPeerTools: body.hideBuiltinPeerTools !== false });
     } catch (err) {
       if (err.code === 'ERR_NAME_TAKEN') return respondJson(res, 409, { error: err.message });
       if (err.code === 'ERR_INVALID_SUBSCRIPTION') return respondJson(res, 400, { error: err.message });

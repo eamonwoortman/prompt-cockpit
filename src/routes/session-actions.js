@@ -323,7 +323,7 @@ const ACTIONS = {
     // route passes `row.effort` straight into createSession), so this
     // write only matters for the "new session, same cwd" gap.
     try {
-      await setSessionDefaults(row.cwd, { effort: body.effort });
+      await setSessionDefaults(row.cwd, { effortByProvider: { [provider.id]: body.effort } });
     } catch {
       // ignore - see 'thinking' route's comment below
     }

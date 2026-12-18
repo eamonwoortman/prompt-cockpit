@@ -111,6 +111,7 @@ test('concurrent addAllowRule and setSessionDefaults on the same cwd do not clob
       thinkingDisplay: 'summarized',
       autoContinue: true,
       effort: null,
+      effortByProvider: {},
       rateLimitAction: 'none',
       chainList: [],
       chainOptions: null,
