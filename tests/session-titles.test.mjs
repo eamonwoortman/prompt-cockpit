@@ -259,10 +259,27 @@ test('route validation: sessions, history, system reject malformed/non-object JS
       assert.equal(res.status, 400);
     }
 
+    for (const missingCwdPath of [
+      '/api/history/abc',
+      '/api/history/abc?cwd=',
+      '/api/history/abc?cwd=%20%20',
+      '/api/history/abc/markdown',
+      '/api/history/abc/markdown?cwd=',
+      '/api/history/abc/markdown?cwd=%20%20',
+    ]) {
+      const missingCwd = await dispatch(router, 'GET', missingCwdPath);
+      assert.equal(missingCwd.status, 400, missingCwdPath);
+      assert.equal(missingCwd.json?.error, 'cwd is required', missingCwdPath);
+    }
+
     const badHistCwd = await dispatch(router, 'GET', '/api/history/abc?cwd=/definitely/not/a/dir');
     assert.equal(badHistCwd.status, 400);
     const badMdCwd = await dispatch(router, 'GET', '/api/history/abc/markdown?cwd=/definitely/not/a/dir');
     assert.equal(badMdCwd.status, 400);
+
+    const badProvider = await dispatch(router, 'GET', `/api/history/abc?cwd=${encodeURIComponent(cwd)}&provider=not-a-provider`);
+    assert.equal(badProvider.status, 400);
+    assert.match(badProvider.json?.error, /unknown provider/);
 
     const nonStrTitle = await dispatch(router, 'POST', '/api/session-title', { body: { cwd, sessionId: 's1', title: 42 } });
     assert.equal(nonStrTitle.status, 400);

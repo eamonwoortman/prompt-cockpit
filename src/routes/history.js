@@ -10,6 +10,30 @@ import { parseProvider, resolveProviderSubscription } from '../provider-registry
 import { resolveClaudeSubscription } from '../claude-subscriptions.js';
 import { isSafeSessionId } from '../safe-id.js';
 
+function parseHistoryParams(res, url, id) {
+  if (!isSafeSessionId(id)) {
+    respondJson(res, 400, { error: 'invalid session id' });
+    return null;
+  }
+  const cwd = url.searchParams.get('cwd');
+  if (!cwd || !cwd.trim()) {
+    respondJson(res, 400, { error: 'cwd is required' });
+    return null;
+  }
+  if (!isValidCwd(cwd)) {
+    respondJson(res, 400, { error: `not a directory: ${cwd}` });
+    return null;
+  }
+  try {
+    const provider = parseProvider(url.searchParams.get('provider'));
+    const account = resolveProviderSubscription(provider, url.searchParams.get('subscription'));
+    return { cwd, provider, account };
+  } catch (err) {
+    respondJson(res, 400, { error: err.message });
+    return null;
+  }
+}
+
 export function registerHistoryRoutes(router) {
   router.get('/api/history/:id', async (req, res, url, { id }) => {
     // No per-session token like the live-session routes, since there's no
@@ -17,17 +41,9 @@ export function registerHistoryRoutes(router) {
     // only, same as /api/resumable and /api/browse. isSafeSessionId is
     // checked once here per provider rather than relying on each
     // provider's own fetchHistory to validate `id`, since not all do.
-    if (!isSafeSessionId(id)) return respondJson(res, 400, { error: 'invalid session id' });
-    const cwd = url.searchParams.get('cwd') || process.cwd();
-    if (!isValidCwd(cwd)) return respondJson(res, 400, { error: `not a directory: ${cwd}` });
-    let provider;
-    let account;
-    try {
-      provider = parseProvider(url.searchParams.get('provider'));
-      account = resolveProviderSubscription(provider, url.searchParams.get('subscription'));
-    } catch (err) {
-      return respondJson(res, 400, { error: err.message });
-    }
+    const parsed = parseHistoryParams(res, url, id);
+    if (!parsed) return;
+    const { cwd, provider, account } = parsed;
     try {
       const messages = await provider.fetchHistory(id, cwd, { subscription: account?.id });
       return respondJson(res, 200, { messages });
@@ -40,17 +56,9 @@ export function registerHistoryRoutes(router) {
     // Same auth boundary and cwd/provider handling as the JSON route above -
     // this is that same read, just formatted for the "export .md" button
     // (app.js/history-pane.js) instead of the live stream renderer.
-    if (!isSafeSessionId(id)) return respondJson(res, 400, { error: 'invalid session id' });
-    const cwd = url.searchParams.get('cwd') || process.cwd();
-    if (!isValidCwd(cwd)) return respondJson(res, 400, { error: `not a directory: ${cwd}` });
-    let provider;
-    let account;
-    try {
-      provider = parseProvider(url.searchParams.get('provider'));
-      account = resolveProviderSubscription(provider, url.searchParams.get('subscription'));
-    } catch (err) {
-      return respondJson(res, 400, { error: err.message });
-    }
+    const parsed = parseHistoryParams(res, url, id);
+    if (!parsed) return;
+    const { cwd, provider, account } = parsed;
     try {
       const messages = await provider.fetchHistory(id, cwd, { subscription: account?.id });
       const markdown = messagesToMarkdown(messages, {
