@@ -15,8 +15,13 @@ import {
   parseAgyMcpList,
   pluginsFromAgyJson,
   parseAgyPluginListText,
+  pluginNameFromKey,
   createAntigravityExtensions,
 } from '../src/antigravity-extensions.js';
+import {
+  parseJsonOutput,
+  runAntigravityCommand,
+} from '../src/antigravity-cli.js';
 import { createAntigravityTerminalOutput } from '../src/antigravity-terminal-output.js';
 import {
   antigravityAccountUsageKey,
@@ -296,7 +301,10 @@ test('createAntigravityExtensions toggles MCP/plugins, falls back to text, and r
   pluginJsonFails = true;
   const reloaded = await ext.reloadPlugins();
   assert.deepEqual(reloaded.commands, [{ name: '/help', description: 'Show help' }]);
+  assert.deepEqual(reloaded.agents, []);
   assert.equal(reloaded.plugins[0].enabled, false);
+  assert.equal(reloaded.mcpServers[0].name, 'github');
+  assert.equal(reloaded.error_count, 0);
   assert.equal(reloaded.restartRequired, true);
 
   const countBeforeBad = calls.length;
@@ -305,7 +313,174 @@ test('createAntigravityExtensions toggles MCP/plugins, falls back to text, and r
   await assert.rejects(() => ext.setPluginEnabled('', true), /invalid plugin name/);
   await assert.rejects(() => ext.setPluginEnabled('-flag@agy', false), /invalid plugin name/);
   await assert.rejects(() => ext.setPluginEnabled('bad;cmd@agy', true), /invalid plugin name/);
+  await assert.rejects(() => ext.setPluginEnabled('@agy', true), /invalid plugin name/);
+  await assert.rejects(() => ext.setPluginEnabled('@scope/', true), /invalid plugin name/);
+  await assert.rejects(() => ext.setPluginEnabled('@-scope/pkg@agy', true), /invalid plugin name/);
   assert.equal(calls.length, countBeforeBad, 'invalid args must fail before invoking runAgy');
+});
+
+test('parseJsonOutput handles [INFO]/[warn] prefixes, trailing logs, and invalid payloads', () => {
+  assert.deepEqual(parseJsonOutput('{"ok":true}'), { ok: true });
+  assert.deepEqual(
+    parseJsonOutput('[INFO] starting\n[warn] deprecated flag\n[{"name":"lint"}]'),
+    [{ name: 'lint' }],
+  );
+  assert.deepEqual(
+    parseJsonOutput('[2026-12-18] [1] config {ignored}\n{"plugins":[{"name":"@scope/pkg"}]}'),
+    { plugins: [{ name: '@scope/pkg' }] },
+  );
+  assert.deepEqual(
+    parseJsonOutput('[INFO] boot\n{"msg":"[not closed"}\n[INFO] done'),
+    { msg: '[not closed' },
+  );
+
+  assert.throws(() => parseJsonOutput('   '), /no output/);
+  assert.throws(() => parseJsonOutput('[INFO] nothing here'), /no JSON/);
+  assert.throws(() => parseJsonOutput('[123] starting\n[warn] failed'), /no JSON/);
+});
+
+test('runAntigravityCommand enforces maxBuffer on stdout and stderr and supports scoped args', async () => {
+  function spawnWith({ stdoutChunks = [], stderrChunks = [], code = 0 }) {
+    const proc = new EventEmitter();
+    proc.stdout = new EventEmitter();
+    proc.stderr = new EventEmitter();
+    proc.killed = false;
+    proc.kill = () => { proc.killed = true; };
+    queueMicrotask(() => {
+      for (const c of stdoutChunks) proc.stdout.emit('data', c);
+      for (const c of stderrChunks) proc.stderr.emit('data', c);
+      proc.emit('close', code);
+    });
+    return proc;
+  }
+
+  let capturedArgs = null;
+  const okOut = await runAntigravityCommand(['plugin', 'enable', '@scope/pkg'], {
+    resolveBin: () => 'agy',
+    spawnImpl: (_cmd, args) => {
+      capturedArgs = args;
+      return spawnWith({ stdoutChunks: ['ok'] });
+    },
+  });
+  assert.deepEqual(capturedArgs, ['plugin', 'enable', '@scope/pkg']);
+  assert.equal(okOut, 'ok');
+
+  let killedStdout = false;
+  await assert.rejects(
+    runAntigravityCommand(['plugin', 'list', '--json'], {
+      maxBuffer: 16,
+      resolveBin: () => 'agy',
+      spawnImpl: () => {
+        const proc = spawnWith({ stdoutChunks: ['1234567890', '1234567890'] });
+        const origKill = proc.kill;
+        proc.kill = () => { killedStdout = true; origKill(); };
+        return proc;
+      },
+    }),
+    /stdout exceeded maxBuffer/,
+  );
+  assert.equal(killedStdout, true);
+
+  let killedStderr = false;
+  await assert.rejects(
+    runAntigravityCommand(['mcp', 'list'], {
+      maxBuffer: 16,
+      resolveBin: () => 'agy',
+      spawnImpl: () => {
+        const proc = spawnWith({ stderrChunks: [Buffer.alloc(20, 'e')], code: 1 });
+        const origKill = proc.kill;
+        proc.kill = () => { killedStderr = true; origKill(); };
+        return proc;
+      },
+    }),
+    /stderr exceeded maxBuffer/,
+  );
+  assert.equal(killedStderr, true);
+});
+
+test('pluginNameFromKey and setPluginEnabled preserve @scope/name packages', async () => {
+  assert.equal(pluginNameFromKey('lint@agy'), 'lint');
+  assert.equal(pluginNameFromKey('lint'), 'lint');
+  assert.equal(pluginNameFromKey('@scope/pkg@agy'), '@scope/pkg');
+  assert.equal(pluginNameFromKey('@scope/pkg'), '@scope/pkg');
+  assert.equal(pluginNameFromKey('  @scope/pkg@user  '), '@scope/pkg');
+
+  const calls = [];
+  const ext = createAntigravityExtensions({
+    runAgy: async (args) => {
+      calls.push(args);
+      if (args[0] === 'plugin' && args[1] === 'list') {
+        return JSON.stringify([{ name: '@scope/pkg', scope: 'agy', enabled: true }]);
+      }
+      return '';
+    },
+  });
+
+  const res = await ext.setPluginEnabled('@scope/pkg@agy', true);
+  assert.deepEqual(calls[0], ['plugin', 'enable', '@scope/pkg']);
+  assert.equal(res.plugins[0].name, '@scope/pkg');
+});
+
+test('parseAgyMcpList ignores status, log, and header lines', () => {
+  const noisy = [
+    '[INFO] Loading MCP config...',
+    '[warn] Deprecated server option',
+    'Configured MCP servers:',
+    'No MCP servers configured',
+    'Available servers (2):',
+    'MCP Servers (2)',
+    'Total (2)',
+    'Warning: failed to reach registry',
+    'Error: timeout reading cache',
+    '---',
+    '- No MCP servers found',
+    '- Warning: restart required',
+    '  - github (enabled)',
+    '  * local-fs (disabled)',
+    '  - @scope/mcp-srv (enabled, stdio)',
+    '  - bare-server',
+    'remote-http (connected)',
+  ].join('\n');
+
+  assert.deepEqual(parseAgyMcpList(noisy), [
+    { name: 'github', status: 'pending', statusLabel: 'configured', source: 'agy', canReconnect: false, error: null },
+    { name: 'local-fs', status: 'disabled', statusLabel: 'disabled', source: 'agy', canReconnect: false, error: null },
+    { name: '@scope/mcp-srv', status: 'pending', statusLabel: 'configured', source: 'agy', canReconnect: false, error: null },
+    { name: 'bare-server', status: 'pending', statusLabel: 'configured', source: 'agy', canReconnect: false, error: null },
+    { name: 'remote-http', status: 'pending', statusLabel: 'configured', source: 'agy', canReconnect: false, error: null },
+  ]);
+});
+
+test('antigravity-extensions surfaces CLI errors and counts partial reload errors', async () => {
+  const mcpFailExt = createAntigravityExtensions({
+    runAgy: async (args) => {
+      if (args[0] === 'mcp' && args[1] === 'list') throw new Error('agy mcp failed');
+      if (args[0] === 'plugin' && args[1] === 'list' && args[2] === '--json') {
+        return JSON.stringify({
+          plugins: [{ name: 'lint', enabled: true }],
+          errors: ['broken-plugin'],
+        });
+      }
+      return '';
+    },
+  });
+
+  await assert.rejects(() => mcpFailExt.mcpServerStatus(), /agy mcp failed/);
+
+  const partial = await mcpFailExt.reloadPlugins();
+  assert.deepEqual(partial.agents, []);
+  assert.deepEqual(partial.mcpServers, []);
+  assert.equal(partial.plugins.length, 1);
+  assert.equal(partial.error_count, 2);
+  assert.equal(partial.restartRequired, true);
+
+  const allFailExt = createAntigravityExtensions({
+    runAgy: async () => {
+      throw new Error('agy crashed');
+    },
+  });
+  await assert.rejects(() => allFailExt.listPlugins(), /agy crashed/);
+  await assert.rejects(() => allFailExt.reloadPlugins(), /agy crashed/);
 });
 
 test('createAntigravityTerminalOutput streams byte-offset deltas, UTF-8 splits, and completes turns', () => {

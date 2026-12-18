@@ -106,7 +106,9 @@ test('resolveAntigravitySpawn and spawnAntigravityAgent fall back to shell:true 
 test('isSafeAntigravityArg / assertSafeAntigravityArgs reject cmd metacharacters', () => {
   assert.equal(isSafeAntigravityArg('gemini-4-neon'), true);
   assert.equal(isSafeAntigravityArg('gemini-4-neon&calc'), false);
+  assert.doesNotThrow(() => assertSafeAntigravityArgs(['plugin', 'enable', '@scope/pkg']));
   assert.throws(() => assertSafeAntigravityArgs(['models', 'bad|pipe']));
+  assert.throws(() => assertSafeAntigravityArgs(['plugin', 'enable', '@-bad']));
 });
 
 test('parseAntigravityModels groups effort variants into base models with supportedEfforts', () => {

@@ -10,7 +10,7 @@ import {
 } from './acp-client.js';
 
 const SAFE_AGY_ARG = /^[A-Za-z0-9][A-Za-z0-9._:+-]*$/;
-const SAFE_AGY_CLI_ARG = /^[-A-Za-z0-9][-A-Za-z0-9._:+@/]*$/;
+const SAFE_AGY_CLI_ARG = /^(?:[-A-Za-z0-9]|@[A-Za-z0-9])[-A-Za-z0-9._:+@/]*$/;
 
 export function isSafeAntigravityArg(value) {
   return typeof value === 'string' && value.length > 0 && value.length < 200 && SAFE_AGY_ARG.test(value);
