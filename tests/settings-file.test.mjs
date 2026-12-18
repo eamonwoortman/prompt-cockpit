@@ -8,7 +8,7 @@
 //   whatever hooks/permissions/etc. were in it, unrecoverably.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, writeFile, readFile, rm, readdir, chmod, copyFile, rename, unlink } from 'node:fs/promises';
+import { mkdtemp, mkdir, writeFile, readFile, rm, readdir, chmod, copyFile, rename, unlink, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import {
@@ -301,6 +301,26 @@ test('updateServerSettings replaces an existing file without leaving a tmp sibli
   } finally {
     if (prevServerFile === undefined) delete process.env.COCKPIT_SETTINGS_FILE;
     else process.env.COCKPIT_SETTINGS_FILE = prevServerFile;
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+test('updateSettingsFile writes settings with 0o600 permissions (via 0o600 temp file)', async (t) => {
+  if (process.platform === 'win32') {
+    t.skip('POSIX file modes are not enforced on win32');
+    return;
+  }
+  const cwd = await makeTmpDir();
+  try {
+    await updateSettingsFile(cwd, (s) => { s.secret = 'ok'; });
+    assert.equal((await stat(settingsPath(cwd))).mode & 0o777, 0o600);
+
+    // Even when an existing file had looser permissions, replacing it atomically
+    // with the 0o600 temp file leaves the resulting file at 0o600.
+    await chmod(settingsPath(cwd), 0o644);
+    await updateSettingsFile(cwd, (s) => { s.secret = 'updated'; });
+    assert.equal((await stat(settingsPath(cwd))).mode & 0o777, 0o600);
+  } finally {
     await rm(cwd, { recursive: true, force: true });
   }
 });

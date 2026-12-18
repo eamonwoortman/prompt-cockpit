@@ -7,7 +7,7 @@ import * as registry from '../session-registry.js';
 import { PERMISSION_MODES } from '../permissions.js';
 import { readAllowRules, addAllowRule, removeAllowRule, formatRule } from '../permission-rules.js';
 import { setSessionTitle } from '../session-titles.js';
-import { setPluginEnabled, readEnabledPlugins } from '../plugin-settings.js';
+import { setPluginEnabled, readEnabledPlugins, isValidPluginKey, InvalidPluginKeyError } from '../plugin-settings.js';
 import { readGitGuardSettings, updateGitGuardSettings, InvalidGitGuardError } from '../git-commit-guard.js';
 import { setSessionDefaults } from '../session-defaults.js';
 import fs from 'node:fs/promises';
@@ -158,7 +158,7 @@ const ACTIONS = {
     if (typeof body.pluginKey !== 'string' || !body.pluginKey.trim()) {
       throw new RouteError(400, { error: 'pluginKey required' });
     }
-    if (['__proto__', 'constructor', 'prototype'].includes(body.pluginKey)) {
+    if (!isValidPluginKey(body.pluginKey)) {
       throw new RouteError(400, { error: 'invalid pluginKey' });
     }
     const caps = getProvider(row.provider).capabilities;
@@ -182,7 +182,12 @@ const ACTIONS = {
         throw err;
       }
     } else if (caps.pluginToggleViaFile) {
-      await setPluginEnabled(row.cwd, body.pluginKey, Boolean(body.enabled));
+      try {
+        await setPluginEnabled(row.cwd, body.pluginKey, Boolean(body.enabled));
+      } catch (err) {
+        if (err instanceof InvalidPluginKeyError) throw new RouteError(400, { error: err.message });
+        throw err;
+      }
     } else {
       // Neither toggle path applies - this provider has no plugin
       // concept at all (Codex). Previously fell through to the

@@ -348,6 +348,14 @@ test('session-actions validation: malformed JSON, model/grok, plugin-enabled, fi
 
     // POST plugin-enabled validation and 400 on invalid arg errors
     assert.equal((await dispatch(router, 'POST', `/api/sessions/${claudeRow.id}/plugin-enabled`, { headers: claudeAuth, body: { pluginKey: 123, enabled: true } })).status, 400);
+    assert.equal((await dispatch(router, 'POST', `/api/sessions/${claudeRow.id}/plugin-enabled`, { headers: claudeAuth, body: { pluginKey: '   ', enabled: true } })).status, 400);
+    for (const badKey of ['__proto__', 'constructor', 'prototype']) {
+      const badRes = await dispatch(router, 'POST', `/api/sessions/${claudeRow.id}/plugin-enabled`, {
+        headers: claudeAuth,
+        body: JSON.parse(`{"pluginKey":${JSON.stringify(badKey)},"enabled":true}`),
+      });
+      assert.equal(badRes.status, 400);
+    }
     assert.equal((await dispatch(router, 'POST', `/api/sessions/${grokRow.id}/plugin-enabled`, { headers: grokAuth, body: { pluginKey: 'bad&cmd@user', enabled: true } })).status, 400);
     assert.equal((await dispatch(router, 'POST', `/api/sessions/${grokRow.id}/plugin-enabled`, { headers: grokAuth, body: { pluginKey: '-flag@user', enabled: true } })).status, 400);
     assert.equal((await dispatch(router, 'POST', `/api/sessions/${codexRow.id}/plugin-enabled`, { headers: codexAuth, body: { pluginKey: 'missing@local', enabled: true } })).status, 400);

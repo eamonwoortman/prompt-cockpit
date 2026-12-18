@@ -83,7 +83,7 @@ async function writeSettingsFile(cwd, settings) {
   const tmp = `${dest}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
   const payload = JSON.stringify(settings, null, 2) + '\n';
   try {
-    await writeFile(tmp, payload, 'utf-8');
+    await writeFile(tmp, payload, { encoding: 'utf8', mode: 0o600 });
     await replaceFileAtomic(tmp, dest);
   } catch (err) {
     try { await unlink(tmp); } catch { /* tmp may not exist */ }
