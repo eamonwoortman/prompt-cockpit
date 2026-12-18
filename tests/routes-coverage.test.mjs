@@ -8,6 +8,9 @@ import { createRouter } from '../src/router.js';
 import { registerSessionActionRoutes } from '../src/routes/session-actions.js';
 import { registerSessionRoutes } from '../src/routes/sessions.js';
 import { registerSystemRoutes } from '../src/routes/system.js';
+import { registerMcpRoutes } from '../src/routes/mcp.js';
+import { handleMcpMessage } from '../src/cockpit-mcp.js';
+import { MAX_BODY_BYTES } from '../src/http-utils.js';
 import * as registry from '../src/session-registry.js';
 import { appendChainLog } from '../src/chain-log.js';
 import { MAX_UPLOAD_BYTES } from '../src/uploads.js';
@@ -26,6 +29,7 @@ function buildRouter() {
   registerSessionRoutes(r);
   registerSessionActionRoutes(r);
   registerSystemRoutes(r);
+  registerMcpRoutes(r);
   return r;
 }
 
@@ -485,7 +489,7 @@ test('GET /api/sessions/:id/terminal validates auth, cursors, availability, and 
   assert.equal((await dispatch('GET', '/api/sessions/missing-id/terminal')).status, 404);
   assert.equal((await dispatch('GET', `/api/sessions/${row.id}/terminal`)).status, 401);
 
-  for (const qs of ['?after=-1', '?after=1.5', '?before=abc', '?after=1&before=2']) {
+  for (const qs of ['?after=-1', '?after=1.5', '?before=abc', '?after=1&before=2', '?after=', '?before=', '?after=%20', '?before=%20', '?after=0x10', '?after=1e2']) {
     const invalidCursor = await dispatch('GET', `/api/sessions/${row.id}/terminal${qs}`, { token: row.token });
     assert.equal(invalidCursor.status, 400, `expected 400 for ${qs}`);
   }
@@ -506,6 +510,10 @@ test('GET /api/sessions/:id/terminal validates auth, cursors, availability, and 
   const data = page.json();
   assert.deepEqual(data.running, ['echo hi']);
   assert.match(data.chunks.map((c) => c.text).join(''), /\$ echo hi\nhi\n/);
+
+  const afterZero = await dispatch('GET', `/api/sessions/${row.id}/terminal?after=0`, { token: row.token });
+  assert.equal(afterZero.status, 200);
+  assert.equal(afterZero.json().chunks.length, data.chunks.length);
 
   const afterLatest = await dispatch(
     'GET',
@@ -695,4 +703,86 @@ test('POST /api/sessions/:id/effort and POST /api/sessions scope default effort 
   });
   assert.equal(legacyGrok.status, 201);
   assert.equal(registry.get(legacyGrok.json().id).effort, null);
+});
+
+test('POST /mcp/:id returns JSON-RPC 2.0 error envelopes for parse errors, invalid requests, 413, and 500', async () => {
+  registry._reset();
+  const { row } = makeLiveSession({ name: 'Codex' });
+
+  // Auth and method checks still return 401 and 405
+  assert.equal((await dispatch('POST', `/mcp/${row.id}`, { body: { jsonrpc: '2.0', id: 1, method: 'ping' } })).status, 401);
+  assert.equal((await dispatch('GET', `/mcp/${row.id}`, { token: row.token })).status, 405);
+
+  // Valid request & notification
+  const ok = await dispatch('POST', `/mcp/${row.id}`, {
+    token: row.token,
+    body: { jsonrpc: '2.0', id: 7, method: 'ping' },
+  });
+  assert.equal(ok.status, 200);
+  assert.deepEqual(ok.json(), { jsonrpc: '2.0', id: 7, result: {} });
+
+  const notif = await dispatch('POST', `/mcp/${row.id}`, {
+    token: row.token,
+    body: { jsonrpc: '2.0', method: 'notifications/initialized' },
+  });
+  assert.equal(notif.status, 202);
+
+  // Malformed JSON -> 400 with JSON-RPC -32700 Parse error
+  const parseErr = await dispatch('POST', `/mcp/${row.id}`, {
+    token: row.token,
+    body: '{bad json',
+  });
+  assert.equal(parseErr.status, 400);
+  assert.equal(parseErr.json().jsonrpc, '2.0');
+  assert.equal(parseErr.json().id, null);
+  assert.equal(parseErr.json().error.code, -32700);
+
+  // Non-object JSON -> 400 with JSON-RPC -32600 Invalid Request
+  for (const raw of ['[]', 'null', '123', '"hello"']) {
+    const invalidReq = await dispatch('POST', `/mcp/${row.id}`, {
+      token: row.token,
+      body: raw,
+    });
+    assert.equal(invalidReq.status, 400, `expected 400 for ${raw}`);
+    assert.equal(invalidReq.json().jsonrpc, '2.0');
+    assert.equal(invalidReq.json().id, null);
+    assert.equal(invalidReq.json().error.code, -32600);
+  }
+
+  // Oversized body -> 413 with JSON-RPC error envelope
+  const half = Math.floor(MAX_BODY_BYTES / 2) + 1;
+  const tooLarge = await dispatch('POST', `/mcp/${row.id}`, {
+    token: row.token,
+    rawChunks: [Buffer.alloc(half), Buffer.alloc(half)],
+  });
+  assert.equal(tooLarge.status, 413);
+  assert.equal(tooLarge.json().jsonrpc, '2.0');
+  assert.equal(tooLarge.json().id, null);
+  assert.equal(tooLarge.json().error.code, -32600);
+
+  // Unexpected internal failure -> 500 with JSON-RPC -32603 envelope preserving request id
+  const failRouter = createRouter();
+  registerMcpRoutes(failRouter, {
+    handleMessage: async () => { throw new Error('boom'); },
+  });
+  const req = createMockReq({
+    method: 'POST',
+    pathWithQuery: `/mcp/${row.id}`,
+    headers: { authorization: `Bearer ${row.token}` },
+    body: { jsonrpc: '2.0', id: 'req-99', method: 'ping' },
+  });
+  const res = createMockRes();
+  await failRouter.handle(req, res, new URL(`/mcp/${row.id}`, 'http://localhost'));
+  assert.equal(res.status, 500);
+  assert.equal(res.json().jsonrpc, '2.0');
+  assert.equal(res.json().id, 'req-99');
+  assert.equal(res.json().error.code, -32603);
+
+  // handleMcpMessage rejects invalid id types and array messages with id: null
+  const badId = await handleMcpMessage({ listPeers: () => [] }, { jsonrpc: '2.0', id: { bad: 1 }, method: 'ping' });
+  assert.deepEqual(badId, { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'invalid request' } });
+  const boolId = await handleMcpMessage({ listPeers: () => [] }, { jsonrpc: '2.0', id: true, method: 'ping' });
+  assert.deepEqual(boolId, { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'invalid request' } });
+  const arrayMsg = await handleMcpMessage({ listPeers: () => [] }, [{ jsonrpc: '2.0', id: 1, method: 'ping' }]);
+  assert.deepEqual(arrayMsg, { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'invalid request' } });
 });

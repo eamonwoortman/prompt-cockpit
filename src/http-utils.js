@@ -14,10 +14,11 @@ export const MAX_BODY_BYTES = 1024 * 1024;
 export class BodyTooLargeError extends Error {}
 
 export class InvalidJsonError extends Error {
-  constructor(message = 'invalid JSON body') {
+  constructor(message = 'invalid JSON body', { parseError = false } = {}) {
     super(message);
     this.status = 400;
     this.statusCode = 400;
+    this.parseError = Boolean(parseError);
   }
 }
 
@@ -61,7 +62,7 @@ export function readJsonBody(req, maxBytes = MAX_BODY_BYTES) {
       try {
         parsed = JSON.parse(raw);
       } catch {
-        return reject(new InvalidJsonError('invalid JSON body'));
+        return reject(new InvalidJsonError('invalid JSON body', { parseError: true }));
       }
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
         return reject(new InvalidJsonError('JSON body must be an object'));

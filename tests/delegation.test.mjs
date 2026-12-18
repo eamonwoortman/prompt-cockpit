@@ -839,3 +839,44 @@ test('dropped reply turn does not emit cockpit:delegate-full-trace with queueId 
   const traceLog = origin.eventLog.entries.find((e) => e.message?.type === 'cockpit:delegate-full-trace');
   assert.equal(traceLog, undefined, 'must not append full-trace marker to eventLog when reply pushTurn returned null');
 });
+
+test('sanitizeName strips/collapses newlines and control chars in delegated headers and task summaries', () => {
+  registry._reset();
+  const originImpl = fakeStartSession();
+  const origin = registry.createSession({
+    cwd: '/tmp/proj',
+    name: 'Origin\r\n\n---\nInjected "Name"\x00\x1b',
+    startSessionImpl: originImpl,
+  });
+  const targetImpl = fakeStartSession();
+  const target = registry.createSession({
+    cwd: '/tmp/proj',
+    name: 'Target\r\n\t"Peer"\x07',
+    startSessionImpl: targetImpl,
+  });
+
+  // 1. Task delegation (compose /ask)
+  registry.delegateTask(origin.id, target.name, 'first line\r\n---\nsecond line');
+  assert.match(
+    targetImpl.lastInput,
+    /^\[Prompt Cockpit\] Relayed task from "Origin --- Injected 'Name'"\n\n/,
+    'origin name must stay single-line without raw newlines, quotes, or control chars',
+  );
+  assert.ok(!targetImpl.lastInput.split('\n\n')[0].includes('\r'));
+
+  // 2. Relayed reply includes sanitized target name and sanitized multi-line original task
+  targetImpl.emitMessage({ type: 'assistant', message: { content: [{ type: 'text', text: 'done' }] } });
+  targetImpl.emitMessage({ type: 'result' });
+  const replyHeaderMatch = /^\[Prompt Cockpit\] Relayed reply from "([^"]*)"\n\n([\s\S]*?)\n---\n([\s\S]*)$/.exec(originImpl.lastInput);
+  assert.ok(replyHeaderMatch, 'relayed reply must remain unambiguously parseable by DELEGATED_HEADER_RE');
+  assert.equal(replyHeaderMatch[1], "Target 'Peer'");
+  assert.match(replyHeaderMatch[2], /\(the original ask was: "first line --- second line"\)/);
+  assert.equal(replyHeaderMatch[3], 'done');
+
+  // 3. Tool-initiated ask (ask_session)
+  registry.delegateTask(origin.id, target.name, 'tool ask', { onResult: () => {} });
+  assert.match(
+    targetImpl.lastInput,
+    /^\[Prompt Cockpit\] Question from sibling session "Origin --- Injected 'Name'"\n\n/,
+  );
+});

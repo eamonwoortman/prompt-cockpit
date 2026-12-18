@@ -128,3 +128,34 @@ test('cockpitMcpThreadConfig registers the endpoint as a Codex MCP server with a
   assert.equal(config.mcp_servers.cockpit.http_headers.Authorization, 'Bearer t0k');
   assert.ok(config.mcp_servers.cockpit.tool_timeout_sec >= 600, 'ask_session blocks for a whole turn of the other session');
 });
+
+test('/mcp/:id returns JSON-RPC 2.0 error envelopes for malformed JSON, non-object JSON, and oversized bodies', async () => {
+  registry._reset();
+  const row = registry.createSession({ cwd: '/tmp/proj', name: 'Codex', startSessionImpl: fakeStartSession() });
+  const postRaw = (raw) => fetch(`${BASE}/mcp/${row.id}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: `Bearer ${row.token}` },
+    body: raw,
+  });
+
+  const malformed = await postRaw('{bad json');
+  assert.equal(malformed.status, 400);
+  const malformedBody = await malformed.json();
+  assert.equal(malformedBody.jsonrpc, '2.0');
+  assert.equal(malformedBody.id, null);
+  assert.equal(malformedBody.error.code, -32700);
+
+  const nonObject = await postRaw('[]');
+  assert.equal(nonObject.status, 400);
+  const nonObjectBody = await nonObject.json();
+  assert.equal(nonObjectBody.jsonrpc, '2.0');
+  assert.equal(nonObjectBody.id, null);
+  assert.equal(nonObjectBody.error.code, -32600);
+
+  const tooLarge = await postRaw('x'.repeat(1024 * 1024 + 1));
+  assert.equal(tooLarge.status, 413);
+  const tooLargeBody = await tooLarge.json();
+  assert.equal(tooLargeBody.jsonrpc, '2.0');
+  assert.equal(tooLargeBody.id, null);
+  assert.equal(tooLargeBody.error.code, -32600);
+});

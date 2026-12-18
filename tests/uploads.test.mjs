@@ -127,12 +127,16 @@ test('readJsonBody returns {} on empty/whitespace body, rejects malformed or non
   assert.deepEqual(await readJsonBody(Readable.from([Buffer.from('   \n\t ')])), {});
   assert.deepEqual(await readJsonBody(Readable.from([Buffer.from('{"ok":true}')])), { ok: true });
 
-  for (const bad of ['{bad json', 'null', '[1,2]', '"hello"', '123', 'true']) {
+  for (const bad of ['null', '[1,2]', '"hello"', '123', 'true']) {
     await assert.rejects(
       readJsonBody(Readable.from([Buffer.from(bad)])),
-      (err) => err instanceof InvalidJsonError && err.statusCode === 400,
+      (err) => err instanceof InvalidJsonError && err.statusCode === 400 && err.parseError === false,
     );
   }
+  await assert.rejects(
+    readJsonBody(Readable.from([Buffer.from('{bad json')])),
+    (err) => err instanceof InvalidJsonError && err.statusCode === 400 && err.parseError === true,
+  );
 
   const big = Readable.from([Buffer.alloc(8), Buffer.alloc(8), Buffer.alloc(8)]);
   let destroyed = false;

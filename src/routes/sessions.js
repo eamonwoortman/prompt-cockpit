@@ -31,6 +31,13 @@ export async function seedSessionDefaults(row, defaults) {
   }
 }
 
+function parseTerminalCursor(raw) {
+  if (raw === null) return undefined;
+  if (!/^\d+$/.test(raw)) return Number.NaN;
+  const value = Number(raw);
+  return Number.isSafeInteger(value) ? value : Number.NaN;
+}
+
 export function registerSessionRoutes(router, { createSession = registry.createSession } = {}) {
   router.get('/api/resumable', async (req, res, url) => {
     let provider;
@@ -175,10 +182,9 @@ export function registerSessionRoutes(router, { createSession = registry.createS
       return respondJson(res, 401, { error: 'invalid or missing session token' });
     }
     if (!row.terminalOutput) return respondJson(res, 404, { error: 'Terminal output is unavailable' });
-    const after = url.searchParams.has('after') ? Number(url.searchParams.get('after')) : undefined;
-    const before = url.searchParams.has('before') ? Number(url.searchParams.get('before')) : undefined;
-    const valid = (value) => value === undefined || (Number.isSafeInteger(value) && value >= 0);
-    if (!valid(after) || !valid(before) || (after !== undefined && before !== undefined)) {
+    const after = parseTerminalCursor(url.searchParams.get('after'));
+    const before = parseTerminalCursor(url.searchParams.get('before'));
+    if (Number.isNaN(after) || Number.isNaN(before) || (after !== undefined && before !== undefined)) {
       return respondJson(res, 400, { error: 'Invalid terminal cursor' });
     }
     const page = await row.terminalOutput.read({ after, before });
