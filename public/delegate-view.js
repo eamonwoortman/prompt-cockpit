@@ -12,12 +12,44 @@ export function createDelegateView({ appendBlock, closeGroup }) {
   // container -> Map<queueId, bubble> and container -> Map<queueId, marker args>.
   const delegatedBubblesByContainer = new WeakMap();
   const earlyTracesByContainer = new WeakMap();
+  const resolvedContainerBySource = new WeakMap();
+
+  function resolveContainer(container) {
+    let cur = container;
+    const seen = new Set();
+    while (resolvedContainerBySource.has(cur) && !seen.has(cur)) {
+      seen.add(cur);
+      cur = resolvedContainerBySource.get(cur);
+    }
+    return cur;
+  }
 
   // Call once per fresh session view (stream-view.js's resetStreamView does
   // this) so stale bubble references from a previous session don't linger.
   function reset(container) {
     delegatedBubblesByContainer.set(container, new Map());
     earlyTracesByContainer.set(container, new Map());
+    resolvedContainerBySource.delete(container);
+  }
+
+  // Merges WeakMap state from a prepended history DocumentFragment into its
+  // destination container, pairing any bubbles/traces split across the boundary.
+  function merge(fromContainer, toContainer) {
+    resolvedContainerBySource.set(fromContainer, toContainer);
+    const fromBubbles = delegatedBubblesByContainer.get(fromContainer);
+    delegatedBubblesByContainer.delete(fromContainer);
+    const fromTraces = earlyTracesByContainer.get(fromContainer);
+    earlyTracesByContainer.delete(fromContainer);
+    if (fromBubbles) {
+      for (const [queueId, wrap] of fromBubbles) {
+        registerDelegatedReplyBubble(toContainer, queueId, wrap);
+      }
+    }
+    if (fromTraces) {
+      for (const [queueId, args] of fromTraces) {
+        attachDelegatedTrace(toContainer, queueId, ...args);
+      }
+    }
   }
 
   // `kind` distinguishes the two delegation directions so the caller can style
@@ -65,7 +97,7 @@ export function createDelegateView({ appendBlock, closeGroup }) {
       btn.title = 'Show the full reply (narration included) - by default only the final answer is relayed into this session';
       btn.addEventListener('click', (e) => {
         e.stopPropagation();
-        onShowDelegatedTrace?.(container, queueId, label, text);
+        onShowDelegatedTrace?.(resolveContainer(container), queueId, label, text);
       });
       roleRow.append(btn);
     }
@@ -93,6 +125,7 @@ export function createDelegateView({ appendBlock, closeGroup }) {
 
   return {
     reset,
+    merge,
     delegatedLabelAndText,
     registerDelegatedReplyBubble,
     renderDelegateSent,

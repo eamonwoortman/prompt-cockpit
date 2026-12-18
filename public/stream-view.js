@@ -9,6 +9,7 @@ import { renderMarkdown } from '/markdown.js';
 import { joinStreamText, createFenceTracker } from '/stream-join.js';
 import { createDelegateView } from '/delegate-view.js';
 import { diffLines, countDiff, diffSummaryText } from '/diff-lines.js';
+import { writeContentLines } from '/changes-model.js';
 import { langFromPath, langFromInput, unwrapLauncher } from '/lang-from.js';
 
 export { langFromPath };
@@ -142,6 +143,8 @@ export function prependHistory(container, messages, options = {}) {
       if (renderGenByContainer.get(container) !== gen) {
         groupsByContainer.delete(fragment);
         openGroupByContainer.delete(fragment);
+        seenInitByContainer.delete(fragment);
+        delegateView.reset(fragment);
         resetToolCallStore(fragment);
         resolve(false);
         return;
@@ -166,6 +169,8 @@ export function prependHistory(container, messages, options = {}) {
       if (renderGenByContainer.get(container) !== gen) {
         groupsByContainer.delete(fragment);
         openGroupByContainer.delete(fragment);
+        seenInitByContainer.delete(fragment);
+        delegateView.reset(fragment);
         resetToolCallStore(fragment);
         resolve(false);
         return;
@@ -190,9 +195,11 @@ function insertRenderedHistory(container, fragment) {
   groupsByContainer.delete(fragment);
   openGroupByContainer.delete(fragment);
 
-  // Tool-call records need the same fold-in, so a click on a just-prepended
-  // historical row still resolves to its record.
+  // Tool-call and delegate-view records need the same fold-in, so clicks or
+  // delayed markers on a just-prepended row still resolve in the container.
   const mergedIds = mergeToolCallStore(fragment, container);
+  seenInitByContainer.delete(fragment);
+  delegateView.merge(fragment, container);
 
   container.prepend(fragment);
 
@@ -650,7 +657,7 @@ export function summarizeFileChange(name, input) {
     const path = input.file_path || input.target_file || input.path;
     if (!path) return [];
     const content = typeof input.content === 'string' ? input.content : '';
-    return [{ path, added: content ? content.split('\n').length : 0, removed: 0 }];
+    return [{ path, added: writeContentLines(content).length, removed: 0 }];
   }
   return [];
 }

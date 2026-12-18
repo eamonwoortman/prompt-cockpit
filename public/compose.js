@@ -167,15 +167,21 @@ export function initCompose({ textarea, sendButton, onSend, resizeHandle, stream
     let pinToBottom = false;
 
     resizeHandle.addEventListener('mousedown', (event) => {
+      if (event.button !== undefined && event.button !== 0) return;
       event.preventDefault(); // don't let the drag start a text selection
       dragStartY = event.clientY;
       dragStartHeight = textarea.getBoundingClientRect().height;
       pinToBottom = streamEl && isScrolledToBottom ? isScrolledToBottom(streamEl) : false;
       document.addEventListener('mousemove', onDragMove);
       document.addEventListener('mouseup', onDragEnd);
+      window.addEventListener?.('blur', onDragEnd);
     });
 
     function onDragMove(event) {
+      if (typeof event.buttons === 'number' && event.buttons === 0) {
+        onDragEnd();
+        return;
+      }
       const maxPx = window.innerHeight * 0.5;
       // Dragging up (clientY decreases) grows the box - the delta is
       // inverted relative to a normal bottom-right resize handle.
@@ -193,6 +199,7 @@ export function initCompose({ textarea, sendButton, onSend, resizeHandle, stream
     function onDragEnd() {
       document.removeEventListener('mousemove', onDragMove);
       document.removeEventListener('mouseup', onDragEnd);
+      window.removeEventListener?.('blur', onDragEnd);
     }
   }
 

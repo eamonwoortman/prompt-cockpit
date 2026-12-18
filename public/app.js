@@ -279,8 +279,14 @@ if (turnChartAxisPositionSelect) {
   });
 }
 
-if (persistedTurnChartPrefs.turnChartMetric && turnChartMetricSelect.querySelector(`option[value="${persistedTurnChartPrefs.turnChartMetric}"]`)) {
-  turnChartMetricSelect.value = persistedTurnChartPrefs.turnChartMetric;
+const persistedTurnChartMetric = persistedTurnChartPrefs.turnChartMetric;
+const escapedTurnChartMetric = persistedTurnChartMetric
+  ? (typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+    ? CSS.escape(persistedTurnChartMetric)
+    : String(persistedTurnChartMetric).replace(/["\\]/g, '\\$&'))
+  : '';
+if (persistedTurnChartMetric && turnChartMetricSelect.querySelector(`option[value="${escapedTurnChartMetric}"]`)) {
+  turnChartMetricSelect.value = persistedTurnChartMetric;
   turnChartMetricSelect.dispatchEvent(new Event('change'));
 }
 turnChartMetricSelect.addEventListener('change', () => patchSettings({ turnChartMetric: turnChartMetricSelect.value }));
@@ -1643,10 +1649,29 @@ document.addEventListener('keydown', (event) => {
     cycleMode();
   }
   // Esc-stops-the-turn. Pickers stopPropagation on their own Escape, and
-  // an open dialog is dismissed natively instead of interrupting the turn.
+  // an open dialog or non-dialog overlay is dismissed instead of interrupting
+  // the turn.
   if (event.key === 'Escape') {
-    if (event.target.closest('dialog') || document.querySelector('dialog[open]')) return;
+    if (event.target?.closest?.('dialog') || document.querySelector('dialog[open]')) return;
     if (isSuggestionPickerOpen()) return;
+    if (sessionListPane?.isOpen?.()) {
+      event.preventDefault();
+      sessionListPane.closePane();
+      return;
+    }
+    if (agentsList && !agentsList.hidden) {
+      event.preventDefault();
+      agentsList.hidden = true;
+      agentsBtn?.classList?.remove('open');
+      agentsBtn?.setAttribute?.('aria-expanded', 'false');
+      return;
+    }
+    const chainMenuEl = document.getElementById?.('chainMenu');
+    if (chainMenuEl && !chainMenuEl.hidden) {
+      event.preventDefault();
+      chainMenuEl.hidden = true;
+      return;
+    }
     if (!stopBtn.hidden) {
       event.preventDefault();
       interruptTurn();
@@ -3177,7 +3202,9 @@ function renderStateIcon() {
   // can't be mistaken for an ordinary running turn at a glance).
   const agentIdle = currentState === 'idle' && agentLiveCount > 0;
   stateLabelEl.classList.toggle('agent-idle', agentIdle);
-  stateLabelEl.title = agentIdle ? `${currentState} (subagent still running)` : currentState;
+  const stateText = agentIdle ? `${currentState} (subagent still running)` : currentState;
+  stateLabelEl.title = stateText;
+  stateLabelEl.setAttribute('aria-label', `Session status: ${stateText}`);
   if (currentState === 'running' || currentState === 'reconnecting' || agentIdle) startSpinner();
   else stopSpinner();
 }

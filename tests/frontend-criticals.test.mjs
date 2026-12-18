@@ -97,8 +97,12 @@ function installRichDomStub() {
       for (let i = nodes.length - 1; i >= 0; i--) {
         const n = nodes[i];
         if (n && typeof n === 'object') {
-          n.parentNode = this;
-          this.children.unshift(n);
+          if (n.isFragment) {
+            this.prepend(...n.children);
+          } else {
+            n.parentNode = this;
+            this.children.unshift(n);
+          }
         }
       }
     }
@@ -137,20 +141,24 @@ function installRichDomStub() {
     }
     querySelectorAll(selector) {
       const parts = selector.split(',').map((s) => s.trim()).filter(Boolean);
+      const matchesPart = (node, p, isDirectChild) => {
+        if (p.startsWith(':scope > ')) {
+          return isDirectChild && matchesPart(node, p.slice(':scope > '.length).trim(), true);
+        }
+        if (p.includes('.')) {
+          const segs = p.split('.').filter(Boolean);
+          return segs.every((seg) => node.classList?.contains(seg));
+        }
+        return node.matchesSelector?.(p);
+      };
       const out = [];
-      const walk = (node) => {
+      const walk = (node, depth) => {
         for (const c of node.children || []) {
-          if (parts.some((p) => {
-            if (p.includes('.')) {
-              const segs = p.split('.').filter(Boolean);
-              return segs.every((seg) => c.classList?.contains(seg));
-            }
-            return c.matchesSelector?.(p);
-          })) out.push(c);
-          walk(c);
+          if (parts.some((p) => matchesPart(c, p, depth === 0))) out.push(c);
+          walk(c, depth + 1);
         }
       };
-      walk(this);
+      walk(this, 0);
       return out;
     }
     querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
@@ -171,7 +179,8 @@ function installRichDomStub() {
 }
 
 const { initStatsPanel } = await import('../public/stats-panel.js');
-const { renderMessage, resetStreamView, prependHistory } = await import('../public/stream-view.js');
+const { renderMessage, resetStreamView, prependHistory, summarizeFileChange } = await import('../public/stream-view.js');
+const { segmentsToLines, countLines } = await import('../public/changes-model.js');
 const { getToolCallRecord } = await import('../public/tool-call-store.js');
 const { initApprovalPanel } = await import('../public/approval-panel.js');
 
@@ -1262,4 +1271,260 @@ test('app.js declares startModelCatalog and startModelCatalogProvider before fil
     vm.runInContext(`${stateDecls}\n${effortBlock}`, ctx);
   });
   assert.deepEqual(options.map((o) => o.value), ['', 'low', 'high']);
+});
+
+// 16. app.js: Escape ignores / closes non-dialog overlays before interrupting running turn
+test('app.js Escape dismisses non-dialog overlays instead of interrupting running turn', () => {
+  const start = appSource.indexOf("document.addEventListener('keydown', (event) => {");
+  const end = appSource.indexOf('});', start);
+  assert.ok(start !== -1 && end !== -1);
+  const snippet = appSource.slice(start, end + 3);
+
+  const listeners = {};
+  let pickerOpen = false;
+  let sessionPaneOpen = false;
+  let sessionPaneClosed = 0;
+  let interrupted = 0;
+  const { StubElement } = installRichDomStub();
+  const agentsList = new StubElement('ul');
+  agentsList.hidden = true;
+  const agentsBtn = new StubElement('button');
+  agentsBtn.classList.add('open');
+  agentsBtn.setAttribute('aria-expanded', 'true');
+  const chainMenu = new StubElement('span');
+  chainMenu.hidden = true;
+
+  const context = vm.createContext({
+    sessionId: 'sess-1',
+    document: {
+      addEventListener: (type, fn) => { listeners[type] = fn; },
+      querySelector: () => null,
+      getElementById: (id) => (id === 'chainMenu' ? chainMenu : null),
+    },
+    cycleMode: () => {},
+    isSuggestionPickerOpen: () => pickerOpen,
+    sessionListPane: {
+      isOpen: () => sessionPaneOpen,
+      closePane: () => { sessionPaneOpen = false; sessionPaneClosed += 1; },
+    },
+    agentsList,
+    agentsBtn,
+    stopBtn: { hidden: false },
+    interruptTurn: () => { interrupted += 1; },
+  });
+  vm.runInContext(snippet, context);
+  const onKeydown = listeners.keydown;
+  const body = new StubElement('body');
+  const makeEsc = () => {
+    let prevented = false;
+    return {
+      key: 'Escape',
+      target: body,
+      preventDefault() { prevented = true; },
+      get prevented() { return prevented; },
+    };
+  };
+
+  // Suggestion picker open -> does not interrupt
+  pickerOpen = true;
+  onKeydown(makeEsc());
+  assert.equal(interrupted, 0);
+  pickerOpen = false;
+
+  // sessionListPane open -> closes pane, does not interrupt
+  sessionPaneOpen = true;
+  const paneEv = makeEsc();
+  onKeydown(paneEv);
+  assert.equal(sessionPaneClosed, 1);
+  assert.equal(sessionPaneOpen, false);
+  assert.equal(paneEv.prevented, true);
+  assert.equal(interrupted, 0);
+
+  // agentsList open -> closes agentsList and updates aria-expanded, does not interrupt
+  agentsList.hidden = false;
+  const agentsEv = makeEsc();
+  onKeydown(agentsEv);
+  assert.equal(agentsList.hidden, true);
+  assert.equal(agentsBtn.classList.contains('open'), false);
+  assert.equal(agentsBtn.getAttribute('aria-expanded'), 'false');
+  assert.equal(agentsEv.prevented, true);
+  assert.equal(interrupted, 0);
+
+  // chainMenu open -> hides chainMenu, does not interrupt
+  chainMenu.hidden = false;
+  const chainEv = makeEsc();
+  onKeydown(chainEv);
+  assert.equal(chainMenu.hidden, true);
+  assert.equal(chainEv.prevented, true);
+  assert.equal(interrupted, 0);
+
+  // No overlay or dialog open -> interrupts running turn
+  const turnEv = makeEsc();
+  onKeydown(turnEv);
+  assert.equal(turnEv.prevented, true);
+  assert.equal(interrupted, 1);
+});
+
+// 17. app.js: CSS.escape() on persisted turnChartMetric and renderStateIcon aria-label
+test('app.js escapes persisted turnChartMetric with CSS.escape and updates stateLabel aria-label', () => {
+  const start = appSource.indexOf('const persistedTurnChartMetric = persistedTurnChartPrefs.turnChartMetric;');
+  const end = appSource.indexOf('turnChartMetricSelect.addEventListener', start);
+  assert.ok(start !== -1 && end !== -1);
+  const metricSnippet = appSource.slice(start, end);
+
+  const selectorsSeen = [];
+  const dispatched = [];
+  const turnChartMetricSelect = {
+    value: '',
+    querySelector: (sel) => { selectorsSeen.push(sel); return null; },
+    dispatchEvent: (ev) => dispatched.push(ev),
+  };
+  const ctx = vm.createContext({
+    persistedTurnChartPrefs: { turnChartMetric: 'bad"metric]name' },
+    turnChartMetricSelect,
+    CSS: { escape: (v) => `ESC(${v})` },
+    Event: class { constructor(t) { this.type = t; } },
+  });
+  vm.runInContext(metricSnippet, ctx);
+  assert.equal(selectorsSeen[0], 'option[value="ESC(bad"metric]name)"]');
+  assert.equal(dispatched.length, 0);
+
+  // Also check renderStateIcon updates aria-label alongside title
+  const renderStart = appSource.indexOf('function renderStateIcon() {');
+  const renderEnd = appSource.indexOf('function startSpinner()', renderStart);
+  assert.ok(renderStart !== -1 && renderEnd !== -1);
+  const renderSnippet = appSource.slice(renderStart, renderEnd);
+  const { StubElement } = installRichDomStub();
+  const stateLabelEl = new StubElement('span');
+  let started = 0;
+  const stateCtx = vm.createContext({
+    currentState: 'idle',
+    agentLiveCount: 1,
+    stateLabelEl,
+    startSpinner: () => { started += 1; },
+    stopSpinner: () => {},
+  });
+  vm.runInContext(`${renderSnippet}\nrenderStateIcon();`, stateCtx);
+  assert.equal(stateLabelEl.title, 'idle (subagent still running)');
+  assert.equal(stateLabelEl.getAttribute('aria-label'), 'Session status: idle (subagent still running)');
+  assert.equal(started, 1);
+});
+
+// 18. index.html: WAI-ARIA tablists, separators, and spinner attributes
+test('index.html includes WAI-ARIA attributes for tablists, resize separators, and status spinner', () => {
+  const html = readFileSync(new URL('../public/index.html', import.meta.url), 'utf8');
+
+  // Every role="tablist" has an aria-label
+  const tablists = [...html.matchAll(/<div[^>]*role="tablist"[^>]*>/g)].map((m) => m[0]);
+  assert.equal(tablists.length, 3);
+  for (const tl of tablists) assert.match(tl, /aria-label="/);
+
+  // Every role="tab" has aria-controls pointing to an existing element id
+  const ids = new Set([...html.matchAll(/\bid="([^"]+)"/g)].map((m) => m[1]));
+  const tabs = [...html.matchAll(/<button[^>]*role="tab"[^>]*>/g)].map((m) => m[0]);
+  assert.ok(tabs.length >= 18);
+  for (const tab of tabs) {
+    const ctrl = /aria-controls="([^"]+)"/.exec(tab);
+    assert.ok(ctrl, `Missing aria-controls on tab: ${tab}`);
+    assert.ok(ids.has(ctrl[1]), `aria-controls target #${ctrl[1]} missing in index.html`);
+  }
+
+  // Every settings tabpanel has aria-labelledby pointing to a settings tab id
+  const settingsPanels = [...html.matchAll(/<div[^>]*data-settings-tab-panel="[^"]+"[^>]*>/g)].map((m) => m[0]);
+  assert.equal(settingsPanels.length, 7);
+  for (const panel of settingsPanels) {
+    assert.match(panel, /role="tabpanel"/);
+    const lbl = /aria-labelledby="([^"]+)"/.exec(panel);
+    assert.ok(lbl, `Missing aria-labelledby on panel: ${panel}`);
+    assert.ok(ids.has(lbl[1]), `aria-labelledby target #${lbl[1]} missing in index.html`);
+  }
+
+  // All 3 resize handles have role="separator", aria-orientation, and aria-label
+  for (const [id, orient] of [
+    ['detailPaneResizeHandle', 'vertical'],
+    ['sessionListResizeHandle', 'vertical'],
+    ['composeResizeHandle', 'horizontal'],
+  ]) {
+    const re = new RegExp(`<div[^>]*id="${id}"[^>]*>`);
+    const tag = re.exec(html)?.[0];
+    assert.ok(tag, `Missing #${id}`);
+    assert.match(tag, /role="separator"/);
+    assert.match(tag, new RegExp(`aria-orientation="${orient}"`));
+    assert.match(tag, /aria-label="/);
+  }
+
+  // Spinner wrapper is a polite status region and the spinning glyphs are aria-hidden
+  assert.match(html, /<span id="stateLabel"[^>]*role="status"[^>]*aria-live="polite"[^>]*aria-label="Session status"[^>]*><span id="stateIcon" aria-hidden="true"><\/span><\/span>/);
+});
+
+// 19. stream-view.js: prependHistory merges delegateView WeakMaps in all directions
+test('stream-view prependHistory merges delegateView WeakMaps and passes real container on trace click', async () => {
+  const { StubElement } = installRichDomStub();
+  const container = new StubElement('div');
+  container.id = 'stream';
+  resetStreamView(container);
+
+  const traceClicks = [];
+  const onShowDelegatedTrace = (c, queueId, label, text) => {
+    traceClicks.push({ container: c, queueId, label, text });
+  };
+  const replyMsg = (queueId, body) => ({
+    type: 'user',
+    queueId,
+    message: {
+      content: `[Prompt Cockpit] Relayed reply from "Worker"\n\nmeta\n---\n${body}`,
+    },
+  });
+  const traceMsg = (queueId, text) => ({
+    type: 'cockpit:delegate-full-trace',
+    queueId,
+    label: 'Worker',
+    text,
+  });
+
+  // Case A: early trace already arrived in container; matching reply arrives in prependHistory
+  renderMessage(container, traceMsg('q-early-in-container', 'Full trace A'), { onShowDelegatedTrace });
+  // Case B: reply already in container; matching early trace arrives in prependHistory
+  renderMessage(container, replyMsg('q-bubble-in-container', 'Short B'), { onShowDelegatedTrace });
+
+  const inserted = await prependHistory(container, [
+    replyMsg('q-early-in-container', 'Short A'),
+    traceMsg('q-bubble-in-container', 'Full trace B'),
+    replyMsg('q-both-in-fragment', 'Short C'),
+    traceMsg('q-both-in-fragment', 'Full trace C'),
+  ], { onShowDelegatedTrace });
+
+  assert.equal(inserted, true);
+  const buttons = container.querySelectorAll('.trace-toggle-btn');
+  assert.equal(buttons.length, 3, 'All three delegated replies should receive an Expand answer button');
+
+  for (const btn of buttons) btn.click();
+  assert.equal(traceClicks.length, 3);
+  for (const click of traceClicks) {
+    assert.equal(click.container, container, 'Click handler must pass real container, not DocumentFragment');
+  }
+  assert.deepEqual(
+    traceClicks.map((c) => [c.queueId, c.text]).sort((a, b) => a[0].localeCompare(b[0])),
+    [
+      ['q-both-in-fragment', 'Full trace C'],
+      ['q-bubble-in-container', 'Full trace B'],
+      ['q-early-in-container', 'Full trace A'],
+    ],
+  );
+});
+
+// 20. stream-view.js & changes-model.js: Write line counts match between summarizeFileChange and segmentsToLines
+test('summarizeFileChange and segmentsToLines agree on Write line counts', () => {
+  for (const [content, expectedAdded] of [
+    ['one\ntwo\n', 2],
+    ['one\ntwo', 2],
+    ['\n', 1],
+    ['', 0],
+  ]) {
+    const [summary] = summarizeFileChange('Write', { file_path: 'a.js', content });
+    const foldedCount = countLines(segmentsToLines([{ old: null, new: content }]));
+    assert.equal(summary.added, expectedAdded);
+    assert.equal(summary.removed, 0);
+    assert.equal(summary.added, foldedCount.added);
+  }
 });

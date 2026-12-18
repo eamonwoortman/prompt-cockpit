@@ -41,15 +41,21 @@ export function foldFileEdits(calls) {
   return byPath;
 }
 
+// Splits Write content into lines, stripping one trailing newline so it doesn't
+// add a phantom empty line (shared by segmentsToLines and summarizeFileChange).
+export function writeContentLines(content) {
+  if (!content) return [];
+  const text = content.endsWith('\n') ? content.slice(0, -1) : content;
+  return text.split('\n');
+}
+
 // Segments -> renderBody-style rows with a per-region @@ header.
 export function segmentsToLines(segments) {
   const lines = [];
   segments.forEach((seg, i) => {
     if (segments.length > 1) lines.push({ text: `@@ region ${i + 1}/${segments.length} @@`, cls: 'diff-hunk' });
     if (seg.old == null) {
-      // A trailing newline terminates the last line; it isn't an extra empty one.
-      const text = seg.new.endsWith('\n') ? seg.new.slice(0, -1) : seg.new;
-      text.split('\n').forEach((line, n) => lines.push({ text: line, cls: 'diff-add', lineNo: n + 1 }));
+      writeContentLines(seg.new).forEach((line, n) => lines.push({ text: line, cls: 'diff-add', lineNo: n + 1 }));
     } else {
       lines.push(...diffLines(seg.old, seg.new));
     }
@@ -69,12 +75,13 @@ export async function diffFromResponse(res) {
 
 // Git C-quotes paths holding quotes, backslashes or control characters.
 const ESCAPES = { n: '\n', t: '\t', '"': '"', '\\': '\\' };
-function unquoteGitPath(token) {
+export function unquoteGitPath(token) {
   const enc = new TextEncoder();
   const body = token.slice(1, -1);
   const bytes = [];
   for (let i = 0; i < body.length; i++) {
     if (body[i] !== '\\') { bytes.push(...enc.encode(body[i])); continue; }
+    if (i + 1 >= body.length) { bytes.push(...enc.encode('\\')); break; }
     const octal = /^[0-7]{3}/.exec(body.slice(i + 1));
     if (octal) { bytes.push(parseInt(octal[0], 8)); i += 3; }
     else { i += 1; bytes.push(...enc.encode(ESCAPES[body[i]] ?? body[i])); }
