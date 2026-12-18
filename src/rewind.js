@@ -16,9 +16,9 @@ function assertSafeSessionId(claudeSessionId) {
  * assigned (lazy `getSessionMessages` read, only when rewind is
  * requested). Must match session.js's turnCounter seeding, or the
  * count drifts off by one. */
-export async function resolveTurnUuid(claudeSessionId, cwd, turnIndex, subscription) {
+export async function resolveTurnUuid(claudeSessionId, cwd, turnIndex, subscription, { storageOp = claudeStorageOperation } = {}) {
   assertSafeSessionId(claudeSessionId);
-  const messages = await claudeStorageOperation('messages', claudeSessionId, { dir: cwd }, subscription);
+  const messages = await storageOp('messages', claudeSessionId, { dir: cwd }, subscription);
   const realUserTurns = messages.filter(isRealUserTurn);
   const target = realUserTurns[turnIndex - 1];
   if (!target) throw new Error(`could not find turn #${turnIndex} in the transcript`);
@@ -30,9 +30,9 @@ export async function resolveTurnUuid(claudeSessionId, cwd, turnIndex, subscript
  * destructive: the original session is untouched, this returns a new
  * Claude session id to resume elsewhere.
  */
-export async function forkConversation(claudeSessionId, userMessageId, cwd, subscription) {
+export async function forkConversation(claudeSessionId, userMessageId, cwd, subscription, { storageOp = claudeStorageOperation } = {}) {
   assertSafeSessionId(claudeSessionId);
-  return claudeStorageOperation('fork', claudeSessionId, { dir: cwd, upToMessageId: userMessageId }, subscription);
+  return storageOp('fork', claudeSessionId, { dir: cwd, upToMessageId: userMessageId }, subscription);
 }
 
 /**
