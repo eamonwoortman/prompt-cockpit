@@ -44,7 +44,9 @@ function readRawBodyOnce(req, limit, timeoutMs) {
       settled = true;
       chunks.length = 0;
       cleanup();
-      if (typeof req.pause === 'function') req.pause();
+      // Let the stream drain without buffering and without destroying the
+      // socket synchronously, so the route can still write its 408 reply.
+      if (typeof req.resume === 'function') req.resume();
       reject(new UploadTimeoutError('upload timed out'));
     }, timeoutMs) : null;
     if (timer?.unref) timer.unref();
@@ -57,9 +59,9 @@ function readRawBodyOnce(req, limit, timeoutMs) {
         settled = true;
         chunks.length = 0;
         cleanup();
-        // Stop draining and reject immediately without destroying the stream
-        // synchronously, so the route's 413 response can still be written.
-        if (typeof req.pause === 'function') req.pause();
+        // Let the stream drain without buffering and without destroying the
+        // socket synchronously, so the route's 413 response can still be written.
+        if (typeof req.resume === 'function') req.resume();
         reject(new UploadTooLargeError(`upload exceeds ${limit / (1024 * 1024)}MB limit`));
         return;
       }

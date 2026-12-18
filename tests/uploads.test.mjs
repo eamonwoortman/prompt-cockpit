@@ -88,9 +88,15 @@ test('readRawBody enforces the limit', async () => {
   await assert.rejects(readRawBody(Readable.from([Buffer.alloc(11)]), 10), UploadTooLargeError);
 });
 
-test('readRawBody stops draining and rejects immediately on an oversized body without destroying it synchronously', async () => {
+test('readRawBody drains oversized body via resume() and rejects immediately without destroying it synchronously', async () => {
   const body = new PassThrough();
   let destroyedEarly = false;
+  let resumeCalls = 0;
+  let pauseCalls = 0;
+  const origResume = body.resume.bind(body);
+  const origPause = body.pause.bind(body);
+  body.resume = () => { resumeCalls += 1; return origResume(); };
+  body.pause = () => { pauseCalls += 1; return origPause(); };
   body.on('data', () => { if (body.destroyed) destroyedEarly = true; });
   const pending = readRawBody(body, 10);
   body.write(Buffer.alloc(8));
@@ -99,8 +105,13 @@ test('readRawBody stops draining and rejects immediately on an oversized body wi
   await assert.rejects(pending, UploadTooLargeError);
   assert.equal(destroyedEarly, false);
   assert.equal(body.destroyed, false);
-  assert.equal(body.readableEnded, false);
-  body.destroy();
+  assert.equal(resumeCalls > 0, true);
+  assert.equal(pauseCalls, 0);
+  // Remaining data drains cleanly to EOF instead of hanging a paused keep-alive socket.
+  const ended = new Promise((resolve) => body.once('end', resolve));
+  body.end(Buffer.alloc(16));
+  await ended;
+  assert.equal(body.readableEnded, true);
 });
 
 test('readRawBody enforces max concurrent uploads cap and releases slots when finished', async () => {
@@ -114,10 +125,21 @@ test('readRawBody enforces max concurrent uploads cap and releases slots when fi
   assert.equal(after.toString(), 'after');
 });
 
-test('readRawBody enforces upload timeout and releases the concurrency slot', async () => {
+test('readRawBody enforces upload timeout, drains via resume(), and releases the concurrency slot', async () => {
   const stalled = new PassThrough();
+  let resumeCalls = 0;
+  let pauseCalls = 0;
+  const origResume = stalled.resume.bind(stalled);
+  const origPause = stalled.pause.bind(stalled);
+  stalled.resume = () => { resumeCalls += 1; return origResume(); };
+  stalled.pause = () => { pauseCalls += 1; return origPause(); };
   await assert.rejects(readRawBody(stalled, 1024, { timeoutMs: 20 }), UploadTimeoutError);
-  stalled.destroy();
+  assert.equal(resumeCalls > 0, true);
+  assert.equal(pauseCalls, 0);
+  const ended = new Promise((resolve) => stalled.once('end', resolve));
+  stalled.end(Buffer.from('late chunk'));
+  await ended;
+  assert.equal(stalled.readableEnded, true);
   const next = await readRawBody(Readable.from([Buffer.from('ok')]), 1024);
   assert.equal(next.toString(), 'ok');
 });
